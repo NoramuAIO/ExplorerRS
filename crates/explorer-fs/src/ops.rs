@@ -19,9 +19,9 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
-    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOFX_SHOWELEVATIONPROMPT, FileOperation,
-    IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
-    SHELLEXECUTEINFOW, ShellExecuteExW,
+    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
+    FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST,
+    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -114,17 +114,21 @@ pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), FsError> {
 /// Safely moves a regular file from `src` to `dst` across volumes without ever overwriting an
 /// existing destination.
 ///
-/// Copies `src` into a uniquely named sibling temporary file (`.explorerrs-tmp-<pid>-<seq>`)
-/// inside `dst.parent()`, syncs and verifies that the copied byte count matches the source size,
-/// atomically promotes the temporary file to `dst` via [`move_same_volume_atomic`], and finally
-/// removes `src`. Any failure prior to promotion deletes the temporary file automatically via an
-/// RAII guard, leaving both `src` and any existing `dst` untouched.
+/// Rejects symlinks, junctions, directories, and other non-regular files via `symlink_metadata`
+/// before opening `src`. Copies `src` into a uniquely named sibling temporary file
+/// (`.explorerrs-tmp-<pid>-<seq>`) inside `dst.parent()`, syncs and verifies that the copied byte
+/// count matches the source size, atomically promotes the temporary file to `dst` via
+/// [`move_same_volume_atomic`], and finally removes `src`. Any failure prior to promotion deletes
+/// the temporary file automatically via an RAII guard; if removing `src` fails after promotion,
+/// the newly created `dst` is immediately rolled back on a best-effort basis so no orphan
+/// duplicate remains.
 ///
 /// # Errors
 ///
 /// - Returns [`FsError::InvalidPath`] if `src` or `dst` is empty, contains NUL, or `dst` has no
 ///   parent directory.
-/// - Returns [`FsError::Io`] if `dst` already exists, `src` cannot be opened or is a directory,
+/// - Returns [`FsError::Io`] if `dst` already exists, `src` cannot be opened or is a symlink,
+///   junction, directory, or other non-regular file (`ErrorKind::InvalidInput`),
 ///   copying/verification fails, or removing `src` fails.
 /// - Returns [`FsError::Win32`] if the final atomic promotion fails (for example on a concurrent
 ///   destination collision).
@@ -150,15 +154,11 @@ pub fn move_cross_volume_safe(src: &Path, dst: &Path) -> Result<(), FsError> {
         });
     }
 
-    let mut src_file = File::open(&src_fs).map_err(|source| FsError::Io {
+    let symlink_meta = fs::symlink_metadata(&src_fs).map_err(|source| FsError::Io {
         path: src.to_path_buf(),
         source,
     })?;
-    let src_meta = src_file.metadata().map_err(|source| FsError::Io {
-        path: src.to_path_buf(),
-        source,
-    })?;
-    if src_meta.is_dir() {
+    if symlink_meta.file_type().is_symlink() || symlink_meta.is_dir() || !symlink_meta.is_file() {
         return Err(FsError::Io {
             path: src.to_path_buf(),
             source: io::Error::new(
@@ -167,7 +167,25 @@ pub fn move_cross_volume_safe(src: &Path, dst: &Path) -> Result<(), FsError> {
             ),
         });
     }
-    let expected_len = src_meta.len();
+
+    let mut src_file = File::open(&src_fs).map_err(|source| FsError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let handle_meta = src_file.metadata().map_err(|source| FsError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    if handle_meta.is_dir() || !handle_meta.is_file() {
+        return Err(FsError::Io {
+            path: src.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "move_cross_volume_safe only supports regular files",
+            ),
+        });
+    }
+    let expected_len = handle_meta.len();
 
     let mut temp_guard = create_unique_sibling_temp(dst_parent)?;
     let tmp_path = temp_guard.path().to_path_buf();
@@ -212,10 +230,22 @@ pub fn move_cross_volume_safe(src: &Path, dst: &Path) -> Result<(), FsError> {
     move_same_volume_atomic(&tmp_path, &dst_abs)?;
     temp_guard.disarm();
 
-    fs::remove_file(&src_fs).map_err(|source| FsError::Io {
-        path: src.to_path_buf(),
-        source,
-    })
+    if let Err(source) = fs::remove_file(&src_fs) {
+        if let Err(rb_err) = fs::remove_file(&dst_fs) {
+            tracing::warn!(
+                src = %src.display(),
+                dst = %dst.display(),
+                error = %rb_err,
+                "failed to roll back destination after source unlink failure"
+            );
+        }
+        return Err(FsError::Io {
+            path: src.to_path_buf(),
+            source,
+        });
+    }
+
+    Ok(())
 }
 
 /// Returns the current user's Windows UI language identifier (`LANGID`) via
@@ -251,7 +281,8 @@ pub enum ShellOpKind {
         /// Destination directory that receives the moved items.
         dst_dir: PathBuf,
     },
-    /// Sends one or more paths to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+    /// Sends one or more paths to the Windows Recycle Bin (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE
+    /// | FOF_WANTNUKEWARNING`).
     Recycle {
         /// Paths to recycle.
         paths: Vec<PathBuf>,
@@ -317,9 +348,10 @@ impl Drop for ComStaGuard {
 /// Dedicated single-threaded COM apartment (STA) worker executing native Windows `IFileOperation`
 /// requests (copy, move, recycle, permanent delete, and rename).
 ///
-/// Operations run with `FOFX_SHOWELEVATIONPROMPT` (`FOF_ALLOWUNDO` added for
-/// [`ShellOpKind::Recycle`]) and optional parent window attachment via `SetOwnerWindow`,
-/// delegating progress, conflict resolution, and UAC prompts to Windows Shell dialogs.
+/// Operations run with `FOFX_SHOWELEVATIONPROMPT` (`FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE |
+/// FOF_WANTNUKEWARNING` added for [`ShellOpKind::Recycle`]) and optional parent window attachment
+/// via `SetOwnerWindow` (ignoring zero handles), delegating progress, conflict resolution, and UAC
+/// prompts to Windows Shell dialogs.
 ///
 /// Dropping [`ShellOpWorker`] closes its request channel and joins the background STA thread
 /// cleanly so `CoUninitialize` always runs.
@@ -441,6 +473,13 @@ impl Drop for ShellOpWorker {
 /// Opens the native Windows Properties dialog for `path` using `ShellExecuteExW` (`"properties"`
 /// verb with `SEE_MASK_INVOKEIDLIST`).
 ///
+/// # COM Threading Requirement
+///
+/// Callers must invoke this function from a thread initialized in a single-threaded COM apartment
+/// (STA, for example via `CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`
+/// or on the GPUI/Win32 UI thread), as required by Windows Shell for `ShellExecuteExW` with
+/// `SEE_MASK_INVOKEIDLIST`.
+///
 /// # Errors
 ///
 /// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
@@ -473,6 +512,12 @@ pub fn open_properties_dialog(path: &Path, owner_hwnd: Option<isize>) -> Result<
 
 /// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on
 /// `"shell:RecycleBinFolder"`).
+///
+/// # COM Threading Requirement
+///
+/// Callers must invoke this function from a thread initialized in a single-threaded COM apartment
+/// (STA, for example via `CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)`
+/// or on the GPUI/Win32 UI thread), as required by Windows Shell for `ShellExecuteExW`.
 ///
 /// # Errors
 ///
@@ -594,7 +639,9 @@ fn execute_shell_op(op: &ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), F
         })?;
 
     let flags = match op {
-        ShellOpKind::Recycle { .. } => FOFX_SHOWELEVATIONPROMPT | FOF_ALLOWUNDO,
+        ShellOpKind::Recycle { .. } => {
+            FOFX_SHOWELEVATIONPROMPT | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
+        }
         ShellOpKind::Copy { .. }
         | ShellOpKind::Move { .. }
         | ShellOpKind::DeletePermanent { .. }
@@ -612,12 +659,12 @@ fn execute_shell_op(op: &ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), F
         path: None,
     })?;
 
-    if let Some(hwnd) = owner_hwnd {
+    if let Some(hwnd) = owner_hwnd.filter(|&raw| raw != 0) {
         #[expect(
             unsafe_code,
             reason = "Binding optional owner HWND to IFileOperation dialogs"
         )]
-        // SAFETY: `file_op` is valid on this STA thread and `hwnd` is an opaque Win32 handle.
+        // SAFETY: `file_op` is valid on this STA thread and `hwnd` is a non-zero opaque Win32 handle.
         unsafe { file_op.SetOwnerWindow(hwnd_from_isize(hwnd)) }.map_err(|err| FsError::Win32 {
             api: "IFileOperation::SetOwnerWindow",
             code: win32_code_from_error(&err),
@@ -650,25 +697,16 @@ fn classify_perform_operations_result(
     perform_result: windows::core::Result<()>,
     aborted_result: windows::core::Result<bool>,
 ) -> Result<(), FsError> {
-    if matches!(aborted_result, Ok(true)) {
-        return Err(FsError::Cancelled);
-    }
-
-    if let Err(err) = perform_result {
-        if is_shell_cancelled_error(&err) {
-            return Err(FsError::Cancelled);
-        }
-        return Err(FsError::Win32 {
+    match (perform_result, aborted_result) {
+        (_, Ok(true)) => Err(FsError::Cancelled),
+        (Err(err), _) if is_shell_cancelled_error(&err) => Err(FsError::Cancelled),
+        (Err(err), _) => Err(FsError::Win32 {
             api: "IFileOperation::PerformOperations",
             code: win32_code_from_error(&err),
             path: None,
-        });
-    }
-
-    match aborted_result {
-        Ok(true) => Err(FsError::Cancelled),
-        Ok(false) => Ok(()),
-        Err(err) => Err(FsError::Win32 {
+        }),
+        (Ok(()), Ok(false)) => Ok(()),
+        (Ok(()), Err(err)) => Err(FsError::Win32 {
             api: "IFileOperation::GetAnyOperationsAborted",
             code: win32_code_from_error(&err),
             path: None,
@@ -956,7 +994,10 @@ mod tests {
         let dst = tmp.path().join("moved_folder");
 
         let err = move_cross_volume_safe(&src_dir, &dst).unwrap_err();
-        assert!(matches!(err, FsError::Io { .. }));
+        assert!(matches!(
+            err,
+            FsError::Io { ref source, .. } if source.kind() == io::ErrorKind::InvalidInput
+        ));
         assert!(src_dir.is_dir());
         assert!(!dst.exists());
 

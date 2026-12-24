@@ -5,9 +5,11 @@ use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use compact_str::CompactString;
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::ZipArchive;
 
 use crate::{EntryFlags, ExtId, ExtInterner, FileEntry, FsError, to_extended_win32_path};
@@ -32,7 +34,10 @@ pub fn list_zip_dir(
     interner: &ExtInterner,
 ) -> Result<Vec<FileEntry>, FsError> {
     validate_host_path(archive_path)?;
-    let prefix = normalize_inner_dir(inner_dir)?;
+    let folded_prefix: Vec<CompactString> = normalize_inner_dir(inner_dir)?
+        .into_iter()
+        .map(|seg| fold_name(&seg))
+        .collect();
     let archive = open_zip_archive(archive_path)?;
 
     let mut dirs: HashMap<CompactString, FileEntry> = HashMap::new();
@@ -43,12 +48,12 @@ pub fn list_zip_dir(
         let raw_name = entry.name()?;
         let segments = validate_archive_entry_name(&raw_name, entry.enclosed_name())?;
 
-        if segments.len() <= prefix.len() || segments[..prefix.len()] != prefix[..] {
+        if !prefix_matches_folded(&segments, &folded_prefix) {
             continue;
         }
 
-        let child = &segments[prefix.len()];
-        let is_nested = segments.len() > prefix.len() + 1;
+        let child = &segments[folded_prefix.len()];
+        let is_nested = segments.len() > folded_prefix.len() + 1;
         let is_explicit_dir =
             !is_nested && (entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\'));
 
@@ -116,18 +121,22 @@ pub fn list_zip_dir(
 /// Safely extracts entries from `archive_path` into `dest_dir` via streaming [`std::io::copy`].
 ///
 /// When `entry_names` is `None`, all entries in the archive are extracted. When `Some(names)` is
-/// provided, entries matching any requested relative file path or directory prefix are extracted.
+/// provided, entries matching any requested relative file path or directory prefix
+/// (case-insensitively across path segments, matching [`list_zip_dir`]) are extracted.
 ///
 /// Every entry in the archive is pre-validated for Zip Slip traversal before writing any bytes to
-/// disk, symbolic link entries are rejected, and every target parent directory is canonicalized
-/// and verified to stay strictly within `dest_dir`.
+/// disk, symbolic link entries are rejected, `dest_dir` is accessed via an extended `\\?\` path
+/// so destinations exceeding `MAX_PATH` succeed, and every intermediate directory component and
+/// target file path is checked against pre-existing symlinks/reparse points and verified to stay
+/// strictly within `dest_dir`.
 ///
 /// Returns the number of regular files written to `dest_dir`.
 ///
 /// # Errors
 ///
 /// - Returns [`FsError::InvalidPath`] if `archive_path`, `dest_dir`, any requested entry name, or
-///   any entry inside the archive fails path validation or containment checks (including symlinks).
+///   any entry inside the archive fails path validation or containment checks (including symlinks
+///   or pre-existing reparse points/junctions inside `dest_dir`).
 /// - Returns [`FsError::Io`] if opening the archive, creating directories, or writing extracted
 ///   files fails.
 /// - Returns [`FsError::Zip`] if decoding the `.zip` archive fails.
@@ -156,10 +165,9 @@ pub fn extract_zip_entries(
             continue;
         }
 
-        let normalized_key = segments.join("/");
         let is_selected = selectors
             .as_ref()
-            .is_none_or(|wanted| matches_selector(&normalized_key, wanted));
+            .is_none_or(|wanted| matches_selector(&segments, wanted));
         if !is_selected {
             continue;
         }
@@ -172,46 +180,52 @@ pub fn extract_zip_entries(
         let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
         plan.push(ValidatedExtractEntry {
             index: idx,
+            segments,
             rel_path,
             is_dir,
         });
     }
 
-    // Pass 2: create `dest_dir`, canonicalize it, and stream-extract with containment checks.
-    fs::create_dir_all(dest_dir).map_err(|source| FsError::Io {
+    // Pass 2: create `dest_dir` via extended `\\?\` path, canonicalize it, and stream-extract
+    // component-by-component while rejecting pre-existing symlinks and reparse points.
+    let dest_fs = extended_path_buf(dest_dir);
+    fs::create_dir_all(&dest_fs).map_err(|source| FsError::Io {
         path: dest_dir.to_path_buf(),
         source,
     })?;
-    let canonical_dest = fs::canonicalize(dest_dir).map_err(|source| FsError::Io {
+    let canonical_dest = fs::canonicalize(&dest_fs).map_err(|source| FsError::Io {
         path: dest_dir.to_path_buf(),
         source,
     })?;
 
     let mut extracted_files = 0_usize;
     for item in plan {
-        let target = canonical_dest.join(&item.rel_path);
         if item.is_dir {
-            fs::create_dir_all(&target).map_err(|source| FsError::Io {
-                path: target.clone(),
-                source,
-            })?;
-            verify_contained(&canonical_dest, &target, &item.rel_path)?;
+            ensure_safe_dir_chain(&canonical_dest, &item.segments, &item.rel_path)?;
             continue;
         }
 
-        let Some(parent) = target.parent() else {
+        let Some((file_name, parent_segments)) = item.segments.split_last() else {
             return Err(FsError::InvalidPath(item.rel_path));
         };
-        fs::create_dir_all(parent).map_err(|source| FsError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        let canonical_parent = verify_contained(&canonical_dest, parent, &item.rel_path)?;
-
-        let Some(file_name) = item.rel_path.file_name() else {
-            return Err(FsError::InvalidPath(item.rel_path));
-        };
+        let canonical_parent =
+            ensure_safe_dir_chain(&canonical_dest, parent_segments, &item.rel_path)?;
         let safe_target = canonical_parent.join(file_name);
+
+        match fs::symlink_metadata(&safe_target) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) || meta.is_dir() {
+                    return Err(FsError::InvalidPath(item.rel_path));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(FsError::Io {
+                    path: safe_target,
+                    source,
+                });
+            }
+        }
 
         let mut zip_file = archive.by_index(item.index)?;
         let mut out_file = File::create(&safe_target).map_err(|source| FsError::Io {
@@ -230,6 +244,7 @@ pub fn extract_zip_entries(
 
 struct ValidatedExtractEntry {
     index: usize,
+    segments: Vec<String>,
     rel_path: PathBuf,
     is_dir: bool,
 }
@@ -254,6 +269,48 @@ fn extended_path_buf(path: &Path) -> PathBuf {
     let wide = to_extended_win32_path(path);
     let trimmed = wide.strip_suffix(&[0]).unwrap_or(&wide);
     PathBuf::from(OsString::from_wide(trimmed))
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0
+}
+
+fn ensure_safe_dir_chain(
+    canonical_dest: &Path,
+    dir_segments: &[String],
+    rel_path: &Path,
+) -> Result<PathBuf, FsError> {
+    let mut cur = canonical_dest.to_path_buf();
+    for seg in dir_segments {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    return Err(FsError::InvalidPath(rel_path.to_path_buf()));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
+                Ok(()) => {}
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&cur).map_err(|source| FsError::Io {
+                        path: cur.clone(),
+                        source,
+                    })?;
+                    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                        return Err(FsError::InvalidPath(rel_path.to_path_buf()));
+                    }
+                }
+                Err(source) => {
+                    return Err(FsError::Io { path: cur, source });
+                }
+            },
+            Err(source) => {
+                return Err(FsError::Io { path: cur, source });
+            }
+        }
+        cur = verify_contained(canonical_dest, &cur, rel_path)?;
+    }
+    Ok(cur)
 }
 
 fn verify_contained(
@@ -344,27 +401,36 @@ fn normalize_inner_dir(inner_dir: &str) -> Result<Vec<String>, FsError> {
     Ok(segments)
 }
 
-fn normalize_selectors(names: &[&str]) -> Result<HashSet<String>, FsError> {
+fn prefix_matches_folded(segments: &[String], folded_prefix: &[CompactString]) -> bool {
+    segments.len() > folded_prefix.len()
+        && segments
+            .iter()
+            .zip(folded_prefix.iter())
+            .all(|(seg, pref)| fold_name(seg) == *pref)
+}
+
+fn normalize_selectors(names: &[&str]) -> Result<HashSet<Vec<CompactString>>, FsError> {
     let mut normalized = HashSet::with_capacity(names.len());
     for &name in names {
         let segments = normalize_inner_dir(name)?;
         if segments.is_empty() {
             return Err(FsError::InvalidPath(PathBuf::from(name)));
         }
-        normalized.insert(segments.join("/"));
+        let folded: Vec<CompactString> = segments.iter().map(|seg| fold_name(seg)).collect();
+        normalized.insert(folded);
     }
     Ok(normalized)
 }
 
-fn matches_selector(entry_key: &str, selectors: &HashSet<String>) -> bool {
-    if selectors.contains(entry_key) {
+fn matches_selector(entry_segments: &[String], selectors: &HashSet<Vec<CompactString>>) -> bool {
+    let folded_entry: Vec<CompactString> =
+        entry_segments.iter().map(|seg| fold_name(seg)).collect();
+    if selectors.contains(&folded_entry) {
         return true;
     }
-    selectors.iter().any(|prefix| {
-        entry_key
-            .strip_prefix(prefix.as_str())
-            .is_some_and(|rest| rest.starts_with('/'))
-    })
+    selectors
+        .iter()
+        .any(|prefix| folded_entry.starts_with(prefix.as_slice()))
 }
 
 fn path_from_segments(segments: &[String]) -> PathBuf {
@@ -431,7 +497,10 @@ fn zip_datetime_to_unix_ns(dt: Option<zip::DateTime>) -> i64 {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{normalize_inner_dir, validate_archive_entry_name, zip_datetime_to_unix_ns};
+    use super::{
+        matches_selector, normalize_inner_dir, normalize_selectors, validate_archive_entry_name,
+        zip_datetime_to_unix_ns,
+    };
     use crate::FsError;
 
     #[test]
@@ -503,5 +572,34 @@ mod tests {
             1_798_115_410_i64 * 1_000_000_000
         );
         assert_eq!(zip_datetime_to_unix_ns(None), 0);
+    }
+
+    #[test]
+    fn matches_selector_folds_case_across_segments_without_partial_name_matches() {
+        let selectors = normalize_selectors(&["Docs/", "Assets/Logo.PNG"]).unwrap();
+        assert!(matches_selector(
+            &["Docs".to_owned(), "a.txt".to_owned()],
+            &selectors
+        ));
+        assert!(matches_selector(
+            &["docs".to_owned(), "b.txt".to_owned()],
+            &selectors
+        ));
+        assert!(matches_selector(
+            &["DOCS".to_owned(), "sub".to_owned(), "c.txt".to_owned()],
+            &selectors
+        ));
+        assert!(matches_selector(
+            &["assets".to_owned(), "logo.png".to_owned()],
+            &selectors
+        ));
+        assert!(!matches_selector(
+            &["docs2".to_owned(), "a.txt".to_owned()],
+            &selectors
+        ));
+        assert!(!matches_selector(
+            &["assets".to_owned(), "logo.png.bak".to_owned()],
+            &selectors
+        ));
     }
 }

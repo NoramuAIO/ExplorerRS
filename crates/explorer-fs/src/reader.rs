@@ -4,9 +4,10 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use compact_str::CompactString;
-use crossbeam_channel::Sender;
+use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, WIN32_ERROR,
 };
@@ -46,6 +47,10 @@ const WINDOWS_TO_UNIX_EPOCH_TICKS: i128 = 116_444_736_000_000_000;
 
 // Frequency (in raw enumerated entries) at which generation-token cancellation is polled.
 const CANCEL_POLL_MASK: usize = 63;
+
+// Polling interval while waiting to send a chunk into a full bounded channel so stale generations
+// cancel promptly without hanging.
+const SEND_CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 // Upper bound on initial chunk `Vec` pre-allocation so extreme `ReadOptions` values cannot OOM.
 const MAX_PREALLOC_CHUNK: usize = 4096;
@@ -235,7 +240,7 @@ pub fn stream_directory(
                 if is_cancelled(generation, current_gen) {
                     return Err(FsError::Cancelled);
                 }
-                send_chunk(sink, generation, Vec::new(), true)?;
+                send_chunk(sink, generation, current_gen, Vec::new(), true)?;
                 return Ok(0);
             }
             return Err(FsError::Win32 {
@@ -279,7 +284,7 @@ pub fn stream_directory(
                 target_chunk_size = chunk_size;
                 let next_batch = Vec::with_capacity(target_chunk_size.min(MAX_PREALLOC_CHUNK));
                 let ready = std::mem::replace(&mut batch, next_batch);
-                send_chunk(sink, generation, ready, false)?;
+                send_chunk(sink, generation, current_gen, ready, false)?;
             }
         }
 
@@ -306,7 +311,7 @@ pub fn stream_directory(
         return Err(FsError::Cancelled);
     }
 
-    send_chunk(sink, generation, batch, true)?;
+    send_chunk(sink, generation, current_gen, batch, true)?;
     Ok(total_emitted)
 }
 
@@ -402,15 +407,36 @@ fn is_cancelled(generation: u64, current_gen: &AtomicU64) -> bool {
 fn send_chunk(
     sink: &Sender<DirChunk>,
     generation: u64,
+    current_gen: &AtomicU64,
     entries: Vec<FileEntry>,
     is_final: bool,
 ) -> Result<(), FsError> {
-    sink.send(DirChunk {
+    let mut chunk = DirChunk {
         generation,
         entries,
         is_final,
-    })
-    .map_err(|_| FsError::Cancelled)
+    };
+
+    match sink.try_send(chunk) {
+        Ok(()) => return Ok(()),
+        Err(TrySendError::Disconnected(_)) => return Err(FsError::Cancelled),
+        Err(TrySendError::Full(returned)) => {
+            chunk = returned;
+        }
+    }
+
+    loop {
+        if is_cancelled(generation, current_gen) {
+            return Err(FsError::Cancelled);
+        }
+        match sink.send_timeout(chunk, SEND_CANCEL_POLL_INTERVAL) {
+            Ok(()) => return Ok(()),
+            Err(SendTimeoutError::Disconnected(_)) => return Err(FsError::Cancelled),
+            Err(SendTimeoutError::Timeout(returned)) => {
+                chunk = returned;
+            }
+        }
+    }
 }
 
 fn build_search_pattern(dir: &Path) -> Result<Vec<u16>, FsError> {

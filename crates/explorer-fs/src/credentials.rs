@@ -78,10 +78,10 @@ impl Drop for CredGuard {
 impl CredentialStore for WindowsCredentialStore {
     fn set_secret(&self, key: &str, secret: &str) -> Result<(), FsError> {
         let mut target_wide = encode_target_wide(key)?;
-        let mut blob = secret.as_bytes().to_vec();
-        let blob_len = u32::try_from(blob.len()).map_err(|_| {
+        let blob_len = u32::try_from(secret.len()).map_err(|_| {
             FsError::Credential("credential secret exceeds maximum Win32 blob length".to_owned())
         })?;
+        let mut blob = secret.as_bytes().to_vec();
 
         let cred = CREDENTIALW {
             Type: CRED_TYPE_GENERIC,
@@ -104,8 +104,7 @@ impl CredentialStore for WindowsCredentialStore {
         // buffers for the entire duration of the `CredWriteW` call.
         let result = unsafe { CredWriteW(&raw const cred, 0) };
 
-        blob.fill(0);
-        compiler_fence(Ordering::SeqCst);
+        zeroize_bytes(&mut blob);
 
         result.map_err(|err| {
             FsError::Credential(format!(
@@ -167,8 +166,11 @@ impl CredentialStore for WindowsCredentialStore {
             }
         };
 
-        let secret = String::from_utf8(bytes)
-            .map_err(|_| FsError::Credential("stored credential is not valid UTF-8".to_owned()))?;
+        let secret = String::from_utf8(bytes).map_err(|err| {
+            let mut raw = err.into_bytes();
+            zeroize_bytes(&mut raw);
+            FsError::Credential("stored credential is not valid UTF-8".to_owned())
+        })?;
         Ok(Some(secret))
     }
 
@@ -263,6 +265,21 @@ fn encode_target_wide(key: &str) -> Result<Vec<u16>, FsError> {
     Ok(wide)
 }
 
+fn zeroize_bytes(buf: &mut [u8]) {
+    for byte in buf {
+        #[expect(
+            unsafe_code,
+            reason = "Using volatile byte writes so LLVM cannot elide secret buffer zeroization"
+        )]
+        // SAFETY: `byte` is a valid, aligned, exclusively borrowed mutable reference to an element
+        // inside `buf`.
+        unsafe {
+            ptr::write_volatile(byte, 0);
+        }
+    }
+    compiler_fence(Ordering::SeqCst);
+}
+
 fn win32_code_from_error(err: &windows::core::Error) -> u32 {
     WIN32_ERROR::from_error(err).map_or_else(|| err.code().0.cast_unsigned(), |code| code.0)
 }
@@ -271,7 +288,7 @@ fn win32_code_from_error(err: &windows::core::Error) -> u32 {
 mod tests {
     use super::{
         CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
-        normalize_target_name,
+        normalize_target_name, zeroize_bytes,
     };
     use crate::FsError;
 
@@ -309,5 +326,12 @@ mod tests {
         let debug_output = format!("{store:?}");
         assert!(!debug_output.contains("super-secret-api-key"));
         assert!(debug_output.contains("entry_count: 1"));
+    }
+
+    #[test]
+    fn zeroize_bytes_scrubs_buffer_to_all_zeroes() {
+        let mut secret_buf = b"sk-live-secret-token".to_vec();
+        zeroize_bytes(&mut secret_buf);
+        assert!(secret_buf.iter().all(|&b| b == 0));
     }
 }

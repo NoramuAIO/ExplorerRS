@@ -2,9 +2,11 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
@@ -21,8 +23,8 @@ use explorer_fs::{
 use tempfile::TempDir;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, LockFile,
-    SetFileAttributesW, UnlockFile,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
+    LockFile, SetFileAttributesW, UnlockFile,
 };
 use windows::core::PCWSTR;
 use zip::ZipWriter;
@@ -231,6 +233,45 @@ fn stream_directory_cancels_mid_scan_when_generation_changes() {
     drop(tx2);
     assert!(matches!(stale, Err(FsError::Cancelled)));
     assert!(rx2.try_recv().is_err());
+}
+
+#[test]
+fn stream_directory_cancels_promptly_when_bounded_channel_is_full() {
+    let tmp = TempDir::new().unwrap();
+    for idx in 0..80_usize {
+        fs::write(tmp.path().join(format!("queued_{idx:03}.txt")), b"data").unwrap();
+    }
+
+    let interner = Arc::new(ExtInterner::new());
+    let current_gen = Arc::new(AtomicU64::new(11));
+    let (tx, _rx) = bounded::<DirChunk>(1);
+
+    let worker_dir = tmp.path().to_path_buf();
+    let worker_interner = Arc::clone(&interner);
+    let worker_gen = Arc::clone(&current_gen);
+    let handle = thread::spawn(move || {
+        let opts = ReadOptions {
+            first_chunk_size: 8,
+            chunk_size: 8,
+            include_hidden: false,
+            include_system: false,
+        };
+        stream_directory(&worker_dir, &worker_interner, opts, 11, &worker_gen, &tx)
+    });
+
+    // Give the worker enough time to fill the capacity-1 channel and block on the second chunk
+    // while `_rx` remains alive and undrained.
+    thread::sleep(Duration::from_millis(30));
+    let cancel_start = Instant::now();
+    current_gen.store(12, Ordering::Relaxed);
+
+    let result = handle.join().unwrap();
+    let cancel_elapsed = cancel_start.elapsed();
+    assert!(matches!(result, Err(FsError::Cancelled)));
+    assert!(
+        cancel_elapsed < Duration::from_millis(500),
+        "bounded-channel cancellation took {cancel_elapsed:?}, expected < 500 ms"
+    );
 }
 
 #[test]
@@ -732,8 +773,8 @@ fn move_cross_volume_safe_cleans_up_temp_file_when_source_read_fails_mid_copy() 
     let dst = dst_dir.join("locked.bin");
     fs::write(&src, [0xAB_u8; 4096]).unwrap();
 
-    // Lock the second half of `src` via Win32 `LockFile` so `move_cross_volume_safe` opens `src`,
-    // creates the sibling temp file, begins streaming `io::copy`, and then fails mid-copy with
+    // Lock the full 4096-byte range of `src` via Win32 `LockFile` so `move_cross_volume_safe`
+    // opens `src`, creates the sibling temp file, and then fails during `io::copy` with
     // `ERROR_LOCK_VIOLATION`.
     let lock_holder = fs::OpenOptions::new()
         .read(true)
@@ -771,6 +812,165 @@ fn move_cross_volume_safe_cleans_up_temp_file_when_source_read_fails_mid_copy() 
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(dst_entries, Vec::<String>::new());
+}
+
+fn create_ntfs_junction(link: &Path, target: &Path) -> io::Result<()> {
+    let output = Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(format!(
+            "mklink /J failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn move_cross_volume_safe_rejects_directories_junctions_and_symlinks_with_invalid_input() {
+    let tmp = TempDir::new().unwrap();
+    let dst_dir = tmp.path().join("dst_dir");
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    // 1. Plain directory must be rejected with `ErrorKind::InvalidInput`.
+    let plain_dir = tmp.path().join("plain_dir");
+    fs::create_dir(&plain_dir).unwrap();
+    fs::write(plain_dir.join("child.txt"), b"stay").unwrap();
+    let dst_plain = dst_dir.join("plain_out");
+    let err_dir = move_cross_volume_safe(&plain_dir, &dst_plain).unwrap_err();
+    match err_dir {
+        FsError::Io { source, .. } => assert_eq!(
+            source.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for directory, got {source:?}"
+        ),
+        other => panic!("expected FsError::Io(InvalidInput) for directory, got {other:?}"),
+    }
+    assert!(plain_dir.is_dir());
+    assert!(!dst_plain.exists());
+
+    // 2. NTFS directory junction must be rejected with `ErrorKind::InvalidInput`.
+    let target_dir = tmp.path().join("junction_target");
+    fs::create_dir(&target_dir).unwrap();
+    fs::write(target_dir.join("secret.txt"), b"secret-bytes").unwrap();
+    let junction_path = tmp.path().join("dir_junction");
+    create_ntfs_junction(&junction_path, &target_dir).unwrap();
+
+    let dst_junction = dst_dir.join("junction_out");
+    let err_junction = move_cross_volume_safe(&junction_path, &dst_junction).unwrap_err();
+    match err_junction {
+        FsError::Io { source, .. } => assert_eq!(
+            source.kind(),
+            io::ErrorKind::InvalidInput,
+            "expected InvalidInput for junction, got {source:?}"
+        ),
+        other => panic!("expected FsError::Io(InvalidInput) for junction, got {other:?}"),
+    }
+    assert!(fs::symlink_metadata(&junction_path).is_ok());
+    assert_eq!(
+        fs::read(target_dir.join("secret.txt")).unwrap(),
+        b"secret-bytes"
+    );
+    assert!(!dst_junction.exists());
+
+    // 3. File symlink (when host permits symlink creation without elevation) must be rejected
+    //    with `ErrorKind::InvalidInput` without copying target bytes or removing the symlink.
+    let target_file = tmp.path().join("real_target.txt");
+    fs::write(&target_file, b"symlink-target-payload").unwrap();
+    let file_symlink = tmp.path().join("file_link.txt");
+    match std::os::windows::fs::symlink_file(&target_file, &file_symlink) {
+        Ok(()) => {
+            let dst_symlink = dst_dir.join("symlink_out.txt");
+            let err_symlink = move_cross_volume_safe(&file_symlink, &dst_symlink).unwrap_err();
+            match err_symlink {
+                FsError::Io { source, .. } => assert_eq!(
+                    source.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "expected InvalidInput for file symlink, got {source:?}"
+                ),
+                other => {
+                    panic!("expected FsError::Io(InvalidInput) for file symlink, got {other:?}")
+                }
+            }
+            assert!(
+                fs::symlink_metadata(&file_symlink)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read(&target_file).unwrap(), b"symlink-target-payload");
+            assert!(!dst_symlink.exists());
+        }
+        Err(err) if err.raw_os_error() == Some(1314) => {
+            // ERROR_PRIVILEGE_NOT_HELD: non-elevated Windows without Developer Mode cannot
+            // create file symlinks; directory and junction coverage above still runs.
+        }
+        Err(err) => panic!("unexpected error creating test file symlink: {err:?}"),
+    }
+
+    // Zero orphan temp files should remain in `dst_dir`.
+    let dst_entries: Vec<_> = fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(dst_entries, Vec::<String>::new());
+
+    let _ = fs::remove_dir(&junction_path);
+}
+
+#[test]
+fn move_cross_volume_safe_rolls_back_destination_when_source_unlink_fails() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src_dir");
+    let dst_dir = tmp.path().join("dst_dir");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let src = src_dir.join("pinned.bin");
+    let dst = dst_dir.join("pinned.bin");
+    let payload = b"must-not-duplicate-on-unlink-failure";
+    fs::write(&src, payload).unwrap();
+
+    // Hold `src` open with `FILE_SHARE_READ` ONLY (no `FILE_SHARE_DELETE`) so `File::open(&src)`
+    // succeeds during the copy phase, atomic promotion creates `dst`, and `fs::remove_file(&src)`
+    // fails with `ERROR_SHARING_VIOLATION`.
+    let pin_holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&src)
+        .unwrap();
+
+    let err = move_cross_volume_safe(&src, &dst).unwrap_err();
+    assert!(
+        matches!(err, FsError::Io { .. }),
+        "expected FsError::Io when unlinking pinned source fails, got: {err:?}"
+    );
+
+    drop(pin_holder);
+
+    assert_eq!(
+        fs::read(&src).unwrap(),
+        payload,
+        "source file must remain intact after failed unlink"
+    );
+    assert!(
+        !dst.exists(),
+        "destination must be rolled back when source unlink fails"
+    );
+
+    let dst_entries: Vec<_> = fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        dst_entries,
+        Vec::<String>::new(),
+        "zero orphan destination or temp files may remain in dst_dir"
+    );
 }
 
 #[test]
@@ -831,6 +1031,55 @@ fn shell_op_worker_spawns_handles_noop_and_validation_and_drops_cleanly() {
     assert!(
         drop_elapsed < Duration::from_millis(250),
         "dropping ShellOpWorker took {drop_elapsed:?}, expected < 250 ms"
+    );
+}
+
+#[test]
+fn shell_op_worker_exercises_com_file_operation_headlessly_on_missing_source() {
+    let tmp = TempDir::new().unwrap();
+    let missing_src = tmp.path().join("definitely-missing-source-file.bin");
+    let worker = ShellOpWorker::spawn().unwrap();
+
+    // Passing `Some(0)` exercises the zero-HWND guard, `CoCreateInstance(&FileOperation)`,
+    // `SetOperationFlags` (including `FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING`), and
+    // `SHCreateItemFromParsingName` without ever reaching `PerformOperations` or opening any UI.
+    let recycle_err = worker
+        .submit(
+            ShellOpKind::Recycle {
+                paths: vec![missing_src.clone()],
+            },
+            Some(0),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            recycle_err,
+            FsError::Win32 {
+                api: "SHCreateItemFromParsingName",
+                ..
+            }
+        ),
+        "expected SHCreateItemFromParsingName error for missing recycle source, got: {recycle_err:?}"
+    );
+
+    let copy_err = worker
+        .submit(
+            ShellOpKind::Copy {
+                srcs: vec![missing_src],
+                dst_dir: tmp.path().to_path_buf(),
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            copy_err,
+            FsError::Win32 {
+                api: "SHCreateItemFromParsingName",
+                ..
+            }
+        ),
+        "expected SHCreateItemFromParsingName error for missing copy source, got: {copy_err:?}"
     );
 }
 
@@ -1006,6 +1255,170 @@ fn archive_lists_nested_directories_and_extracts_cleanly() {
     );
     assert!(!dir_dest.join("README.MD").exists());
     assert!(!dir_dest.join("assets").exists());
+}
+
+#[test]
+fn archive_extract_rejects_preexisting_junction_without_writing_outside() {
+    let tmp = TempDir::new().unwrap();
+    let outside_dir = tmp.path().join("outside");
+    let dest_dir = tmp.path().join("dest");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::create_dir_all(&dest_dir).unwrap();
+
+    let junction_dir = dest_dir.join("escape");
+    create_ntfs_junction(&junction_dir, &outside_dir).unwrap();
+
+    let zip_path = tmp.path().join("junction_traversal.zip");
+    write_test_zip(
+        &zip_path,
+        &[
+            ("escape/nested/", None),
+            ("escape/nested/evil.txt", Some(b"escaped-payload")),
+        ],
+    )
+    .unwrap();
+
+    let err = extract_zip_entries(&zip_path, None, &dest_dir).unwrap_err();
+    assert!(
+        matches!(err, FsError::InvalidPath(_)),
+        "expected FsError::InvalidPath when extracting through pre-existing junction, got: {err:?}"
+    );
+
+    let outside_entries: Vec<_> = fs::read_dir(&outside_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        outside_entries,
+        Vec::<String>::new(),
+        "zero directories or files may be created outside dest_dir via pre-existing junction"
+    );
+
+    // Also reject a file-only entry (no explicit directory record) traversing through the junction.
+    let file_only_zip_path = tmp.path().join("junction_file_only.zip");
+    write_test_zip(
+        &file_only_zip_path,
+        &[("escape/implicit_sub/evil.txt", Some(b"escaped-file-only"))],
+    )
+    .unwrap();
+    let file_only_err = extract_zip_entries(&file_only_zip_path, None, &dest_dir).unwrap_err();
+    assert!(
+        matches!(file_only_err, FsError::InvalidPath(_)),
+        "expected FsError::InvalidPath for file-only entry traversing junction, got: {file_only_err:?}"
+    );
+    let outside_entries_after: Vec<_> = fs::read_dir(&outside_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(outside_entries_after, Vec::<String>::new());
+
+    // Also reject a file entry colliding with a pre-existing junction at the leaf path.
+    let leaf_zip_path = tmp.path().join("leaf_junction.zip");
+    write_test_zip(&leaf_zip_path, &[("escape", Some(b"leaf-overwrite"))]).unwrap();
+    let leaf_err = extract_zip_entries(&leaf_zip_path, None, &dest_dir).unwrap_err();
+    assert!(
+        matches!(leaf_err, FsError::InvalidPath(_)),
+        "expected FsError::InvalidPath when target file collides with pre-existing junction, got: {leaf_err:?}"
+    );
+
+    let _ = fs::remove_dir(&junction_dir);
+}
+
+#[test]
+fn archive_extract_succeeds_into_dest_dir_exceeding_max_path() {
+    struct ExtendedDirCleanup(PathBuf);
+    impl Drop for ExtendedDirCleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let zip_path = tmp.path().join("long_dest.zip");
+    write_test_zip(
+        &zip_path,
+        &[
+            ("root.txt", Some(b"top-level")),
+            ("nested/deep/file.bin", Some(b"deep-payload")),
+        ],
+    )
+    .unwrap();
+
+    let seg = "d".repeat(90);
+    let deep_root = tmp.path().join(&seg);
+    let long_dest = deep_root.join(&seg).join(&seg).join("extract_out");
+    assert!(
+        long_dest.as_os_str().len() > 260,
+        "test dest_dir must exceed MAX_PATH (260), got len={}",
+        long_dest.as_os_str().len()
+    );
+
+    let wide_deep_root = to_extended_win32_path(&deep_root);
+    let ext_deep_root = PathBuf::from(String::from_utf16_lossy(
+        &wide_deep_root[..wide_deep_root.len() - 1],
+    ));
+    let _cleanup = ExtendedDirCleanup(ext_deep_root);
+
+    let extracted = extract_zip_entries(&zip_path, None, &long_dest).unwrap();
+    assert_eq!(extracted, 2);
+
+    let wide_dest = to_extended_win32_path(&long_dest);
+    let ext_dest = PathBuf::from(String::from_utf16_lossy(&wide_dest[..wide_dest.len() - 1]));
+    assert_eq!(fs::read(ext_dest.join("root.txt")).unwrap(), b"top-level");
+    assert_eq!(
+        fs::read(ext_dest.join("nested").join("deep").join("file.bin")).unwrap(),
+        b"deep-payload"
+    );
+}
+
+#[test]
+fn archive_lists_and_extracts_case_colliding_directories_case_insensitively() {
+    let tmp = TempDir::new().unwrap();
+    let zip_path = tmp.path().join("case_dirs.zip");
+    write_test_zip(
+        &zip_path,
+        &[
+            ("Docs/a.txt", Some(b"alpha")),
+            ("docs/b.txt", Some(b"beta")),
+            ("other/c.txt", Some(b"gamma")),
+        ],
+    )
+    .unwrap();
+
+    let interner = ExtInterner::new();
+
+    // Root listing folds `Docs` and `docs` into a single `Docs` directory entry.
+    let root_entries = list_zip_dir(&zip_path, "", &interner).unwrap();
+    let docs_dirs: Vec<_> = root_entries
+        .iter()
+        .filter(|entry| entry.name_fold == "docs")
+        .collect();
+    assert_eq!(docs_dirs.len(), 1);
+    assert_eq!(docs_dirs[0].name.as_str(), "Docs");
+    assert!(docs_dirs[0].flags.is_dir());
+
+    // Listing both "Docs" and "DOCS" returns BOTH `a.txt` and `b.txt`.
+    let docs_exact = list_zip_dir(&zip_path, "Docs", &interner).unwrap();
+    let exact_names: HashSet<&str> = docs_exact.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(exact_names, HashSet::from(["a.txt", "b.txt"]));
+
+    let docs_upper = list_zip_dir(&zip_path, "DOCS", &interner).unwrap();
+    let upper_names: HashSet<&str> = docs_upper.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(upper_names, HashSet::from(["a.txt", "b.txt"]));
+
+    // Selective extraction with `"Docs/"` extracts both `a.txt` and `b.txt`, excluding `other/`.
+    let dest_dir = tmp.path().join("selected_docs");
+    let count = extract_zip_entries(&zip_path, Some(&["Docs/"]), &dest_dir).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(
+        fs::read(dest_dir.join("Docs").join("a.txt")).unwrap(),
+        b"alpha"
+    );
+    assert_eq!(
+        fs::read(dest_dir.join("Docs").join("b.txt")).unwrap(),
+        b"beta"
+    );
+    assert!(!dest_dir.join("other").exists());
 }
 
 #[test]

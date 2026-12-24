@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::ptr;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -45,6 +46,11 @@ const SEND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 // Upper bound on consecutive synchronous `ERROR_NOTIFY_ENUM_DIR` retries before terminating the
 // watcher to prevent a hot spin loop.
 const MAX_SYNC_OVERFLOW_RETRIES: usize = 3;
+
+// Maximum finite wait duration expressible by Win32 `WaitForMultipleObjects` (`u32::MAX` is
+// reserved for `INFINITE`). Clamping `debounce` to this ceiling prevents `Instant` overflow.
+const MAX_WAIT_MS: u32 = u32::MAX - 1;
+const MAX_DEBOUNCE: Duration = Duration::from_millis(0xFFFF_FFFE);
 
 const NOTIFY_FILTER: FILE_NOTIFY_CHANGE = FILE_NOTIFY_CHANGE(
     FILE_NOTIFY_CHANGE_FILE_NAME.0
@@ -262,16 +268,22 @@ impl Drop for LocalHandle {
 
 /// Owns all Win32 resources required for overlapped `ReadDirectoryChangesW` on the worker thread.
 ///
+/// The kernel-shared 64 KB buffer and `OVERLAPPED` control block are stored as raw heap pointers
+/// (allocated via `Box::into_raw`) rather than `Box<T>` so moving or mutably borrowing this struct
+/// while `io_in_flight == true` never triggers Rust `Box` uniqueness (`noalias`) retagging over
+/// kernel-mutated memory.
+///
 /// The [`Drop`] implementation ALWAYS cancels any in-flight overlapped request via `CancelIoEx`
-/// and awaits kernel completion via `GetOverlappedResult(..., true)` BEFORE any struct fields
-/// (`dir_handle`, `io_event`, `buffer`, `overlapped`) are dropped.
+/// and awaits kernel completion via `GetOverlappedResult(..., true)` BEFORE reclaiming both raw
+/// allocations via `Box::from_raw` and closing `dir_handle` and `io_event`.
 struct OverlappedWatchState {
     dir_handle: LocalHandle,
     io_event: LocalHandle,
-    // `Box<[u32]>` guarantees 4-byte (`DWORD`) alignment required by `ReadDirectoryChangesW`
-    // and keeps the 64 KB buffer pinned on the heap with zero stack temporary.
-    buffer: Box<[u32]>,
-    overlapped: Box<OVERLAPPED>,
+    // Heap-allocated 64 KB `[u32]` buffer (guaranteed 4-byte `DWORD` alignment) stored as a raw
+    // pointer to avoid `Box` aliasing UB while overlapped I/O is pending.
+    buffer: *mut [u32],
+    // Heap-allocated `OVERLAPPED` stored as a raw pointer for the same aliasing reason.
+    overlapped: *mut OVERLAPPED,
     io_in_flight: bool,
 }
 
@@ -279,14 +291,14 @@ impl OverlappedWatchState {
     fn init(root: &Path) -> Result<Self, FsError> {
         let dir_handle = open_watched_directory(root)?;
         let io_event = LocalHandle(create_manual_reset_event(Some(root))?);
-        let buffer = vec![0_u32; WATCH_BUFFER_WORDS].into_boxed_slice();
-        let overlapped = Box::new(OVERLAPPED::default());
+        let buffer_box = vec![0_u32; WATCH_BUFFER_WORDS].into_boxed_slice();
+        let overlapped_box = Box::new(OVERLAPPED::default());
 
         let mut state = Self {
             dir_handle,
             io_event,
-            buffer,
-            overlapped,
+            buffer: Box::into_raw(buffer_box),
+            overlapped: Box::into_raw(overlapped_box),
             io_in_flight: false,
         };
         state.arm_read(root)?;
@@ -307,32 +319,44 @@ impl OverlappedWatchState {
             path: Some(root.to_path_buf()),
         })?;
 
-        *self.overlapped = OVERLAPPED {
-            hEvent: self.io_event.raw(),
-            ..OVERLAPPED::default()
-        };
+        #[expect(
+            unsafe_code,
+            reason = "Initializing heap-allocated OVERLAPPED via raw pointer while no I/O is in flight"
+        )]
+        // SAFETY: `self.io_in_flight` is false so no overlapped kernel I/O is accessing
+        // `self.overlapped`; `self.overlapped` is a valid, aligned heap allocation created via
+        // `Box::into_raw` in `init` and remains live until `Drop`.
+        unsafe {
+            ptr::write(
+                self.overlapped,
+                OVERLAPPED {
+                    hEvent: self.io_event.raw(),
+                    ..OVERLAPPED::default()
+                },
+            );
+        }
 
         #[expect(
             unsafe_code,
-            reason = "Queuing asynchronous overlapped ReadDirectoryChangesW into heap-pinned DWORD-aligned buffer"
+            reason = "Queuing asynchronous overlapped ReadDirectoryChangesW into raw heap-allocated DWORD-aligned buffer"
         )]
         // SAFETY:
         // - `self.dir_handle` is a valid directory handle opened with `FILE_FLAG_OVERLAPPED`.
-        // - `self.buffer` is a heap-allocated, 4-byte aligned 64 KB buffer whose address remains
-        //   stable until `self` drops.
-        // - `self.overlapped` is heap-allocated with `hEvent` set to `self.io_event` and remains
-        //   at a stable address until the I/O completes.
+        // - `self.buffer` points to a heap-allocated, 4-byte aligned 64 KB `[u32]` buffer stored
+        //   as a raw pointer (no `Box` aliasing/retagging on move or `&mut self`).
+        // - `self.overlapped` points to a heap-allocated `OVERLAPPED` initialized with
+        //   `hEvent = self.io_event` and stored as a raw pointer.
         // - `Self::drop` guarantees `CancelIoEx` + `GetOverlappedResult(..., true)` finishes before
-        //   `self.buffer`, `self.overlapped`, or handles are freed.
+        //   reclaiming `self.overlapped` and `self.buffer` via `Box::from_raw`.
         let read_res = unsafe {
             ReadDirectoryChangesW(
                 self.dir_handle.raw(),
-                self.buffer.as_mut_ptr().cast(),
+                self.buffer.cast(),
                 WATCH_BUFFER_BYTES_U32,
                 false,
                 NOTIFY_FILTER,
                 None,
-                Some(&raw mut *self.overlapped),
+                Some(self.overlapped),
                 None,
             )
         };
@@ -360,12 +384,12 @@ impl OverlappedWatchState {
             unsafe_code,
             reason = "Collecting bytes transferred from completed overlapped ReadDirectoryChangesW request"
         )]
-        // SAFETY: `self.dir_handle` is valid, `self.overlapped` corresponds to the signaled
-        // in-flight `ReadDirectoryChangesW` request, and `bytes_transferred` is a valid stack `u32`.
+        // SAFETY: `self.dir_handle` is valid, `self.overlapped` is the raw pointer passed to the
+        // signaled `ReadDirectoryChangesW` request, and `bytes_transferred` is a valid stack `u32`.
         let result = unsafe {
             GetOverlappedResult(
                 self.dir_handle.raw(),
-                &raw const *self.overlapped,
+                self.overlapped.cast_const(),
                 &raw mut bytes_transferred,
                 true,
             )
@@ -395,13 +419,13 @@ impl OverlappedWatchState {
         let len = valid_len.min(WATCH_BUFFER_BYTES);
         #[expect(
             unsafe_code,
-            reason = "Viewing completed DWORD-aligned WatchBuffer as immutable byte slice for parsing"
+            reason = "Viewing completed DWORD-aligned watch buffer as immutable byte slice while no I/O is in flight"
         )]
         // SAFETY: `self.io_in_flight` is false so the kernel is not writing to `self.buffer`,
         // `self.buffer` holds `WATCH_BUFFER_BYTES` initialized bytes (`u32` has no padding), and
-        // `len <= WATCH_BUFFER_BYTES`.
+        // `len <= WATCH_BUFFER_BYTES`. The returned borrow ends before `arm_read` is called again.
         unsafe {
-            std::slice::from_raw_parts(self.buffer.as_ptr().cast::<u8>(), len)
+            std::slice::from_raw_parts(self.buffer.cast::<u8>().cast_const(), len)
         }
     }
 
@@ -414,10 +438,10 @@ impl OverlappedWatchState {
             unsafe_code,
             reason = "Cancelling in-flight overlapped ReadDirectoryChangesW before freeing buffer"
         )]
-        // SAFETY: `self.dir_handle` is a valid open directory handle and `self.overlapped` points
-        // to the heap-allocated `OVERLAPPED` registered with the pending `ReadDirectoryChangesW`.
+        // SAFETY: `self.dir_handle` is a valid open directory handle and `self.overlapped` is the
+        // raw pointer registered with the pending `ReadDirectoryChangesW` request.
         if let Err(err) =
-            unsafe { CancelIoEx(self.dir_handle.raw(), Some(&raw const *self.overlapped)) }
+            unsafe { CancelIoEx(self.dir_handle.raw(), Some(self.overlapped.cast_const())) }
         {
             tracing::debug!(
                 code = format_args!("0x{:08x}", win32_code_from_error(&err)),
@@ -430,13 +454,13 @@ impl OverlappedWatchState {
             unsafe_code,
             reason = "Awaiting completion of cancelled overlapped ReadDirectoryChangesW before drop"
         )]
-        // SAFETY: `self.dir_handle` is valid and `self.overlapped` is the exact `OVERLAPPED`
-        // passed to `ReadDirectoryChangesW`. Passing `bWait = true` guarantees the kernel no
-        // longer references `self.buffer` or `self.overlapped` once this call returns.
+        // SAFETY: `self.dir_handle` is valid and `self.overlapped` is the raw pointer passed to
+        // `ReadDirectoryChangesW`. Passing `bWait = true` guarantees the kernel no longer
+        // references `self.buffer` or `self.overlapped` once this call returns.
         if let Err(err) = unsafe {
             GetOverlappedResult(
                 self.dir_handle.raw(),
-                &raw const *self.overlapped,
+                self.overlapped.cast_const(),
                 &raw mut bytes_transferred,
                 true,
             )
@@ -455,6 +479,22 @@ impl OverlappedWatchState {
 impl Drop for OverlappedWatchState {
     fn drop(&mut self) {
         self.cancel_pending_io();
+        debug_assert!(!self.io_in_flight);
+
+        #[expect(
+            unsafe_code,
+            reason = "Reclaiming raw heap allocations for OVERLAPPED and 64 KB watch buffer after pending I/O completes"
+        )]
+        // SAFETY:
+        // - `self.cancel_pending_io()` has completed `GetOverlappedResult(..., true)` (or no I/O
+        //   was in flight), so the Windows kernel no longer accesses `self.overlapped` or
+        //   `self.buffer`.
+        // - Both pointers were produced by `Box::into_raw` in `OverlappedWatchState::init` and
+        //   are reclaimed exactly once here in `Drop`.
+        unsafe {
+            drop(Box::from_raw(self.overlapped));
+            drop(Box::from_raw(self.buffer));
+        }
     }
 }
 
@@ -609,7 +649,7 @@ fn handle_io_ready(
             match parse_notify_buffer(state.buffer_bytes(valid_len), pending_paths) {
                 ParseOutcome::Parsed => {
                     if !pending_paths.is_empty() && flush_deadline.is_none() {
-                        *flush_deadline = Some(Instant::now() + debounce);
+                        *flush_deadline = Some(compute_flush_deadline(Instant::now(), debounce));
                     }
                 }
                 ParseOutcome::RescanRequired => {
@@ -812,14 +852,19 @@ fn decode_utf16le_compact(bytes: &[u8]) -> CompactString {
     out
 }
 
+fn compute_flush_deadline(now: Instant, debounce: Duration) -> Instant {
+    let clamped = debounce.min(MAX_DEBOUNCE);
+    now.checked_add(clamped).unwrap_or(now)
+}
+
 fn duration_to_wait_ms(duration: Duration) -> u32 {
     let millis = duration.as_millis();
     let clamped = if millis == 0 {
         1
     } else {
-        millis.min(u128::from(u32::MAX - 1))
+        millis.min(u128::from(MAX_WAIT_MS))
     };
-    u32::try_from(clamped).unwrap_or(u32::MAX - 1)
+    u32::try_from(clamped).unwrap_or(MAX_WAIT_MS)
 }
 
 fn win32_code_from_error(err: &windows::core::Error) -> u32 {
@@ -829,17 +874,21 @@ fn win32_code_from_error(err: &windows::core::Error) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
-    use std::time::Duration;
+    use std::fs;
+    use std::time::{Duration, Instant};
 
     use compact_str::CompactString;
+    use tempfile::TempDir;
     use windows::Win32::Foundation::{
         ERROR_ACCESS_DENIED, ERROR_NOTIFY_ENUM_DIR, ERROR_OPERATION_ABORTED,
     };
 
     use super::{
-        DirWatcher, IoCompletion, ParseOutcome, WatchEvent, classify_overlapped_error,
-        duration_to_wait_ms, parse_notify_buffer,
+        DirWatcher, IoCompletion, MAX_DEBOUNCE, MAX_WAIT_MS, OverlappedWatchState, ParseOutcome,
+        WatchEvent, classify_overlapped_error, compute_flush_deadline, duration_to_wait_ms,
+        parse_notify_buffer,
     };
+    use crate::FsError;
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -978,6 +1027,50 @@ mod tests {
     fn duration_to_wait_ms_rounds_sub_millisecond_up_and_never_returns_infinite() {
         assert_eq!(duration_to_wait_ms(Duration::from_micros(200)), 1);
         assert_eq!(duration_to_wait_ms(Duration::from_millis(50)), 50);
-        assert_eq!(duration_to_wait_ms(Duration::MAX), u32::MAX - 1);
+        assert_eq!(duration_to_wait_ms(Duration::MAX), MAX_WAIT_MS);
+    }
+
+    #[test]
+    fn compute_flush_deadline_clamps_extreme_durations_without_panicking() {
+        assert_eq!(MAX_DEBOUNCE.as_millis(), u128::from(MAX_WAIT_MS));
+
+        let now = Instant::now();
+        assert_eq!(compute_flush_deadline(now, Duration::ZERO), now);
+        assert_eq!(
+            compute_flush_deadline(now, Duration::from_millis(50)),
+            now.checked_add(Duration::from_millis(50)).unwrap()
+        );
+
+        let clamped_max = compute_flush_deadline(now, Duration::MAX);
+        assert_eq!(clamped_max.saturating_duration_since(now), MAX_DEBOUNCE);
+
+        let clamped_secs = compute_flush_deadline(now, Duration::from_secs(u64::MAX));
+        assert_eq!(clamped_secs.saturating_duration_since(now), MAX_DEBOUNCE);
+    }
+
+    #[test]
+    fn overlapped_watch_state_moves_and_drops_cleanly_on_valid_and_invalid_paths() {
+        let tmp = TempDir::new().unwrap();
+
+        // Moving `OverlappedWatchState` by value while `io_in_flight == true` and then dropping it
+        // must cancel the overlapped I/O and reclaim both raw allocations cleanly.
+        let state = OverlappedWatchState::init(tmp.path()).unwrap();
+        assert!(state.io_in_flight);
+        let moved_state = state;
+        assert!(moved_state.io_in_flight);
+        drop(moved_state);
+
+        // Failing inside `arm_read` (regular file instead of directory) must run `Drop` cleanly
+        // with `io_in_flight == false` and reclaim both raw allocations without leaking.
+        let file_path = tmp.path().join("not_a_dir.txt");
+        fs::write(&file_path, b"data").unwrap();
+        let err = OverlappedWatchState::init(&file_path);
+        assert!(matches!(
+            err,
+            Err(FsError::Win32 {
+                api: "ReadDirectoryChangesW",
+                ..
+            })
+        ));
     }
 }

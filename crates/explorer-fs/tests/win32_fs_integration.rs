@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{bounded, unbounded};
+use crossbeam_channel::{RecvTimeoutError, TryRecvError, bounded, unbounded};
 use explorer_fs::{
     DirChunk, DirWatcher, DriveKind, EntryFlags, ExtId, ExtInterner, FsError, QuickAccessKind,
     ReadOptions, WatchEvent, known_quick_access_dirs, list_drives, stream_directory,
@@ -594,4 +594,31 @@ fn watcher_rejects_empty_missing_and_file_paths() {
             ..
         })
     ));
+}
+
+#[test]
+fn watcher_handles_duration_max_debounce_without_panicking() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (tx, rx) = unbounded::<WatchEvent>();
+
+    let watcher = DirWatcher::start(root.clone(), Duration::MAX, tx).unwrap();
+    fs::write(root.join("huge_debounce.txt"), b"trigger").unwrap();
+
+    // If the worker thread panicked on `Instant::now() + Duration::MAX`, `tx` would drop and
+    // `rx.recv_timeout` would return `Disconnected` instead of `Timeout`.
+    assert_eq!(
+        rx.recv_timeout(Duration::from_millis(50)),
+        Err(RecvTimeoutError::Timeout),
+        "watcher worker must remain alive without panicking on Duration::MAX debounce"
+    );
+
+    let stop_start = Instant::now();
+    watcher.stop();
+    let stop_elapsed = stop_start.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_millis(500),
+        "stopping Duration::MAX watcher took {stop_elapsed:?}, expected < 500 ms"
+    );
+    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
 }

@@ -8,6 +8,7 @@ pub mod error;
 pub mod i18n;
 pub mod settings;
 pub mod sort;
+pub mod state;
 
 pub use error::CoreError;
 pub use i18n::{Locale, TextKey, detect_system_locale, format_bytes, locale_from_lang_id, tr};
@@ -18,3 +19,7 @@ pub use settings::{
     default_settings_path, load_settings, save_settings_atomic,
 };
 pub use sort::{SortColumn, SortDirection, compare_natural, sort_entries};
+pub use state::{
+    AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, MAX_HISTORY_LEN, RightDrawer, TabId,
+    TabState, WindowId, WindowState,
+};

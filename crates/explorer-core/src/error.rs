@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::state::{TabId, WindowId};
+
 /// Structured error type returned by all fallible operations in `explorer-core`.
 #[derive(Debug, thiserror::Error)]
 pub enum CoreError {
@@ -30,6 +32,18 @@ pub enum CoreError {
     /// The supplied settings path is empty or does not refer to a file.
     #[error("invalid settings file path: `{}`", .0.display())]
     InvalidSettingsPath(PathBuf),
+
+    /// The referenced window identifier does not correspond to an open window.
+    #[error("invalid window id: {0}")]
+    InvalidWindow(WindowId),
+
+    /// The referenced tab identifier does not correspond to an open tab in the target window.
+    #[error("invalid tab id: {0}")]
+    InvalidTab(TabId),
+
+    /// An operation required an active focused window, but no window is currently open.
+    #[error("no active window available")]
+    NoActiveWindow,
 }
 
 #[cfg(test)]
@@ -41,6 +55,7 @@ mod tests {
     use explorer_fs::FsError;
 
     use super::CoreError;
+    use crate::state::{TabId, WindowId};
 
     fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 
@@ -64,5 +79,14 @@ mod tests {
 
         let invalid = CoreError::InvalidSettingsPath(PathBuf::from(r"C:\"));
         assert!(invalid.to_string().contains(r"C:\"));
+
+        let invalid_win = CoreError::InvalidWindow(WindowId(12));
+        assert!(invalid_win.to_string().contains("12"));
+
+        let invalid_tab = CoreError::InvalidTab(TabId(34));
+        assert!(invalid_tab.to_string().contains("34"));
+
+        let no_win = CoreError::NoActiveWindow;
+        assert!(no_win.to_string().contains("no active window"));
     }
 }

@@ -1,16 +1,18 @@
-//! Integration tests for Win32 directory streaming, drive enumeration, and known folders.
+//! Integration tests for Win32 directory streaming, watching, drive enumeration, and known folders.
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{bounded, unbounded};
 use explorer_fs::{
-    DirChunk, DriveKind, EntryFlags, ExtId, ExtInterner, FsError, QuickAccessKind, ReadOptions,
-    known_quick_access_dirs, list_drives, stream_directory, to_extended_win32_path,
+    DirChunk, DirWatcher, DriveKind, EntryFlags, ExtId, ExtInterner, FsError, QuickAccessKind,
+    ReadOptions, WatchEvent, known_quick_access_dirs, list_drives, stream_directory,
+    to_extended_win32_path,
 };
 use tempfile::TempDir;
 use windows::Win32::Storage::FileSystem::{
@@ -400,4 +402,196 @@ fn known_quick_access_dirs_returns_desktop_downloads_and_documents() {
             );
         }
     }
+}
+
+#[test]
+fn watcher_coalesces_rapid_burst_into_bounded_events() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (tx, rx) = unbounded::<WatchEvent>();
+
+    let watcher = DirWatcher::start(root.clone(), Duration::from_millis(50), tx).unwrap();
+
+    let expected: HashSet<String> = (0..50_usize)
+        .map(|idx| format!("burst_{idx:02}.txt"))
+        .collect();
+    for name in &expected {
+        fs::write(root.join(name), b"payload").unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut events_received = 0_usize;
+    let mut seen_paths = HashSet::with_capacity(50);
+
+    let first = rx
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .expect("expected WatchEvent::Changed within 500 ms of burst");
+    match first {
+        WatchEvent::Changed {
+            root: event_root,
+            rel_paths,
+        } => {
+            assert_eq!(event_root, root);
+            assert_ne!(rel_paths, Vec::<&str>::new());
+            let unique_in_batch: HashSet<_> = rel_paths.iter().collect();
+            assert_eq!(
+                unique_in_batch.len(),
+                rel_paths.len(),
+                "single debounced WatchEvent::Changed must not contain duplicate paths"
+            );
+            for path in rel_paths {
+                seen_paths.insert(path.to_string());
+            }
+        }
+        WatchEvent::RescanRequired { .. } => {
+            panic!("unexpected RescanRequired for small 50-file burst");
+        }
+    }
+    events_received += 1;
+
+    while seen_paths.len() < expected.len() && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(WatchEvent::Changed {
+                root: event_root,
+                rel_paths,
+            }) => {
+                assert_eq!(event_root, root);
+                events_received += 1;
+                let unique_in_batch: HashSet<_> = rel_paths.iter().collect();
+                assert_eq!(unique_in_batch.len(), rel_paths.len());
+                for path in rel_paths {
+                    seen_paths.insert(path.to_string());
+                }
+            }
+            Ok(WatchEvent::RescanRequired { .. }) => {
+                panic!("unexpected RescanRequired for small 50-file burst");
+            }
+            Err(_) => break,
+        }
+    }
+
+    watcher.stop();
+
+    assert!(
+        events_received < 15,
+        "expected burst of 50 files to coalesce into far fewer than 50 events, got {events_received}"
+    );
+    assert_eq!(
+        seen_paths, expected,
+        "expected all 50 burst filenames to be reported across coalesced events"
+    );
+}
+
+#[test]
+fn watcher_stops_cleanly_within_100ms_without_blocking() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+
+    let (tx_stop, _rx_stop) = unbounded::<WatchEvent>();
+    let watcher_stop = DirWatcher::start(root.clone(), Duration::from_millis(50), tx_stop).unwrap();
+    let stop_start = Instant::now();
+    watcher_stop.stop();
+    let stop_elapsed = stop_start.elapsed();
+    assert!(
+        stop_elapsed < Duration::from_millis(100),
+        "DirWatcher::stop() took {stop_elapsed:?}, expected < 100 ms"
+    );
+
+    let (tx_drop, _rx_drop) = unbounded::<WatchEvent>();
+    let watcher_drop = DirWatcher::start(root.clone(), Duration::from_millis(50), tx_drop).unwrap();
+    let drop_start = Instant::now();
+    drop(watcher_drop);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(100),
+        "dropping DirWatcher took {drop_elapsed:?}, expected < 100 ms"
+    );
+
+    // Stopping during a long (5 s) active debounce window must still exit promptly (< 100 ms).
+    let (tx_debouncing, _rx_debouncing) = unbounded::<WatchEvent>();
+    let watcher_debouncing =
+        DirWatcher::start(root.clone(), Duration::from_secs(5), tx_debouncing).unwrap();
+    fs::write(root.join("pending_debounce.txt"), b"trigger").unwrap();
+    thread::sleep(Duration::from_millis(15));
+    let debounce_stop_start = Instant::now();
+    watcher_debouncing.stop();
+    let debounce_stop_elapsed = debounce_stop_start.elapsed();
+    assert!(
+        debounce_stop_elapsed < Duration::from_millis(100),
+        "stopping DirWatcher during pending debounce took {debounce_stop_elapsed:?}, expected < 100 ms"
+    );
+}
+
+#[test]
+fn watcher_detects_repeated_modifications_rename_and_delete() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_path_buf();
+    let (tx, rx) = unbounded::<WatchEvent>();
+
+    let watcher = DirWatcher::start(root.clone(), Duration::from_millis(50), tx).unwrap();
+
+    let initial = root.join("draft.txt");
+    for idx in 0..20_u8 {
+        fs::write(&initial, [idx; 16]).unwrap();
+    }
+
+    let renamed = root.join("final.txt");
+    fs::rename(&initial, &renamed).unwrap();
+    fs::remove_file(&renamed).unwrap();
+
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let mut seen = HashSet::new();
+    while !(seen.contains("draft.txt") && seen.contains("final.txt")) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let Ok(event) = rx.recv_timeout(remaining) else {
+            break;
+        };
+        if let WatchEvent::Changed {
+            root: event_root,
+            rel_paths,
+        } = event
+        {
+            assert_eq!(event_root, root);
+            for p in rel_paths {
+                seen.insert(p.to_string());
+            }
+        }
+    }
+
+    watcher.stop();
+    assert!(seen.contains("draft.txt"), "missing draft.txt in {seen:?}");
+    assert!(seen.contains("final.txt"), "missing final.txt in {seen:?}");
+}
+
+#[test]
+fn watcher_rejects_empty_missing_and_file_paths() {
+    let (tx, _rx) = unbounded::<WatchEvent>();
+    let empty_err = DirWatcher::start(PathBuf::new(), Duration::from_millis(50), tx.clone());
+    assert!(matches!(empty_err, Err(FsError::InvalidPath(_))));
+
+    let tmp = TempDir::new().unwrap();
+    let missing = tmp.path().join("does-not-exist");
+    let missing_err = DirWatcher::start(missing, Duration::from_millis(50), tx.clone());
+    assert!(matches!(
+        missing_err,
+        Err(FsError::Win32 {
+            api: "CreateFileW",
+            ..
+        })
+    ));
+
+    let file_path = tmp.path().join("regular.txt");
+    fs::write(&file_path, b"not a dir").unwrap();
+    let file_err = DirWatcher::start(file_path, Duration::from_millis(50), tx);
+    assert!(matches!(
+        file_err,
+        Err(FsError::Win32 {
+            api: "ReadDirectoryChangesW",
+            ..
+        })
+    ));
 }

@@ -7,6 +7,7 @@ pub mod error;
 pub mod model;
 pub mod path;
 pub mod reader;
+pub mod watcher;
 
 pub use error::FsError;
 pub use model::{
@@ -14,3 +15,4 @@ pub use model::{
 };
 pub use path::{canonicalize_win32, to_extended_win32_path};
 pub use reader::{DirChunk, ReadOptions, known_quick_access_dirs, list_drives, stream_directory};
+pub use watcher::{DirWatcher, WatchEvent};

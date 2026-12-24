@@ -1,0 +1,50 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/explorer-fs",
+    "crates/explorer-core",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+missing_docs = "warn"
+
+[workspace.lints.cargo]
+# Workspace dependencies are pre-pinned for Milestones 1-4 before every crate consumes them.
+unused_workspace_dependencies = "allow"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -2 }
+perf = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+redundant_clone = { level = "deny", priority = 1 }
+needless_collect = { level = "deny", priority = 1 }
+large_enum_variant = { level = "deny", priority = 1 }
+unwrap_used = { level = "deny", priority = 1 }
+expect_used = { level = "deny", priority = 1 }
+
+[workspace.dependencies]
+windows = "0.101"
+compact_str = "0.10"
+crossbeam-channel = "0.5"
+parking_lot = "0.13"
+lru = "0.19"
+zip = "9"
+thiserror = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1.2"
+directories = "6"
+tracing = "0.1"
+rstest = "0.29"
+tempfile = "3.27"
+criterion = "0.8"

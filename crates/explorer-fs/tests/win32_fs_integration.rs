@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,8 +19,10 @@ use explorer_fs::{
     replace_file_atomic, stream_directory, system_ui_language_id, to_extended_win32_path,
 };
 use tempfile::TempDir;
+use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, LockFile,
+    SetFileAttributesW, UnlockFile,
 };
 use windows::core::PCWSTR;
 use zip::ZipWriter;
@@ -715,6 +718,59 @@ fn move_cross_volume_safe_preserves_bytes_and_rejects_existing_destination() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(dst_entries_after, vec!["archive.bin".to_owned()]);
+}
+
+#[test]
+fn move_cross_volume_safe_cleans_up_temp_file_when_source_read_fails_mid_copy() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src_dir");
+    let dst_dir = tmp.path().join("dst_dir");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let src = src_dir.join("locked.bin");
+    let dst = dst_dir.join("locked.bin");
+    fs::write(&src, [0xAB_u8; 4096]).unwrap();
+
+    // Lock the second half of `src` via Win32 `LockFile` so `move_cross_volume_safe` opens `src`,
+    // creates the sibling temp file, begins streaming `io::copy`, and then fails mid-copy with
+    // `ERROR_LOCK_VIOLATION`.
+    let lock_holder = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&src)
+        .unwrap();
+    let raw_handle = HANDLE(lock_holder.as_raw_handle());
+    #[expect(
+        unsafe_code,
+        reason = "Test locks a byte range on a fixture file to force a mid-copy read error"
+    )]
+    // SAFETY: `raw_handle` is owned by `lock_holder`, which remains open until after `UnlockFile`.
+    unsafe { LockFile(raw_handle, 0, 0, 4096, 0) }.unwrap();
+
+    let err = move_cross_volume_safe(&src, &dst).unwrap_err();
+    assert!(
+        matches!(err, FsError::Io { .. }),
+        "expected Io error on locked source read, got: {err:?}"
+    );
+
+    #[expect(
+        unsafe_code,
+        reason = "Test unlocks the fixture file byte range before releasing handle"
+    )]
+    // SAFETY: Matches the exact range locked on `raw_handle` above while `lock_holder` is alive.
+    unsafe { UnlockFile(raw_handle, 0, 0, 4096, 0) }.unwrap();
+    drop(lock_holder);
+
+    assert!(!dst.exists(), "failed copy must not create destination");
+    assert_eq!(fs::read(&src).unwrap(), [0xAB_u8; 4096]);
+
+    // Destination directory must contain zero orphan `.explorerrs-tmp-*` files.
+    let dst_entries: Vec<_> = fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(dst_entries, Vec::<String>::new());
 }
 
 #[test]

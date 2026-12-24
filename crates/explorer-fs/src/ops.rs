@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Sender, bounded, unbounded};
-use windows::Win32::Foundation::{HWND, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, WIN32_ERROR};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{
     MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -19,8 +19,9 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IShellItem,
-    SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, ShellExecuteExW,
+    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOFX_SHOWELEVATIONPROMPT, FileOperation,
+    IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
+    SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -168,20 +169,29 @@ pub fn move_cross_volume_safe(src: &Path, dst: &Path) -> Result<(), FsError> {
     }
     let expected_len = src_meta.len();
 
-    let (tmp_path, mut tmp_file) = create_unique_sibling_temp(dst_parent)?;
-    let mut temp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut temp_guard = create_unique_sibling_temp(dst_parent)?;
+    let tmp_path = temp_guard.path().to_path_buf();
 
-    let copied = io::copy(&mut src_file, &mut tmp_file).map_err(|source| FsError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
-    tmp_file.sync_data().map_err(|source| FsError::Io {
-        path: tmp_path.clone(),
-        source,
-    })?;
+    let copied = {
+        let Some(tmp_file) = temp_guard.file_mut() else {
+            return Err(FsError::Io {
+                path: tmp_path,
+                source: io::Error::other("temporary sibling file handle unavailable"),
+            });
+        };
+        let bytes = io::copy(&mut src_file, tmp_file).map_err(|source| FsError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        tmp_file.sync_data().map_err(|source| FsError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+        bytes
+    };
 
     // Release both Windows file handles before verifying metadata, renaming, and unlinking `src`.
-    drop(tmp_file);
+    temp_guard.close_file();
     drop(src_file);
 
     let actual_len = fs::metadata(&tmp_path)
@@ -493,12 +503,29 @@ pub fn open_system_recycle_bin() -> Result<(), FsError> {
 
 struct TempFileGuard {
     path: PathBuf,
+    file: Option<File>,
     armed: bool,
 }
 
 impl TempFileGuard {
-    const fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
+    const fn new(path: PathBuf, file: File) -> Self {
+        Self {
+            path,
+            file: Some(file),
+            armed: true,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn file_mut(&mut self) -> Option<&mut File> {
+        self.file.as_mut()
+    }
+
+    fn close_file(&mut self) {
+        self.file.take();
     }
 
     const fn disarm(&mut self) {
@@ -508,13 +535,16 @@ impl TempFileGuard {
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
+        // Always close the file handle BEFORE unlinking `self.path` so filesystems without
+        // delete-while-open semantics (FAT32/exFAT/SMB) do not fail with `ERROR_SHARING_VIOLATION`.
+        self.file.take();
         if self.armed {
             let _ = fs::remove_file(&self.path);
         }
     }
 }
 
-fn create_unique_sibling_temp(parent_dir: &Path) -> Result<(PathBuf, File), FsError> {
+fn create_unique_sibling_temp(parent_dir: &Path) -> Result<TempFileGuard, FsError> {
     let parent_fs = extended_path_buf(parent_dir);
     let pid = std::process::id();
 
@@ -526,7 +556,7 @@ fn create_unique_sibling_temp(parent_dir: &Path) -> Result<(PathBuf, File), FsEr
             .create_new(true)
             .open(&candidate)
         {
-            Ok(file) => return Ok((candidate, file)),
+            Ok(file) => return Ok(TempFileGuard::new(candidate, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => {
                 return Err(FsError::Io {
@@ -602,28 +632,53 @@ fn execute_shell_op(op: &ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), F
         reason = "Executing queued IFileOperation shell tasks on the STA worker thread"
     )]
     // SAFETY: `file_op` and all queued `IShellItem` arguments are valid COM interfaces.
-    unsafe { file_op.PerformOperations() }.map_err(|err| FsError::Win32 {
-        api: "IFileOperation::PerformOperations",
-        code: win32_code_from_error(&err),
-        path: None,
-    })?;
+    let perform_result = unsafe { file_op.PerformOperations() };
 
     #[expect(
         unsafe_code,
         reason = "Checking whether the user aborted any IFileOperation action"
     )]
-    // SAFETY: `file_op` is valid after `PerformOperations`.
-    let aborted = unsafe { file_op.GetAnyOperationsAborted() }.map_err(|err| FsError::Win32 {
-        api: "IFileOperation::GetAnyOperationsAborted",
-        code: win32_code_from_error(&err),
-        path: None,
-    })?;
+    // SAFETY: `file_op` remains a valid COM interface after `PerformOperations`, even when
+    // `PerformOperations` returned a failure HRESULT due to user cancellation.
+    let aborted_result =
+        unsafe { file_op.GetAnyOperationsAborted() }.map(windows::core::BOOL::as_bool);
 
-    if aborted.as_bool() {
+    classify_perform_operations_result(perform_result, aborted_result)
+}
+
+fn classify_perform_operations_result(
+    perform_result: windows::core::Result<()>,
+    aborted_result: windows::core::Result<bool>,
+) -> Result<(), FsError> {
+    if matches!(aborted_result, Ok(true)) {
         return Err(FsError::Cancelled);
     }
 
-    Ok(())
+    if let Err(err) = perform_result {
+        if is_shell_cancelled_error(&err) {
+            return Err(FsError::Cancelled);
+        }
+        return Err(FsError::Win32 {
+            api: "IFileOperation::PerformOperations",
+            code: win32_code_from_error(&err),
+            path: None,
+        });
+    }
+
+    match aborted_result {
+        Ok(true) => Err(FsError::Cancelled),
+        Ok(false) => Ok(()),
+        Err(err) => Err(FsError::Win32 {
+            api: "IFileOperation::GetAnyOperationsAborted",
+            code: win32_code_from_error(&err),
+            path: None,
+        }),
+    }
+}
+
+fn is_shell_cancelled_error(err: &windows::core::Error) -> bool {
+    err.code() == COPYENGINE_E_USER_CANCELLED
+        || WIN32_ERROR::from_error(err) == Some(ERROR_CANCELLED)
 }
 
 fn queue_shell_items(file_op: &IFileOperation, op: &ShellOpKind) -> Result<(), FsError> {
@@ -850,14 +905,19 @@ fn win32_code_from_error(err: &windows::core::Error) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
 
     use tempfile::TempDir;
+    use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_CANCELLED};
+    use windows::Win32::UI::Shell::COPYENGINE_E_USER_CANCELLED;
 
     use super::{
-        ShellOpKind, ShellOpWorker, move_cross_volume_safe, move_same_volume_atomic,
-        replace_file_atomic, system_ui_language_id, to_shell_wide_path, validate_shell_op,
+        ShellOpKind, ShellOpWorker, TempFileGuard, classify_perform_operations_result,
+        move_cross_volume_safe, move_same_volume_atomic, replace_file_atomic,
+        system_ui_language_id, to_shell_wide_path, validate_shell_op,
     };
     use crate::FsError;
 
@@ -948,5 +1008,151 @@ mod tests {
     #[test]
     fn system_ui_language_id_is_valid_nonzero_langid() {
         assert_ne!(system_ui_language_id(), 0);
+    }
+
+    #[test]
+    fn classify_perform_operations_maps_user_cancellations_and_preserves_other_errors() {
+        let user_cancelled = Err(windows::core::Error::from_hresult(
+            COPYENGINE_E_USER_CANCELLED,
+        ));
+        let win32_cancelled = Err(windows::core::Error::from_hresult(
+            ERROR_CANCELLED.to_hresult(),
+        ));
+        let access_denied = Err(windows::core::Error::from_hresult(E_ACCESSDENIED));
+
+        // COPYENGINE_E_USER_CANCELLED (0x80270000) maps to Cancelled regardless of aborted flag.
+        assert!(matches!(
+            classify_perform_operations_result(user_cancelled.clone(), Ok(false)),
+            Err(FsError::Cancelled)
+        ));
+        assert!(matches!(
+            classify_perform_operations_result(user_cancelled, Ok(true)),
+            Err(FsError::Cancelled)
+        ));
+
+        // HRESULT_FROM_WIN32(ERROR_CANCELLED) (0x800704C7 / 1223) maps to Cancelled.
+        assert!(matches!(
+            classify_perform_operations_result(win32_cancelled.clone(), Ok(false)),
+            Err(FsError::Cancelled)
+        ));
+        assert!(matches!(
+            classify_perform_operations_result(
+                win32_cancelled,
+                access_denied.clone().map(|()| false)
+            ),
+            Err(FsError::Cancelled)
+        ));
+
+        // GetAnyOperationsAborted() == TRUE maps to Cancelled even if PerformOperations returned
+        // S_OK or a non-cancelled HRESULT.
+        assert!(matches!(
+            classify_perform_operations_result(Ok(()), Ok(true)),
+            Err(FsError::Cancelled)
+        ));
+        assert!(matches!(
+            classify_perform_operations_result(access_denied.clone(), Ok(true)),
+            Err(FsError::Cancelled)
+        ));
+
+        // Non-cancellation PerformOperations failures map to FsError::Win32.
+        assert!(matches!(
+            classify_perform_operations_result(access_denied.clone(), Ok(false)),
+            Err(FsError::Win32 {
+                api: "IFileOperation::PerformOperations",
+                code: 5,
+                path: None,
+            })
+        ));
+
+        // Succeeding PerformOperations with failing GetAnyOperationsAborted surfaces Win32 error.
+        assert!(matches!(
+            classify_perform_operations_result(Ok(()), access_denied.map(|()| false)),
+            Err(FsError::Win32 {
+                api: "IFileOperation::GetAnyOperationsAborted",
+                code: 5,
+                path: None,
+            })
+        ));
+
+        // Clean success with aborted == false returns Ok(()).
+        classify_perform_operations_result(Ok(()), Ok(false)).unwrap();
+    }
+
+    #[test]
+    fn temp_file_guard_closes_exclusive_handle_before_unlinking_on_drop() {
+        let tmp = TempDir::new().unwrap();
+        let exclusive_path = tmp.path().join(".explorerrs-tmp-exclusive-test");
+
+        // Opening with `share_mode(0)` forbids `FILE_SHARE_DELETE` even on NTFS, reproducing
+        // FAT32/exFAT/SMB behavior where unlinking an open handle fails with sharing violation.
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&exclusive_path)
+            .unwrap();
+
+        let guard = TempFileGuard::new(exclusive_path.clone(), file);
+
+        // Sanity check: while the guard still holds the exclusive handle open, unlinking fails.
+        assert!(
+            fs::remove_file(&exclusive_path).is_err(),
+            "expected OS to reject unlinking while share_mode(0) handle is open"
+        );
+
+        // Dropping the guard must close the handle first, then successfully unlink the file.
+        drop(guard);
+        assert!(
+            !exclusive_path.exists(),
+            "TempFileGuard must close the file handle before unlinking so the temp file does not leak"
+        );
+
+        // Disarmed guard must close its handle on drop while preserving the file on disk.
+        let kept_path = tmp.path().join(".explorerrs-tmp-disarmed-test");
+        let kept_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&kept_path)
+            .unwrap();
+        let mut kept_guard = TempFileGuard::new(kept_path.clone(), kept_file);
+        kept_guard.disarm();
+        drop(kept_guard);
+        assert!(kept_path.exists());
+        // If the handle were still leaked, removing `kept_path` would fail with sharing violation.
+        fs::remove_file(&kept_path).unwrap();
+    }
+
+    #[test]
+    fn temp_file_guard_cleans_up_exclusive_file_when_copy_fails_early() {
+        struct FailingReader;
+        impl io::Read for FailingReader {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("simulated mid-copy I/O failure"))
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let temp_path = tmp.path().join(".explorerrs-tmp-copy-fail");
+        let run_copy = || -> io::Result<()> {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(0)
+                .open(&temp_path)?;
+            let mut guard = TempFileGuard::new(temp_path.clone(), file);
+            let mut reader = FailingReader;
+            if let Some(writer) = guard.file_mut() {
+                io::copy(&mut reader, writer)?;
+            }
+            guard.disarm();
+            Ok(())
+        };
+
+        assert!(run_copy().is_err());
+        assert!(
+            !temp_path.exists(),
+            "exclusive temp file leaked after mid-copy error"
+        );
     }
 }

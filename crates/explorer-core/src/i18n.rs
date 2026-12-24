@@ -1,0 +1,433 @@
+//! Compile-time bilingual (`tr`/`en`) localization and locale-aware byte formatting.
+
+use compact_str::{CompactString, format_compact};
+use serde::{Deserialize, Serialize};
+
+/// Win32 primary language identifier mask (`LANGID & 0x03FF`).
+const PRIMARY_LANG_MASK: u16 = 0x03FF;
+/// Win32 primary language identifier for Turkish (`LANG_TURKISH`).
+const LANG_TURKISH: u16 = 0x001F;
+
+/// Binary unit labels used by [`format_bytes`].
+const BYTE_UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+
+/// Supported UI and formatting locales for `ExplorerRS`.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Locale {
+    /// Turkish (`tr-TR`).
+    Tr,
+    /// English (`en-US`).
+    #[default]
+    En,
+}
+
+impl Locale {
+    /// Returns the BCP-47 short language code (`"tr"` or `"en"`).
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::Tr => "tr",
+            Self::En => "en",
+        }
+    }
+
+    /// Returns the decimal separator character for this locale (`','` in Turkish, `'.'` in English).
+    #[must_use]
+    pub const fn decimal_separator(self) -> char {
+        match self {
+            Self::Tr => ',',
+            Self::En => '.',
+        }
+    }
+}
+
+/// Maps a Win32 `LANGID` (as returned by `GetUserDefaultUILanguage`) to a supported [`Locale`].
+///
+/// Turkish primary language identifiers (`lang_id & 0x03FF == 0x001F`, such as `0x041F` for
+/// `tr-TR`) map to [`Locale::Tr`]; all other language identifiers fall back to [`Locale::En`].
+///
+/// # Examples
+///
+/// ```
+/// use explorer_core::{Locale, locale_from_lang_id};
+///
+/// assert_eq!(locale_from_lang_id(0x041F), Locale::Tr);
+/// assert_eq!(locale_from_lang_id(0x0409), Locale::En);
+/// ```
+#[must_use]
+pub const fn locale_from_lang_id(lang_id: u16) -> Locale {
+    if (lang_id & PRIMARY_LANG_MASK) == LANG_TURKISH {
+        Locale::Tr
+    } else {
+        Locale::En
+    }
+}
+
+/// Detects the current Windows user's UI language and maps it to [`Locale::Tr`] or [`Locale::En`].
+///
+/// Queries the OS via [`explorer_fs::system_ui_language_id`] without requiring `unsafe` code in
+/// `explorer-core`.
+#[must_use]
+pub fn detect_system_locale() -> Locale {
+    locale_from_lang_id(explorer_fs::system_ui_language_id())
+}
+
+macro_rules! define_text_keys {
+    (
+        $(
+            #[doc = $doc:literal]
+            $variant:ident => ($tr_text:literal, $en_text:literal)
+        ),* $(,)?
+    ) => {
+        /// Compile-time catalog of all localizable UI strings in `ExplorerRS`.
+        #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
+        pub enum TextKey {
+            $(
+                #[doc = $doc]
+                $variant,
+            )*
+        }
+
+        impl TextKey {
+            /// Exhaustive slice containing every [`TextKey`] variant.
+            pub const ALL: &'static [Self] = &[
+                $(Self::$variant,)*
+            ];
+        }
+
+        const fn tr_turkish(key: TextKey) -> &'static str {
+            match key {
+                $(TextKey::$variant => $tr_text,)*
+            }
+        }
+
+        const fn tr_english(key: TextKey) -> &'static str {
+            match key {
+                $(TextKey::$variant => $en_text,)*
+            }
+        }
+    };
+}
+
+define_text_keys! {
+    /// Application window title.
+    AppTitle => ("ExplorerRS", "ExplorerRS"),
+    /// Open a new tab button or shortcut label.
+    NewTab => ("Yeni Sekme", "New Tab"),
+    /// Close tab button or menu item label.
+    CloseTab => ("Sekmeyi Kapat", "Close Tab"),
+    /// Navigate back button label.
+    Back => ("Geri", "Back"),
+    /// Navigate forward button label.
+    Forward => ("İleri", "Forward"),
+    /// Navigate to parent folder button label.
+    Up => ("Yukarı", "Up"),
+    /// Refresh current folder button label.
+    Refresh => ("Yenile", "Refresh"),
+    /// Placeholder text shown in the editable address bar.
+    AddressBarPlaceholder => ("Yol girin...", "Enter path..."),
+    /// Placeholder text shown in the search bar.
+    SearchPlaceholder => ("Ara...", "Search..."),
+
+    /// Sidebar section header for Quick Access folders.
+    QuickAccess => ("Hızlı Erişim", "Quick Access"),
+    /// Desktop known folder label.
+    Desktop => ("Masaüstü", "Desktop"),
+    /// Downloads known folder label.
+    Downloads => ("İndirilenler", "Downloads"),
+    /// Documents known folder label.
+    Documents => ("Belgeler", "Documents"),
+    /// Pictures known folder label.
+    Pictures => ("Resimler", "Pictures"),
+    /// Music known folder label.
+    Music => ("Müzik", "Music"),
+    /// Videos known folder label.
+    Videos => ("Videolar", "Videos"),
+    /// Virtual "This PC" view label.
+    ThisPc => ("Bu Bilgisayar", "This PC"),
+    /// Sidebar section header for pinned network shares.
+    NetworkShares => ("Ağ Paylaşımları", "Network Shares"),
+    /// System Recycle Bin shortcut label.
+    RecycleBin => ("Geri Dönüşüm Kutusu", "Recycle Bin"),
+
+    /// Create a new folder action.
+    NewFolder => ("Yeni Klasör", "New Folder"),
+    /// Open selected item action.
+    Open => ("Aç", "Open"),
+    /// Cut selected items action.
+    Cut => ("Kes", "Cut"),
+    /// Copy selected items action.
+    Copy => ("Kopyala", "Copy"),
+    /// Paste items from clipboard action.
+    Paste => ("Yapıştır", "Paste"),
+    /// Inline rename (`F2`) action.
+    Rename => ("Yeniden Adlandır", "Rename"),
+    /// Delete selected items action.
+    Delete => ("Sil", "Delete"),
+    /// Open native Windows Properties dialog action.
+    Properties => ("Özellikler", "Properties"),
+    /// Launch Windows Terminal / PowerShell in the target directory.
+    OpenInTerminal => ("Terminalde Aç", "Open in Terminal"),
+    /// Launch Visual Studio Code in the target directory.
+    OpenInVsCode => ("VS Code ile Aç", "Open in VS Code"),
+    /// Open the isolated classic Windows Shell context menu (`Shift+Right Click`).
+    WindowsShellMenu => ("Windows Kabuk Menüsü", "Windows Shell Menu"),
+
+    /// Sort menu button label.
+    Sort => ("Sırala", "Sort"),
+    /// View mode menu button label.
+    View => ("Görünüm", "View"),
+    /// Details table view mode label.
+    ViewDetails => ("Ayrıntılar", "Details"),
+    /// Compact list view mode label.
+    ViewList => ("Liste", "List"),
+    /// Large icons grid view mode label.
+    ViewLargeIcons => ("Büyük Simgeler", "Large Icons"),
+    /// File list Name column header.
+    ColumnName => ("Ad", "Name"),
+    /// File list Date Modified column header.
+    ColumnModified => ("Değiştirme Tarihi", "Date Modified"),
+    /// File list Type / Kind column header.
+    ColumnKind => ("Tür", "Type"),
+    /// File list Size column header.
+    ColumnSize => ("Boyut", "Size"),
+    /// Generic folder kind label.
+    KindFolder => ("Klasör", "Folder"),
+    /// Generic extensionless file kind label.
+    KindFile => ("Dosya", "File"),
+    /// Empty directory placeholder message.
+    EmptyFolder => ("Bu klasör boş", "This folder is empty"),
+
+    /// Preview drawer toggle label.
+    Preview => ("Önizleme", "Preview"),
+    /// Warning notice shown for cloud-only placeholders that are not hydrated.
+    CloudPlaceholderNotice => (
+        "Yalnızca bulutta depolanıyor (indirilmedi)",
+        "Stored in cloud only (not downloaded)"
+    ),
+    /// Settings dialog title and button label.
+    Settings => ("Ayarlar", "Settings"),
+    /// Follow OS theme option label.
+    ThemeSystem => ("Sistem", "System"),
+    /// Light theme option label.
+    ThemeLight => ("Açık", "Light"),
+    /// Dark theme option label.
+    ThemeDark => ("Koyu", "Dark"),
+    /// Language preference label.
+    Language => ("Dil", "Language"),
+    /// Show hidden files toggle label.
+    ShowHiddenFiles => ("Gizli Dosyaları Göster", "Show Hidden Files"),
+    /// Status bar item count suffix.
+    StatusItems => ("öğe", "items"),
+    /// Status bar selected count suffix.
+    StatusSelected => ("seçili", "selected"),
+
+    /// AI Organizer panel title and toolbar button label.
+    AiOrganizer => ("AI Organizer", "AI Organizer"),
+    /// Context menu action to organize a folder with AI.
+    AiOrganizeWithAi => ("AI ile Düzenle", "Organize with AI"),
+    /// Default single-folder AI Organizer scope label.
+    AiScopeCurrentFolder => ("Aktif Klasör", "Current Folder"),
+    /// Step-1 local folder scan button label.
+    AiScanFolder => ("Klasörü Tara", "Scan Folder"),
+    /// Option allowing AI Organizer to rename ambiguous filenames.
+    AiRenameAmbiguous => ("Belirsiz adları düzelt", "Rename ambiguous files"),
+    /// Option excluding cloud-only placeholders from AI moves.
+    AiExcludeCloudPlaceholders => (
+        "Sadece bulutta duran dosyaları plan dışı bırak",
+        "Exclude cloud-only placeholders from plan"
+    ),
+    /// Optional custom instruction input placeholder in AI Organizer.
+    AiInstructionPlaceholder => ("Talimat (opsiyonel)", "Instruction (optional)"),
+    /// Heading for the proposed AI organization plan.
+    AiProposedPlan => ("Önerilen Plan", "Proposed Plan"),
+    /// Badge shown on protected atomic project/app folders.
+    AiProtectedProject => ("Korundu", "Protected"),
+    /// Title of the mandatory 2-step cloud privacy confirmation gate.
+    AiPrivacyGateTitle => ("Bulut Gizlilik Onayı", "Cloud Privacy Confirmation"),
+    /// Checkbox controlling whether bounded summaries are sent to cloud AI.
+    AiIncludeSnippets => (
+        "Belirsiz dosya özetlerini buluta dahil et",
+        "Include ambiguous file summaries to cloud"
+    ),
+    /// Button opening the outbound cloud payload inspection view.
+    AiInspectPayload => ("Gönderilecek Özeti İncele", "Inspect Outbound Summary"),
+    /// Button to execute the user-approved AI organization plan.
+    AiApplyPlan => ("Uygula", "Apply"),
+    /// Button to roll back the last committed AI transaction.
+    AiUndo => ("Geri Al", "Undo"),
+    /// Generic cancel action button label.
+    AiCancel => ("İptal", "Cancel"),
+    /// Startup banner prompting recovery of an incomplete AI WAL transaction.
+    AiIncompleteRecoveryBanner => (
+        "Yarım Kalan AI İşlemini Geri Al",
+        "Undo Incomplete AI Operation"
+    ),
+    /// AI folder naming option matching the active UI language.
+    AiLanguageUi => ("Arayüz dili", "UI language"),
+    /// AI folder naming option matching existing folders in the target directory.
+    AiLanguageExistingFolder => ("Mevcut klasör dili", "Existing folder language"),
+}
+
+/// Returns the static localized UI string for `(locale, key)` with zero heap allocation.
+///
+/// # Examples
+///
+/// ```
+/// use explorer_core::{Locale, TextKey, tr};
+///
+/// assert_eq!(tr(Locale::Tr, TextKey::ThisPc), "Bu Bilgisayar");
+/// assert_eq!(tr(Locale::En, TextKey::ThisPc), "This PC");
+/// ```
+#[must_use]
+pub const fn tr(locale: Locale, key: TextKey) -> &'static str {
+    match locale {
+        Locale::Tr => tr_turkish(key),
+        Locale::En => tr_english(key),
+    }
+}
+
+/// Formats a byte count into a human-readable string using binary (`1024`-based) units and the
+/// locale's decimal separator (`','` for [`Locale::Tr`], `'.'` for [`Locale::En`]).
+///
+/// Values below `1024` are rendered as whole bytes (for example `"512 B"`). Larger values are
+/// rounded half-up to one decimal place using exact integer arithmetic without floating-point
+/// precision loss (for example `1536` -> `"1,5 KB"` in Turkish and `"1.5 KB"` in English).
+///
+/// # Examples
+///
+/// ```
+/// use explorer_core::{Locale, format_bytes};
+///
+/// assert_eq!(format_bytes(512, Locale::En), "512 B");
+/// assert_eq!(format_bytes(1536, Locale::Tr), "1,5 KB");
+/// assert_eq!(format_bytes(1536, Locale::En), "1.5 KB");
+/// ```
+#[must_use]
+pub fn format_bytes(bytes: u64, locale: Locale) -> CompactString {
+    if bytes < 1024 {
+        return format_compact!("{bytes} B");
+    }
+
+    let mut unit_idx: usize = 1;
+    let mut divisor: u64 = 1024;
+    while unit_idx + 1 < BYTE_UNITS.len() {
+        let Some(next_divisor) = divisor.checked_mul(1024) else {
+            break;
+        };
+        if bytes < next_divisor {
+            break;
+        }
+        divisor = next_divisor;
+        unit_idx += 1;
+    }
+
+    let mut whole = bytes / divisor;
+    let rem = bytes % divisor;
+    // Exact half-up rounding to 1 decimal place using `u128` to prevent overflow for all `u64`.
+    let mut tenths = ((u128::from(rem) * 10) + u128::from(divisor / 2)) / u128::from(divisor);
+    if tenths >= 10 {
+        whole += 1;
+        tenths = 0;
+    }
+
+    // Promote values that rounded up to `1024.0` into the next unit when available.
+    if whole >= 1024 && unit_idx + 1 < BYTE_UNITS.len() {
+        whole = 1;
+        tenths = 0;
+        unit_idx += 1;
+    }
+
+    let sep = locale.decimal_separator();
+    let unit = BYTE_UNITS[unit_idx];
+    format_compact!("{whole}{sep}{tenths} {unit}")
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::{Locale, TextKey, detect_system_locale, format_bytes, locale_from_lang_id, tr};
+
+    #[test]
+    fn all_text_keys_return_non_empty_strings_for_tr_and_en() {
+        assert_ne!(TextKey::ALL, []);
+        for &key in TextKey::ALL {
+            let tr_str = tr(Locale::Tr, key);
+            let en_str = tr(Locale::En, key);
+            assert!(
+                !tr_str.trim().is_empty(),
+                "Turkish translation for {key:?} must be non-empty"
+            );
+            assert!(
+                !en_str.trim().is_empty(),
+                "English translation for {key:?} must be non-empty"
+            );
+        }
+        // Spot-check distinct Turkish vs English labels so locales cannot silently alias.
+        assert_eq!(tr(Locale::Tr, TextKey::ThisPc), "Bu Bilgisayar");
+        assert_eq!(tr(Locale::En, TextKey::ThisPc), "This PC");
+        assert_eq!(tr(Locale::Tr, TextKey::Downloads), "İndirilenler");
+        assert_eq!(tr(Locale::En, TextKey::Downloads), "Downloads");
+        assert_eq!(tr(Locale::Tr, TextKey::AiApplyPlan), "Uygula");
+        assert_eq!(tr(Locale::En, TextKey::AiApplyPlan), "Apply");
+        assert_eq!(Locale::Tr.code(), "tr");
+        assert_eq!(Locale::En.code(), "en");
+    }
+
+    #[test]
+    fn format_bytes_respects_locale_decimal_separator() {
+        assert_eq!(format_bytes(1536, Locale::Tr), "1,5 KB");
+        assert_eq!(format_bytes(1536, Locale::En), "1.5 KB");
+    }
+
+    #[rstest]
+    #[case(0, Locale::En, "0 B")]
+    #[case(0, Locale::Tr, "0 B")]
+    #[case(512, Locale::En, "512 B")]
+    #[case(512, Locale::Tr, "512 B")]
+    #[case(1023, Locale::En, "1023 B")]
+    #[case(1024, Locale::En, "1.0 KB")]
+    #[case(1024, Locale::Tr, "1,0 KB")]
+    #[case(1_048_575, Locale::En, "1.0 MB")]
+    #[case(1_048_575, Locale::Tr, "1,0 MB")]
+    #[case(1_048_576, Locale::En, "1.0 MB")]
+    #[case(3_355_443, Locale::En, "3.2 MB")]
+    #[case(3_355_443, Locale::Tr, "3,2 MB")]
+    #[case(1_610_612_736, Locale::En, "1.5 GB")]
+    #[case(1_610_612_736, Locale::Tr, "1,5 GB")]
+    #[case(1_099_511_627_776, Locale::En, "1.0 TB")]
+    #[case(1_099_511_627_776, Locale::Tr, "1,0 TB")]
+    #[case(u64::MAX, Locale::En, "16.0 EB")]
+    #[case(u64::MAX, Locale::Tr, "16,0 EB")]
+    fn format_bytes_scales_units_and_rounds_without_overflow(
+        #[case] bytes: u64,
+        #[case] locale: Locale,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(format_bytes(bytes, locale), expected);
+    }
+
+    #[rstest]
+    #[case(0x041F, Locale::Tr)]
+    #[case(0x001F, Locale::Tr)]
+    #[case(0x081F, Locale::Tr)]
+    #[case(0x0409, Locale::En)]
+    #[case(0x0809, Locale::En)]
+    #[case(0x0407, Locale::En)]
+    #[case(0x0000, Locale::En)]
+    #[case(0xFFFF, Locale::En)]
+    fn locale_from_lang_id_maps_turkish_primary_language_only(
+        #[case] lang_id: u16,
+        #[case] expected: Locale,
+    ) {
+        assert_eq!(locale_from_lang_id(lang_id), expected);
+    }
+
+    #[test]
+    fn detect_system_locale_matches_win32_ui_language_id() {
+        let expected = locale_from_lang_id(explorer_fs::system_ui_language_id());
+        assert_eq!(detect_system_locale(), expected);
+    }
+}

@@ -4,5 +4,17 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
+[dependencies]
+compact_str = { workspace = true }
+directories = { workspace = true }
+explorer-fs = { path = "../explorer-fs" }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+rstest = { workspace = true }
+tempfile = { workspace = true }
+
 [lints]
 workspace = true

@@ -1,0 +1,952 @@
+//! Atomic Win32 file moves, STA `IFileOperation` shell worker, Shell launchers, and OS language
+//! detection.
+
+use std::ffi::{OsString, c_void};
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+
+use crossbeam_channel::{Sender, bounded, unbounded};
+use windows::Win32::Foundation::{HWND, WIN32_ERROR};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::Storage::FileSystem::{
+    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::UI::Shell::{
+    FOF_ALLOWUNDO, FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IShellItem,
+    SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::core::{PCWSTR, w};
+
+use crate::{FsError, to_extended_win32_path};
+
+const MAX_TEMP_ATTEMPTS: usize = 1024;
+const MAX_WIN32_LEGACY_PATH_UNITS: usize = 260;
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically moves or renames `src` to `dst` on the same volume without ever overwriting an
+/// existing destination.
+///
+/// Calls Win32 `MoveFileExW` with `MOVE_FILE_FLAGS(0)` (neither `MOVEFILE_REPLACE_EXISTING` nor
+/// `MOVEFILE_COPY_ALLOWED`), using extended `\\?\` paths so deep trees and UNC paths work reliably.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `src` or `dst` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `MoveFileExW` fails (for example `ERROR_ALREADY_EXISTS` when
+///   `dst` exists, or `ERROR_NOT_SAME_DEVICE` across volumes).
+pub fn move_same_volume_atomic(src: &Path, dst: &Path) -> Result<(), FsError> {
+    validate_win32_path(src)?;
+    validate_win32_path(dst)?;
+
+    let src_wide = to_extended_win32_path(src);
+    let dst_wide = to_extended_win32_path(dst);
+
+    #[expect(
+        unsafe_code,
+        reason = "Calling Win32 MoveFileExW with MOVE_FILE_FLAGS(0) for no-overwrite atomic rename"
+    )]
+    // SAFETY: Both `src_wide` and `dst_wide` are valid NUL-terminated UTF-16 buffers produced by
+    // `to_extended_win32_path` and remain alive for the duration of the `MoveFileExW` call.
+    let result = unsafe {
+        MoveFileExW(
+            PCWSTR(src_wide.as_ptr()),
+            PCWSTR(dst_wide.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    };
+
+    result.map_err(|err| FsError::Win32 {
+        api: "MoveFileExW",
+        code: win32_code_from_error(&err),
+        path: Some(dst.to_path_buf()),
+    })
+}
+
+/// Atomically replaces `dst` with a staged sibling file `tmp` using `MoveFileExW`
+/// (`MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`).
+///
+/// Intended for atomic configuration and metadata saves (such as `settings.toml`) where replacing
+/// an existing file cleanly is required. General file moves must use [`move_same_volume_atomic`]
+/// or [`move_cross_volume_safe`] instead so user files are never overwritten silently.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `tmp` or `dst` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `MoveFileExW` fails.
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> Result<(), FsError> {
+    validate_win32_path(tmp)?;
+    validate_win32_path(dst)?;
+
+    let tmp_wide = to_extended_win32_path(tmp);
+    let dst_wide = to_extended_win32_path(dst);
+
+    #[expect(
+        unsafe_code,
+        reason = "Calling Win32 MoveFileExW with MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH for atomic config replacement"
+    )]
+    // SAFETY: Both `tmp_wide` and `dst_wide` are valid NUL-terminated UTF-16 buffers produced by
+    // `to_extended_win32_path` and remain alive for the duration of the `MoveFileExW` call.
+    let result = unsafe {
+        MoveFileExW(
+            PCWSTR(tmp_wide.as_ptr()),
+            PCWSTR(dst_wide.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+
+    result.map_err(|err| FsError::Win32 {
+        api: "MoveFileExW",
+        code: win32_code_from_error(&err),
+        path: Some(dst.to_path_buf()),
+    })
+}
+
+/// Safely moves a regular file from `src` to `dst` across volumes without ever overwriting an
+/// existing destination.
+///
+/// Copies `src` into a uniquely named sibling temporary file (`.explorerrs-tmp-<pid>-<seq>`)
+/// inside `dst.parent()`, syncs and verifies that the copied byte count matches the source size,
+/// atomically promotes the temporary file to `dst` via [`move_same_volume_atomic`], and finally
+/// removes `src`. Any failure prior to promotion deletes the temporary file automatically via an
+/// RAII guard, leaving both `src` and any existing `dst` untouched.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `src` or `dst` is empty, contains NUL, or `dst` has no
+///   parent directory.
+/// - Returns [`FsError::Io`] if `dst` already exists, `src` cannot be opened or is a directory,
+///   copying/verification fails, or removing `src` fails.
+/// - Returns [`FsError::Win32`] if the final atomic promotion fails (for example on a concurrent
+///   destination collision).
+pub fn move_cross_volume_safe(src: &Path, dst: &Path) -> Result<(), FsError> {
+    validate_win32_path(src)?;
+    validate_win32_path(dst)?;
+
+    let dst_abs = std::path::absolute(dst).map_err(|source| FsError::Io {
+        path: dst.to_path_buf(),
+        source,
+    })?;
+    let Some(dst_parent) = dst_abs.parent() else {
+        return Err(FsError::InvalidPath(dst.to_path_buf()));
+    };
+
+    let src_fs = extended_path_buf(src);
+    let dst_fs = extended_path_buf(&dst_abs);
+
+    if fs::symlink_metadata(&dst_fs).is_ok() {
+        return Err(FsError::Io {
+            path: dst.to_path_buf(),
+            source: io::Error::new(io::ErrorKind::AlreadyExists, "destination already exists"),
+        });
+    }
+
+    let mut src_file = File::open(&src_fs).map_err(|source| FsError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    let src_meta = src_file.metadata().map_err(|source| FsError::Io {
+        path: src.to_path_buf(),
+        source,
+    })?;
+    if src_meta.is_dir() {
+        return Err(FsError::Io {
+            path: src.to_path_buf(),
+            source: io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "move_cross_volume_safe only supports regular files",
+            ),
+        });
+    }
+    let expected_len = src_meta.len();
+
+    let (tmp_path, mut tmp_file) = create_unique_sibling_temp(dst_parent)?;
+    let mut temp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let copied = io::copy(&mut src_file, &mut tmp_file).map_err(|source| FsError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+    tmp_file.sync_data().map_err(|source| FsError::Io {
+        path: tmp_path.clone(),
+        source,
+    })?;
+
+    // Release both Windows file handles before verifying metadata, renaming, and unlinking `src`.
+    drop(tmp_file);
+    drop(src_file);
+
+    let actual_len = fs::metadata(&tmp_path)
+        .map_err(|source| FsError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?
+        .len();
+    if copied != expected_len || actual_len != expected_len {
+        return Err(FsError::Io {
+            path: tmp_path,
+            source: io::Error::other(format!(
+                "cross-volume copy verification failed: expected {expected_len} bytes, copied {copied}, on disk {actual_len}"
+            )),
+        });
+    }
+
+    move_same_volume_atomic(&tmp_path, &dst_abs)?;
+    temp_guard.disarm();
+
+    fs::remove_file(&src_fs).map_err(|source| FsError::Io {
+        path: src.to_path_buf(),
+        source,
+    })
+}
+
+/// Returns the current user's Windows UI language identifier (`LANGID`) via
+/// `GetUserDefaultUILanguage`.
+///
+/// For example, Turkish (`tr-TR`) is `0x041F` and US English (`en-US`) is `0x0409`.
+#[must_use]
+pub fn system_ui_language_id() -> u16 {
+    #[expect(
+        unsafe_code,
+        reason = "Querying the current user's Win32 UI LANGID via GetUserDefaultUILanguage"
+    )]
+    // SAFETY: `GetUserDefaultUILanguage` takes no pointers and is thread-safe.
+    unsafe {
+        GetUserDefaultUILanguage()
+    }
+}
+
+/// Native Windows Shell (`IFileOperation`) operation dispatched to [`ShellOpWorker`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellOpKind {
+    /// Copies one or more files or directories into `dst_dir`.
+    Copy {
+        /// Source paths to copy.
+        srcs: Vec<PathBuf>,
+        /// Destination directory that receives the copied items.
+        dst_dir: PathBuf,
+    },
+    /// Moves one or more files or directories into `dst_dir`.
+    Move {
+        /// Source paths to move.
+        srcs: Vec<PathBuf>,
+        /// Destination directory that receives the moved items.
+        dst_dir: PathBuf,
+    },
+    /// Sends one or more paths to the Windows Recycle Bin (`FOF_ALLOWUNDO`).
+    Recycle {
+        /// Paths to recycle.
+        paths: Vec<PathBuf>,
+    },
+    /// Permanently deletes one or more paths without sending them to the Recycle Bin.
+    DeletePermanent {
+        /// Paths to permanently delete.
+        paths: Vec<PathBuf>,
+    },
+    /// Renames a single file or directory in place to `new_name`.
+    Rename {
+        /// Existing file or directory path.
+        src: PathBuf,
+        /// Replacement filename (must be a single filename without path separators).
+        new_name: String,
+    },
+}
+
+struct ShellOpRequest {
+    op: ShellOpKind,
+    owner_hwnd: Option<isize>,
+    reply: Sender<Result<(), FsError>>,
+}
+
+/// RAII guard matching a successful `CoInitializeEx` call with `CoUninitialize` on thread exit.
+struct ComStaGuard;
+
+impl ComStaGuard {
+    fn init() -> Result<Self, FsError> {
+        #[expect(
+            unsafe_code,
+            reason = "Initializing single-threaded COM apartment (STA) on dedicated ShellOpWorker thread"
+        )]
+        // SAFETY: Passing `None` for the reserved parameter and `COINIT_APARTMENTTHREADED` follows
+        // the documented Win32 `CoInitializeEx` contract on this newly spawned worker thread.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr.is_ok() {
+            Ok(Self)
+        } else {
+            Err(FsError::Win32 {
+                api: "CoInitializeEx",
+                code: hr.0.cast_unsigned(),
+                path: None,
+            })
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        #[expect(
+            unsafe_code,
+            reason = "Pairing successful CoInitializeEx with CoUninitialize on STA worker shutdown"
+        )]
+        // SAFETY: `ComStaGuard` is created only after `CoInitializeEx` succeeded (`S_OK` or
+        // `S_FALSE`) on this thread and is dropped on the same thread exactly once.
+        unsafe {
+            CoUninitialize();
+        }
+    }
+}
+
+/// Dedicated single-threaded COM apartment (STA) worker executing native Windows `IFileOperation`
+/// requests (copy, move, recycle, permanent delete, and rename).
+///
+/// Operations run with `FOFX_SHOWELEVATIONPROMPT` (`FOF_ALLOWUNDO` added for
+/// [`ShellOpKind::Recycle`]) and optional parent window attachment via `SetOwnerWindow`,
+/// delegating progress, conflict resolution, and UAC prompts to Windows Shell dialogs.
+///
+/// Dropping [`ShellOpWorker`] closes its request channel and joins the background STA thread
+/// cleanly so `CoUninitialize` always runs.
+#[derive(Debug)]
+pub struct ShellOpWorker {
+    sender: Option<Sender<ShellOpRequest>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ShellOpWorker {
+    /// Spawns the dedicated STA COM thread and waits until COM initialization completes.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`FsError::Io`] if the OS thread cannot be spawned.
+    /// - Returns [`FsError::Win32`] if `CoInitializeEx` fails on the worker thread.
+    pub fn spawn() -> Result<Self, FsError> {
+        let (req_tx, req_rx) = unbounded::<ShellOpRequest>();
+        let (ready_tx, ready_rx) = bounded::<Result<(), FsError>>(1);
+
+        let thread = thread::Builder::new()
+            .name("explorer-shell-op-sta".to_owned())
+            .spawn(move || {
+                let _com_guard = match ComStaGuard::init() {
+                    Ok(guard) => {
+                        let _ = ready_tx.send(Ok(()));
+                        guard
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+
+                for request in req_rx {
+                    let outcome = execute_shell_op(&request.op, request.owner_hwnd);
+                    let _ = request.reply.send(outcome);
+                }
+            })
+            .map_err(|source| FsError::Io {
+                path: PathBuf::from("explorer-shell-op-sta"),
+                source,
+            })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                sender: Some(req_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(err)) => {
+                let _ = thread.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                Err(FsError::Io {
+                    path: PathBuf::from("explorer-shell-op-sta"),
+                    source: io::Error::other("shell operation STA thread exited before init"),
+                })
+            }
+        }
+    }
+
+    /// Submits a [`ShellOpKind`] operation to the STA worker and waits for completion.
+    ///
+    /// Pass `owner_hwnd` to parent Windows progress, confirmation, and UAC dialogs to a window.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`FsError::InvalidPath`] if any path or rename target is invalid.
+    /// - Returns [`FsError::Cancelled`] if the user cancels the Windows Shell operation.
+    /// - Returns [`FsError::Win32`] if COM or `IFileOperation` reports an OS error.
+    /// - Returns [`FsError::Io`] if the worker channel has disconnected unexpectedly.
+    pub fn submit(&self, op: ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+        let Some(sender) = self.sender.as_ref() else {
+            return Err(FsError::Io {
+                path: PathBuf::from("explorer-shell-op-sta"),
+                source: io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "shell operation worker is shut down",
+                ),
+            });
+        };
+
+        let (reply_tx, reply_rx) = bounded(1);
+        sender
+            .send(ShellOpRequest {
+                op,
+                owner_hwnd,
+                reply: reply_tx,
+            })
+            .map_err(|_| FsError::Io {
+                path: PathBuf::from("explorer-shell-op-sta"),
+                source: io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "shell operation worker channel closed",
+                ),
+            })?;
+
+        reply_rx.recv().map_err(|_| FsError::Io {
+            path: PathBuf::from("explorer-shell-op-sta"),
+            source: io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "shell operation worker terminated before replying",
+            ),
+        })?
+    }
+}
+
+impl Drop for ShellOpWorker {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Opens the native Windows Properties dialog for `path` using `ShellExecuteExW` (`"properties"`
+/// verb with `SEE_MASK_INVOKEIDLIST`).
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+pub fn open_properties_dialog(path: &Path, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    let path_wide = to_shell_wide_path(path)?;
+    let cb_size = shell_execute_info_size()?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: cb_size,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+        lpVerb: w!("properties"),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Launching the native Windows Properties dialog via ShellExecuteExW"
+    )]
+    // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` points to a static UTF-16
+    // literal and `lpFile` points to `path_wide`, which stays alive for the call.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+        api: "ShellExecuteExW",
+        code: win32_code_from_error(&err),
+        path: Some(path.to_path_buf()),
+    })
+}
+
+/// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on
+/// `"shell:RecycleBinFolder"`).
+///
+/// # Errors
+///
+/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+pub fn open_system_recycle_bin() -> Result<(), FsError> {
+    let cb_size = shell_execute_info_size()?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: cb_size,
+        fMask: 0,
+        lpVerb: w!("open"),
+        lpFile: w!("shell:RecycleBinFolder"),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Opening the system Recycle Bin shell folder via ShellExecuteExW"
+    )]
+    // SAFETY: `info` is stack-allocated with valid `cbSize`, and both `lpVerb` and `lpFile` point
+    // to static NUL-terminated UTF-16 literals.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+        api: "ShellExecuteExW",
+        code: win32_code_from_error(&err),
+        path: None,
+    })
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    const fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    const fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn create_unique_sibling_temp(parent_dir: &Path) -> Result<(PathBuf, File), FsError> {
+    let parent_fs = extended_path_buf(parent_dir);
+    let pid = std::process::id();
+
+    for _ in 0..MAX_TEMP_ATTEMPTS {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent_fs.join(format!(".explorerrs-tmp-{pid}-{seq:x}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(FsError::Io {
+                    path: parent_dir.to_path_buf(),
+                    source,
+                });
+            }
+        }
+    }
+
+    Err(FsError::Io {
+        path: parent_dir.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "unable to allocate unique temporary sibling file",
+        ),
+    })
+}
+
+fn execute_shell_op(op: &ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    if !validate_shell_op(op)? {
+        return Ok(());
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Instantiating COM IFileOperation on the STA worker thread"
+    )]
+    // SAFETY: The calling thread has initialized STA COM via `ComStaGuard::init`.
+    let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
+        .map_err(|err| FsError::Win32 {
+            api: "CoCreateInstance",
+            code: win32_code_from_error(&err),
+            path: None,
+        })?;
+
+    let flags = match op {
+        ShellOpKind::Recycle { .. } => FOFX_SHOWELEVATIONPROMPT | FOF_ALLOWUNDO,
+        ShellOpKind::Copy { .. }
+        | ShellOpKind::Move { .. }
+        | ShellOpKind::DeletePermanent { .. }
+        | ShellOpKind::Rename { .. } => FOFX_SHOWELEVATIONPROMPT,
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Configuring Win32 IFileOperation flags on the STA worker thread"
+    )]
+    // SAFETY: `file_op` is a valid STA-bound COM interface pointer.
+    unsafe { file_op.SetOperationFlags(flags) }.map_err(|err| FsError::Win32 {
+        api: "IFileOperation::SetOperationFlags",
+        code: win32_code_from_error(&err),
+        path: None,
+    })?;
+
+    if let Some(hwnd) = owner_hwnd {
+        #[expect(
+            unsafe_code,
+            reason = "Binding optional owner HWND to IFileOperation dialogs"
+        )]
+        // SAFETY: `file_op` is valid on this STA thread and `hwnd` is an opaque Win32 handle.
+        unsafe { file_op.SetOwnerWindow(hwnd_from_isize(hwnd)) }.map_err(|err| FsError::Win32 {
+            api: "IFileOperation::SetOwnerWindow",
+            code: win32_code_from_error(&err),
+            path: None,
+        })?;
+    }
+
+    queue_shell_items(&file_op, op)?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Executing queued IFileOperation shell tasks on the STA worker thread"
+    )]
+    // SAFETY: `file_op` and all queued `IShellItem` arguments are valid COM interfaces.
+    unsafe { file_op.PerformOperations() }.map_err(|err| FsError::Win32 {
+        api: "IFileOperation::PerformOperations",
+        code: win32_code_from_error(&err),
+        path: None,
+    })?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Checking whether the user aborted any IFileOperation action"
+    )]
+    // SAFETY: `file_op` is valid after `PerformOperations`.
+    let aborted = unsafe { file_op.GetAnyOperationsAborted() }.map_err(|err| FsError::Win32 {
+        api: "IFileOperation::GetAnyOperationsAborted",
+        code: win32_code_from_error(&err),
+        path: None,
+    })?;
+
+    if aborted.as_bool() {
+        return Err(FsError::Cancelled);
+    }
+
+    Ok(())
+}
+
+fn queue_shell_items(file_op: &IFileOperation, op: &ShellOpKind) -> Result<(), FsError> {
+    match op {
+        ShellOpKind::Copy { srcs, dst_dir } => {
+            let dst_item = create_shell_item(dst_dir)?;
+            for src in srcs {
+                let src_item = create_shell_item(src)?;
+                #[expect(
+                    unsafe_code,
+                    reason = "Queuing IFileOperation::CopyItem for a validated source and destination"
+                )]
+                // SAFETY: `file_op`, `src_item`, and `dst_item` are valid STA COM interfaces.
+                unsafe { file_op.CopyItem(&src_item, &dst_item, PCWSTR::null(), None) }.map_err(
+                    |err| FsError::Win32 {
+                        api: "IFileOperation::CopyItem",
+                        code: win32_code_from_error(&err),
+                        path: Some(src.clone()),
+                    },
+                )?;
+            }
+        }
+        ShellOpKind::Move { srcs, dst_dir } => {
+            let dst_item = create_shell_item(dst_dir)?;
+            for src in srcs {
+                let src_item = create_shell_item(src)?;
+                #[expect(
+                    unsafe_code,
+                    reason = "Queuing IFileOperation::MoveItem for a validated source and destination"
+                )]
+                // SAFETY: `file_op`, `src_item`, and `dst_item` are valid STA COM interfaces.
+                unsafe { file_op.MoveItem(&src_item, &dst_item, PCWSTR::null(), None) }.map_err(
+                    |err| FsError::Win32 {
+                        api: "IFileOperation::MoveItem",
+                        code: win32_code_from_error(&err),
+                        path: Some(src.clone()),
+                    },
+                )?;
+            }
+        }
+        ShellOpKind::Recycle { paths } | ShellOpKind::DeletePermanent { paths } => {
+            for path in paths {
+                let item = create_shell_item(path)?;
+                #[expect(
+                    unsafe_code,
+                    reason = "Queuing IFileOperation::DeleteItem for a validated path"
+                )]
+                // SAFETY: `file_op` and `item` are valid STA COM interfaces.
+                unsafe { file_op.DeleteItem(&item, None) }.map_err(|err| FsError::Win32 {
+                    api: "IFileOperation::DeleteItem",
+                    code: win32_code_from_error(&err),
+                    path: Some(path.clone()),
+                })?;
+            }
+        }
+        ShellOpKind::Rename { src, new_name } => {
+            let item = create_shell_item(src)?;
+            let mut new_name_wide: Vec<u16> = new_name.encode_utf16().collect();
+            new_name_wide.push(0);
+            #[expect(
+                unsafe_code,
+                reason = "Queuing IFileOperation::RenameItem for a validated source and leaf name"
+            )]
+            // SAFETY: `file_op` and `item` are valid STA COM interfaces and `new_name_wide` is a
+            // NUL-terminated UTF-16 string alive for the duration of the call.
+            unsafe { file_op.RenameItem(&item, PCWSTR(new_name_wide.as_ptr()), None) }.map_err(
+                |err| FsError::Win32 {
+                    api: "IFileOperation::RenameItem",
+                    code: win32_code_from_error(&err),
+                    path: Some(src.clone()),
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn create_shell_item(path: &Path) -> Result<IShellItem, FsError> {
+    let wide = to_shell_wide_path(path)?;
+    #[expect(
+        unsafe_code,
+        reason = "Creating COM IShellItem from an absolute UTF-16 path via SHCreateItemFromParsingName"
+    )]
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 string and STA COM is initialized.
+    unsafe { SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None) }.map_err(|err| {
+        FsError::Win32 {
+            api: "SHCreateItemFromParsingName",
+            code: win32_code_from_error(&err),
+            path: Some(path.to_path_buf()),
+        }
+    })
+}
+
+fn validate_shell_op(op: &ShellOpKind) -> Result<bool, FsError> {
+    match op {
+        ShellOpKind::Copy { srcs, dst_dir } | ShellOpKind::Move { srcs, dst_dir } => {
+            validate_win32_path(dst_dir)?;
+            for src in srcs {
+                validate_win32_path(src)?;
+            }
+            Ok(!srcs.is_empty())
+        }
+        ShellOpKind::Recycle { paths } | ShellOpKind::DeletePermanent { paths } => {
+            for path in paths {
+                validate_win32_path(path)?;
+            }
+            Ok(!paths.is_empty())
+        }
+        ShellOpKind::Rename { src, new_name } => {
+            validate_win32_path(src)?;
+            if new_name.is_empty()
+                || new_name == "."
+                || new_name == ".."
+                || new_name.contains(['\0', '/', '\\'])
+            {
+                return Err(FsError::InvalidPath(PathBuf::from(new_name)));
+            }
+            Ok(true)
+        }
+    }
+}
+
+fn validate_win32_path(path: &Path) -> Result<(), FsError> {
+    if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|unit| unit == 0) {
+        return Err(FsError::InvalidPath(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn extended_path_buf(path: &Path) -> PathBuf {
+    let wide = to_extended_win32_path(path);
+    let trimmed = wide.strip_suffix(&[0]).unwrap_or(&wide);
+    PathBuf::from(OsString::from_wide(trimmed))
+}
+
+/// Converts `path` into an absolute NUL-terminated UTF-16 path suitable for Windows Shell APIs
+/// (`SHCreateItemFromParsingName` and `ShellExecuteExW`), stripping `\\?\` when under `MAX_PATH`
+/// because Shell parsing rejects verbatim prefixes for ordinary short paths.
+fn to_shell_wide_path(path: &Path) -> Result<Vec<u16>, FsError> {
+    validate_win32_path(path)?;
+
+    let abs = std::path::absolute(path).map_err(|source| FsError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut wide: Vec<u16> = abs
+        .as_os_str()
+        .encode_wide()
+        .map(|u| {
+            if u == u16::from(b'/') {
+                u16::from(b'\\')
+            } else {
+                u
+            }
+        })
+        .collect();
+
+    let verbatim = [
+        u16::from(b'\\'),
+        u16::from(b'\\'),
+        u16::from(b'?'),
+        u16::from(b'\\'),
+    ];
+
+    if let Some(after_verbatim) = wide.strip_prefix(&verbatim) {
+        if let Some(unc_tail) = strip_unc_tag(after_verbatim)
+            && unc_tail.len() + 2 < MAX_WIN32_LEGACY_PATH_UNITS
+        {
+            let mut standard = Vec::with_capacity(unc_tail.len() + 3);
+            standard.push(u16::from(b'\\'));
+            standard.push(u16::from(b'\\'));
+            standard.extend_from_slice(unc_tail);
+            standard.push(0);
+            return Ok(standard);
+        }
+
+        if after_verbatim.len() >= 3
+            && after_verbatim[1] == u16::from(b':')
+            && after_verbatim.len() < MAX_WIN32_LEGACY_PATH_UNITS
+        {
+            let mut standard = Vec::with_capacity(after_verbatim.len() + 1);
+            standard.extend_from_slice(after_verbatim);
+            standard.push(0);
+            return Ok(standard);
+        }
+    }
+
+    wide.push(0);
+    Ok(wide)
+}
+
+fn strip_unc_tag(slice: &[u16]) -> Option<&[u16]> {
+    let [u, n, c, sep, rest @ ..] = slice else {
+        return None;
+    };
+    if (*u == u16::from(b'U') || *u == u16::from(b'u'))
+        && (*n == u16::from(b'N') || *n == u16::from(b'n'))
+        && (*c == u16::from(b'C') || *c == u16::from(b'c'))
+        && *sep == u16::from(b'\\')
+    {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
+fn shell_execute_info_size() -> Result<u32, FsError> {
+    u32::try_from(std::mem::size_of::<SHELLEXECUTEINFOW>()).map_err(|_| FsError::Win32 {
+        api: "ShellExecuteExW",
+        code: 0,
+        path: None,
+    })
+}
+
+fn hwnd_from_isize(raw: isize) -> HWND {
+    HWND(std::ptr::without_provenance_mut::<c_void>(
+        raw.cast_unsigned(),
+    ))
+}
+
+fn win32_code_from_error(err: &windows::core::Error) -> u32 {
+    WIN32_ERROR::from_error(err).map_or_else(|| err.code().0.cast_unsigned(), |code| code.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use tempfile::TempDir;
+
+    use super::{
+        ShellOpKind, ShellOpWorker, move_cross_volume_safe, move_same_volume_atomic,
+        replace_file_atomic, system_ui_language_id, to_shell_wide_path, validate_shell_op,
+    };
+    use crate::FsError;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn shell_op_worker_is_send_and_sync() {
+        assert_send_sync::<ShellOpWorker>();
+    }
+
+    #[test]
+    fn atomic_move_helpers_reject_empty_and_nul_paths() {
+        assert!(matches!(
+            move_same_volume_atomic(Path::new(""), Path::new(r"C:\dst.txt")),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            move_same_volume_atomic(Path::new("a\0b"), Path::new(r"C:\dst.txt")),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            replace_file_atomic(Path::new(r"C:\tmp"), Path::new("")),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            move_cross_volume_safe(Path::new(r"C:\src.txt"), Path::new(r"C:\")),
+            Err(FsError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn move_cross_volume_safe_rejects_directories_without_leaving_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let src_dir = tmp.path().join("folder");
+        fs::create_dir(&src_dir).unwrap();
+        let dst = tmp.path().join("moved_folder");
+
+        let err = move_cross_volume_safe(&src_dir, &dst).unwrap_err();
+        assert!(matches!(err, FsError::Io { .. }));
+        assert!(src_dir.is_dir());
+        assert!(!dst.exists());
+
+        let entries: Vec<_> = fs::read_dir(tmp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["folder".to_owned()]);
+    }
+
+    #[test]
+    fn validate_shell_op_rejects_bad_rename_names_and_empty_paths() {
+        for bad in ["", ".", "..", "a/b", r"a\b", "bad\0name"] {
+            let res = validate_shell_op(&ShellOpKind::Rename {
+                src: PathBuf::from(r"C:\file.txt"),
+                new_name: bad.to_owned(),
+            });
+            assert!(
+                matches!(res, Err(FsError::InvalidPath(_))),
+                "expected InvalidPath for rename target `{bad}`, got {res:?}"
+            );
+        }
+
+        assert!(
+            !validate_shell_op(&ShellOpKind::Move {
+                srcs: Vec::new(),
+                dst_dir: PathBuf::from(r"C:\"),
+            })
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn to_shell_wide_path_strips_short_verbatim_prefix() {
+        let wide = to_shell_wide_path(Path::new(r"\\?\C:\Users\Demo\file.txt")).unwrap();
+        assert_eq!(wide.last().copied(), Some(0));
+        assert_eq!(
+            String::from_utf16_lossy(&wide[..wide.len() - 1]),
+            r"C:\Users\Demo\file.txt"
+        );
+
+        let unc = to_shell_wide_path(Path::new(r"\\?\UNC\server\share\doc.txt")).unwrap();
+        assert_eq!(
+            String::from_utf16_lossy(&unc[..unc.len() - 1]),
+            r"\\server\share\doc.txt"
+        );
+    }
+
+    #[test]
+    fn system_ui_language_id_is_valid_nonzero_langid() {
+        assert_ne!(system_ui_language_id(), 0);
+    }
+}

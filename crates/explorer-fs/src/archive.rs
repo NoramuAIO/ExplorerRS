@@ -1,0 +1,507 @@
+//! Read-only `.zip` directory listing and Zip-Slip-hardened streaming extraction.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, BufReader};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Component, Path, PathBuf};
+
+use compact_str::CompactString;
+use zip::ZipArchive;
+
+use crate::{EntryFlags, ExtId, ExtInterner, FileEntry, FsError, to_extended_win32_path};
+
+/// Lists the immediate child directories and files at `inner_dir` inside a `.zip` archive.
+///
+/// Every entry in the archive is validated against Zip Slip path traversal (`../`, `..\`, leading
+/// `/` or `\`, Windows drive prefixes such as `C:\`, alternate data streams, reserved device
+/// names, and [`zip::read::ZipFile::enclosed_name`]) before returning results. Missing parent
+/// directory records (for example `docs/` when only `docs/guide.txt` is stored) are synthesized as
+/// directory [`FileEntry`] items and deduplicated.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `archive_path` or `inner_dir` is invalid, or if any
+///   archive entry attempts path traversal or uses an unsafe Windows path.
+/// - Returns [`FsError::Io`] if `archive_path` cannot be opened.
+/// - Returns [`FsError::Zip`] if `archive_path` is not a valid `.zip` archive.
+pub fn list_zip_dir(
+    archive_path: &Path,
+    inner_dir: &str,
+    interner: &ExtInterner,
+) -> Result<Vec<FileEntry>, FsError> {
+    validate_host_path(archive_path)?;
+    let prefix = normalize_inner_dir(inner_dir)?;
+    let archive = open_zip_archive(archive_path)?;
+
+    let mut dirs: HashMap<CompactString, FileEntry> = HashMap::new();
+    let mut files: Vec<FileEntry> = Vec::new();
+
+    for idx in 0..archive.len() {
+        let entry = archive.by_index_data(idx)?;
+        let raw_name = entry.name()?;
+        let segments = validate_archive_entry_name(&raw_name, entry.enclosed_name())?;
+
+        if segments.len() <= prefix.len() || segments[..prefix.len()] != prefix[..] {
+            continue;
+        }
+
+        let child = &segments[prefix.len()];
+        let is_nested = segments.len() > prefix.len() + 1;
+        let is_explicit_dir =
+            !is_nested && (entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\'));
+
+        if is_nested || is_explicit_dir {
+            let name_fold = fold_name(child);
+            let explicit_modified = if is_explicit_dir {
+                zip_datetime_to_unix_ns(entry.last_modified())
+            } else {
+                0
+            };
+
+            dirs.entry(name_fold.clone())
+                .and_modify(|existing| {
+                    if explicit_modified != 0 && existing.modified_ns == 0 {
+                        existing.modified_ns = explicit_modified;
+                    }
+                })
+                .or_insert_with(|| FileEntry {
+                    name: CompactString::new(child),
+                    name_fold,
+                    ext_id: ExtId::NONE,
+                    size: 0,
+                    modified_ns: explicit_modified,
+                    created_ns: 0,
+                    flags: EntryFlags::DIR,
+                });
+        } else {
+            let name = CompactString::new(child);
+            let name_fold = fold_name(child);
+            let ext_id =
+                extract_extension(&name_fold).map_or(ExtId::NONE, |ext| interner.intern(ext));
+            let mut flags = EntryFlags::EMPTY;
+            if entry.is_read_only() {
+                flags |= EntryFlags::READONLY;
+            }
+            if entry.is_symlink() {
+                flags |= EntryFlags::SYMLINK;
+            }
+            files.push(FileEntry {
+                name,
+                name_fold,
+                ext_id,
+                size: entry.size(),
+                modified_ns: zip_datetime_to_unix_ns(entry.last_modified()),
+                created_ns: 0,
+                flags,
+            });
+        }
+    }
+
+    let mut entries = Vec::with_capacity(dirs.len() + files.len());
+    entries.extend(dirs.into_values());
+    entries.extend(files);
+    entries.sort_by(|a, b| {
+        b.flags
+            .is_dir()
+            .cmp(&a.flags.is_dir())
+            .then_with(|| a.name_fold.cmp(&b.name_fold))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+
+    Ok(entries)
+}
+
+/// Safely extracts entries from `archive_path` into `dest_dir` via streaming [`std::io::copy`].
+///
+/// When `entry_names` is `None`, all entries in the archive are extracted. When `Some(names)` is
+/// provided, entries matching any requested relative file path or directory prefix are extracted.
+///
+/// Every entry in the archive is pre-validated for Zip Slip traversal before writing any bytes to
+/// disk, symbolic link entries are rejected, and every target parent directory is canonicalized
+/// and verified to stay strictly within `dest_dir`.
+///
+/// Returns the number of regular files written to `dest_dir`.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `archive_path`, `dest_dir`, any requested entry name, or
+///   any entry inside the archive fails path validation or containment checks (including symlinks).
+/// - Returns [`FsError::Io`] if opening the archive, creating directories, or writing extracted
+///   files fails.
+/// - Returns [`FsError::Zip`] if decoding the `.zip` archive fails.
+pub fn extract_zip_entries(
+    archive_path: &Path,
+    entry_names: Option<&[&str]>,
+    dest_dir: &Path,
+) -> Result<usize, FsError> {
+    validate_host_path(archive_path)?;
+    validate_host_path(dest_dir)?;
+
+    let selectors = match entry_names {
+        Some(names) => Some(normalize_selectors(names)?),
+        None => None,
+    };
+
+    let mut archive = open_zip_archive(archive_path)?;
+
+    // Pass 1: validate EVERY archive entry up front so a malicious archive writes nothing to disk.
+    let mut plan: Vec<ValidatedExtractEntry> = Vec::new();
+    for idx in 0..archive.len() {
+        let entry = archive.by_index_data(idx)?;
+        let raw_name = entry.name()?;
+        let segments = validate_archive_entry_name(&raw_name, entry.enclosed_name())?;
+        if segments.is_empty() {
+            continue;
+        }
+
+        let normalized_key = segments.join("/");
+        let is_selected = selectors
+            .as_ref()
+            .is_none_or(|wanted| matches_selector(&normalized_key, wanted));
+        if !is_selected {
+            continue;
+        }
+
+        let rel_path = path_from_segments(&segments);
+        if entry.is_symlink() {
+            return Err(FsError::InvalidPath(rel_path));
+        }
+
+        let is_dir = entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\');
+        plan.push(ValidatedExtractEntry {
+            index: idx,
+            rel_path,
+            is_dir,
+        });
+    }
+
+    // Pass 2: create `dest_dir`, canonicalize it, and stream-extract with containment checks.
+    fs::create_dir_all(dest_dir).map_err(|source| FsError::Io {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+    let canonical_dest = fs::canonicalize(dest_dir).map_err(|source| FsError::Io {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+
+    let mut extracted_files = 0_usize;
+    for item in plan {
+        let target = canonical_dest.join(&item.rel_path);
+        if item.is_dir {
+            fs::create_dir_all(&target).map_err(|source| FsError::Io {
+                path: target.clone(),
+                source,
+            })?;
+            verify_contained(&canonical_dest, &target, &item.rel_path)?;
+            continue;
+        }
+
+        let Some(parent) = target.parent() else {
+            return Err(FsError::InvalidPath(item.rel_path));
+        };
+        fs::create_dir_all(parent).map_err(|source| FsError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+        let canonical_parent = verify_contained(&canonical_dest, parent, &item.rel_path)?;
+
+        let Some(file_name) = item.rel_path.file_name() else {
+            return Err(FsError::InvalidPath(item.rel_path));
+        };
+        let safe_target = canonical_parent.join(file_name);
+
+        let mut zip_file = archive.by_index(item.index)?;
+        let mut out_file = File::create(&safe_target).map_err(|source| FsError::Io {
+            path: safe_target.clone(),
+            source,
+        })?;
+        io::copy(&mut zip_file, &mut out_file).map_err(|source| FsError::Io {
+            path: safe_target,
+            source,
+        })?;
+        extracted_files += 1;
+    }
+
+    Ok(extracted_files)
+}
+
+struct ValidatedExtractEntry {
+    index: usize,
+    rel_path: PathBuf,
+    is_dir: bool,
+}
+
+fn open_zip_archive(archive_path: &Path) -> Result<ZipArchive<BufReader<File>>, FsError> {
+    let fs_path = extended_path_buf(archive_path);
+    let file = File::open(&fs_path).map_err(|source| FsError::Io {
+        path: archive_path.to_path_buf(),
+        source,
+    })?;
+    Ok(ZipArchive::new(BufReader::new(file))?)
+}
+
+fn validate_host_path(path: &Path) -> Result<(), FsError> {
+    if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|u| u == 0) {
+        return Err(FsError::InvalidPath(path.to_path_buf()));
+    }
+    Ok(())
+}
+
+fn extended_path_buf(path: &Path) -> PathBuf {
+    let wide = to_extended_win32_path(path);
+    let trimmed = wide.strip_suffix(&[0]).unwrap_or(&wide);
+    PathBuf::from(OsString::from_wide(trimmed))
+}
+
+fn verify_contained(
+    canonical_dest: &Path,
+    candidate_dir: &Path,
+    rel_path: &Path,
+) -> Result<PathBuf, FsError> {
+    let canonical = fs::canonicalize(candidate_dir).map_err(|source| FsError::Io {
+        path: candidate_dir.to_path_buf(),
+        source,
+    })?;
+    if !canonical.starts_with(canonical_dest) {
+        return Err(FsError::InvalidPath(rel_path.to_path_buf()));
+    }
+    Ok(canonical)
+}
+
+/// Validates a raw ZIP entry name and its `ZipFile::enclosed_name()` result, rejecting Zip Slip
+/// traversal (`..`), leading `/` or `\`, Windows drive prefixes (`C:\`), ADS colons (`:`), NUL
+/// bytes, and any non-normal path components.
+fn validate_archive_entry_name(
+    raw_name: &str,
+    enclosed: Option<PathBuf>,
+) -> Result<Vec<String>, FsError> {
+    let invalid = || FsError::InvalidPath(PathBuf::from(raw_name));
+
+    if raw_name.is_empty()
+        || raw_name.contains('\0')
+        || raw_name.starts_with('/')
+        || raw_name.starts_with('\\')
+        || has_windows_drive_or_colon(raw_name)
+    {
+        return Err(invalid());
+    }
+
+    for segment in raw_name.split(['/', '\\']) {
+        if segment == ".." || has_windows_drive_or_colon(segment) {
+            return Err(invalid());
+        }
+    }
+
+    let enclosed_path = enclosed.ok_or_else(invalid)?;
+    let mut segments = Vec::new();
+    for component in enclosed_path.components() {
+        match component {
+            Component::Normal(part) => {
+                let text = part.to_str().ok_or_else(invalid)?;
+                if text.is_empty() || text == ".." || has_windows_drive_or_colon(text) {
+                    return Err(invalid());
+                }
+                segments.push(text.to_owned());
+            }
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::ParentDir
+            | Component::CurDir => return Err(invalid()),
+        }
+    }
+
+    Ok(segments)
+}
+
+fn normalize_inner_dir(inner_dir: &str) -> Result<Vec<String>, FsError> {
+    if inner_dir.is_empty() {
+        return Ok(Vec::new());
+    }
+    let invalid = || FsError::InvalidPath(PathBuf::from(inner_dir));
+    if inner_dir.contains('\0')
+        || inner_dir.starts_with('/')
+        || inner_dir.starts_with('\\')
+        || has_windows_drive_or_colon(inner_dir)
+    {
+        return Err(invalid());
+    }
+
+    let trimmed = inner_dir.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Err(invalid());
+    }
+
+    let mut segments = Vec::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." || has_windows_drive_or_colon(seg) {
+            return Err(invalid());
+        }
+        segments.push(seg.to_owned());
+    }
+    Ok(segments)
+}
+
+fn normalize_selectors(names: &[&str]) -> Result<HashSet<String>, FsError> {
+    let mut normalized = HashSet::with_capacity(names.len());
+    for &name in names {
+        let segments = normalize_inner_dir(name)?;
+        if segments.is_empty() {
+            return Err(FsError::InvalidPath(PathBuf::from(name)));
+        }
+        normalized.insert(segments.join("/"));
+    }
+    Ok(normalized)
+}
+
+fn matches_selector(entry_key: &str, selectors: &HashSet<String>) -> bool {
+    if selectors.contains(entry_key) {
+        return true;
+    }
+    selectors.iter().any(|prefix| {
+        entry_key
+            .strip_prefix(prefix.as_str())
+            .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn path_from_segments(segments: &[String]) -> PathBuf {
+    let mut path = PathBuf::new();
+    for seg in segments {
+        path.push(seg);
+    }
+    path
+}
+
+fn has_windows_drive_or_colon(text: &str) -> bool {
+    text.contains(':')
+}
+
+fn fold_name(name: &str) -> CompactString {
+    if name.is_ascii() {
+        let mut buf = CompactString::with_capacity(name.len());
+        for byte in name.bytes() {
+            buf.push(char::from(byte.to_ascii_lowercase()));
+        }
+        buf
+    } else {
+        CompactString::from(name.to_lowercase())
+    }
+}
+
+fn extract_extension(folded_name: &str) -> Option<&str> {
+    let dot_idx = folded_name.rfind('.')?;
+    if dot_idx == 0 {
+        return None;
+    }
+    let ext = &folded_name[dot_idx + 1..];
+    if ext.is_empty() { None } else { Some(ext) }
+}
+
+fn zip_datetime_to_unix_ns(dt: Option<zip::DateTime>) -> i64 {
+    let Some(dt) = dt else {
+        return 0;
+    };
+    let year = i64::from(dt.year());
+    let month = i64::from(dt.month());
+    let day = i64::from(dt.day());
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return 0;
+    }
+
+    // Howard Hinnant's civil-from-epoch day formula (valid across proleptic Gregorian dates).
+    let adj_year = year - i64::from(month <= 2);
+    let era = adj_year.div_euclid(400);
+    let yoe = adj_year.rem_euclid(400);
+    let adj_month = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * adj_month + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days_since_epoch = era * 146_097 + doe - 719_468;
+
+    let secs = days_since_epoch * 86_400
+        + i64::from(dt.hour()) * 3_600
+        + i64::from(dt.minute()) * 60
+        + i64::from(dt.second());
+    secs.saturating_mul(1_000_000_000)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{normalize_inner_dir, validate_archive_entry_name, zip_datetime_to_unix_ns};
+    use crate::FsError;
+
+    #[test]
+    fn validate_archive_entry_name_rejects_traversal_prefixes_and_ads() {
+        let bad_cases = [
+            "../evil.txt",
+            r"..\evil.txt",
+            "docs/../../evil.txt",
+            "/etc/passwd",
+            r"\windows\win.ini",
+            r"C:\evil.txt",
+            "C:/evil.txt",
+            "docs/file.txt:Zone.Identifier",
+            "bad\0name.txt",
+            "",
+        ];
+        for raw in bad_cases {
+            let err = validate_archive_entry_name(raw, Some(PathBuf::from("safe"))).unwrap_err();
+            assert!(
+                matches!(err, FsError::InvalidPath(_)),
+                "expected InvalidPath for `{raw}`, got {err:?}"
+            );
+        }
+
+        let none_enclosed = validate_archive_entry_name("CON.txt", None).unwrap_err();
+        assert!(matches!(none_enclosed, FsError::InvalidPath(_)));
+
+        let valid =
+            validate_archive_entry_name("docs/guide.txt", Some(PathBuf::from("docs/guide.txt")))
+                .unwrap();
+        assert_eq!(valid, vec!["docs".to_owned(), "guide.txt".to_owned()]);
+    }
+
+    #[test]
+    fn normalize_inner_dir_handles_root_trailing_slash_and_rejects_escape() {
+        assert_eq!(normalize_inner_dir("").unwrap(), Vec::<String>::new());
+        assert_eq!(normalize_inner_dir("docs/").unwrap(), vec!["docs"]);
+        assert_eq!(
+            normalize_inner_dir("docs/sub").unwrap(),
+            vec!["docs", "sub"]
+        );
+        assert!(matches!(
+            normalize_inner_dir("../docs"),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_inner_dir("/docs"),
+            Err(FsError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            normalize_inner_dir(r"C:\docs"),
+            Err(FsError::InvalidPath(_))
+        ));
+    }
+
+    #[test]
+    fn zip_datetime_to_unix_ns_converts_dos_timestamps_accurately() {
+        // 1980-01-01 00:00:00 UTC is 315_532_800 seconds after Unix epoch.
+        let epoch_1980 = zip::DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0).unwrap();
+        assert_eq!(
+            zip_datetime_to_unix_ns(Some(epoch_1980)),
+            315_532_800_i64 * 1_000_000_000
+        );
+
+        // 2026-12-24 12:30:10 UTC -> 20_811 days * 86_400 + 12*3600 + 30*60 + 10 = 1_798_115_410.
+        let dt = zip::DateTime::from_date_and_time(2026, 12, 24, 12, 30, 10).unwrap();
+        assert_eq!(
+            zip_datetime_to_unix_ns(Some(dt)),
+            1_798_115_410_i64 * 1_000_000_000
+        );
+        assert_eq!(zip_datetime_to_unix_ns(None), 0);
+    }
+}

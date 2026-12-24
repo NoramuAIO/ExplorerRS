@@ -3,15 +3,26 @@
 
 #![deny(missing_docs)]
 
+pub mod archive;
+pub mod credentials;
 pub mod error;
 pub mod model;
+pub mod ops;
 pub mod path;
 pub mod reader;
 pub mod watcher;
 
+pub use archive::{extract_zip_entries, list_zip_dir};
+pub use credentials::{
+    CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
+};
 pub use error::FsError;
 pub use model::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, Location, QuickAccessKind,
+};
+pub use ops::{
+    ShellOpKind, ShellOpWorker, move_cross_volume_safe, move_same_volume_atomic,
+    open_properties_dialog, open_system_recycle_bin, replace_file_atomic, system_ui_language_id,
 };
 pub use path::{canonicalize_win32, to_extended_win32_path};
 pub use reader::{DirChunk, ReadOptions, known_quick_access_dirs, list_drives, stream_directory};

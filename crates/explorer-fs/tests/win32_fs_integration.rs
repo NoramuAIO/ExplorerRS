@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,15 +11,19 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::{RecvTimeoutError, TryRecvError, bounded, unbounded};
 use explorer_fs::{
-    DirChunk, DirWatcher, DriveKind, EntryFlags, ExtId, ExtInterner, FsError, QuickAccessKind,
-    ReadOptions, WatchEvent, known_quick_access_dirs, list_drives, stream_directory,
-    to_extended_win32_path,
+    CredentialStore, DirChunk, DirWatcher, DriveKind, EntryFlags, ExtId, ExtInterner, FsError,
+    MemoryCredentialStore, QuickAccessKind, ReadOptions, ShellOpKind, ShellOpWorker, WatchEvent,
+    WindowsCredentialStore, extract_zip_entries, known_quick_access_dirs, list_drives,
+    list_zip_dir, move_cross_volume_safe, move_same_volume_atomic, open_properties_dialog,
+    replace_file_atomic, stream_directory, system_ui_language_id, to_extended_win32_path,
 };
 use tempfile::TempDir;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
 };
 use windows::core::PCWSTR;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 fn set_win32_attributes(path: &Path, attrs: FILE_FLAGS_AND_ATTRIBUTES) {
     let wide = to_extended_win32_path(path);
@@ -621,4 +626,390 @@ fn watcher_handles_duration_max_debounce_without_panicking() {
         "stopping Duration::MAX watcher took {stop_elapsed:?}, expected < 500 ms"
     );
     assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+}
+
+#[test]
+fn move_same_volume_atomic_renames_file_and_rejects_existing_destination() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("source.txt");
+    let dst = tmp.path().join("renamed.txt");
+    fs::write(&src, b"original-payload").unwrap();
+
+    move_same_volume_atomic(&src, &dst).unwrap();
+    assert!(!src.exists());
+    assert_eq!(fs::read(&dst).unwrap(), b"original-payload");
+
+    // Attempting to move onto an existing destination must fail and leave BOTH files intact.
+    let second_src = tmp.path().join("second.txt");
+    fs::write(&second_src, b"must-not-clobber").unwrap();
+
+    let err = move_same_volume_atomic(&second_src, &dst).unwrap_err();
+    assert!(
+        matches!(err, FsError::Win32 { .. } | FsError::Io { .. }),
+        "expected Win32 or Io error on collision, got: {err:?}"
+    );
+    assert_eq!(fs::read(&second_src).unwrap(), b"must-not-clobber");
+    assert_eq!(fs::read(&dst).unwrap(), b"original-payload");
+}
+
+#[test]
+fn replace_file_atomic_replaces_existing_destination_atomically() {
+    let tmp = TempDir::new().unwrap();
+    let dst = tmp.path().join("settings.toml");
+    let staged = tmp.path().join("settings.toml.tmp");
+    fs::write(&dst, b"locale = \"en\"\n").unwrap();
+    fs::write(&staged, b"locale = \"tr\"\n").unwrap();
+
+    replace_file_atomic(&staged, &dst).unwrap();
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&dst).unwrap(), b"locale = \"tr\"\n");
+
+    // Also works when destination does not yet exist.
+    let fresh_staged = tmp.path().join("new.toml.tmp");
+    let fresh_dst = tmp.path().join("new.toml");
+    fs::write(&fresh_staged, b"fresh = true\n").unwrap();
+    replace_file_atomic(&fresh_staged, &fresh_dst).unwrap();
+    assert!(!fresh_staged.exists());
+    assert_eq!(fs::read(&fresh_dst).unwrap(), b"fresh = true\n");
+}
+
+#[test]
+fn move_cross_volume_safe_preserves_bytes_and_rejects_existing_destination() {
+    let tmp = TempDir::new().unwrap();
+    let src_dir = tmp.path().join("src_dir");
+    let dst_dir = tmp.path().join("dst_dir");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&dst_dir).unwrap();
+
+    let payload: Vec<u8> = (0..131_072_usize)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let src = src_dir.join("archive.bin");
+    let dst = dst_dir.join("archive.bin");
+    fs::write(&src, &payload).unwrap();
+
+    move_cross_volume_safe(&src, &dst).unwrap();
+    assert!(!src.exists());
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    // No orphan temp files should remain in dst_dir.
+    let dst_entries: Vec<_> = fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(dst_entries, vec!["archive.bin".to_owned()]);
+
+    // Existing destination must never be clobbered, and source + no orphan temp files remain.
+    let collider = src_dir.join("collider.bin");
+    fs::write(&collider, b"different-data").unwrap();
+    let err = move_cross_volume_safe(&collider, &dst).unwrap_err();
+    assert!(
+        matches!(err, FsError::Io { .. } | FsError::Win32 { .. }),
+        "expected Io or Win32 error when destination exists, got: {err:?}"
+    );
+    assert_eq!(fs::read(&collider).unwrap(), b"different-data");
+    assert_eq!(fs::read(&dst).unwrap(), payload);
+
+    let dst_entries_after: Vec<_> = fs::read_dir(&dst_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(dst_entries_after, vec!["archive.bin".to_owned()]);
+}
+
+#[test]
+fn system_ui_language_id_returns_nonzero_win32_langid() {
+    let lang_id = system_ui_language_id();
+    assert_ne!(
+        lang_id, 0,
+        "GetUserDefaultUILanguage should return non-zero LANGID"
+    );
+}
+
+#[test]
+fn shell_op_worker_spawns_handles_noop_and_validation_and_drops_cleanly() {
+    let worker = ShellOpWorker::spawn().unwrap();
+
+    // Empty source batches complete cleanly through the STA worker without triggering GUI dialogs.
+    worker
+        .submit(
+            ShellOpKind::Copy {
+                srcs: Vec::new(),
+                dst_dir: PathBuf::from(r"C:\"),
+            },
+            None,
+        )
+        .unwrap();
+    worker
+        .submit(ShellOpKind::Recycle { paths: Vec::new() }, None)
+        .unwrap();
+    worker
+        .submit(ShellOpKind::DeletePermanent { paths: Vec::new() }, None)
+        .unwrap();
+
+    // Invalid paths and separator-bearing rename targets fail deterministically with InvalidPath.
+    let empty_err = worker
+        .submit(
+            ShellOpKind::Recycle {
+                paths: vec![PathBuf::new()],
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(empty_err, FsError::InvalidPath(_)));
+
+    let rename_sep_err = worker
+        .submit(
+            ShellOpKind::Rename {
+                src: PathBuf::from(r"C:\nonexistent.txt"),
+                new_name: r"sub\escaped.txt".to_owned(),
+            },
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(rename_sep_err, FsError::InvalidPath(_)));
+
+    let drop_start = Instant::now();
+    drop(worker);
+    let drop_elapsed = drop_start.elapsed();
+    assert!(
+        drop_elapsed < Duration::from_millis(250),
+        "dropping ShellOpWorker took {drop_elapsed:?}, expected < 250 ms"
+    );
+}
+
+#[test]
+fn open_properties_dialog_rejects_empty_and_nul_paths() {
+    let empty_err = open_properties_dialog(Path::new(""), None).unwrap_err();
+    assert!(matches!(empty_err, FsError::InvalidPath(_)));
+
+    let nul_err = open_properties_dialog(Path::new("C:\\bad\0file.txt"), None).unwrap_err();
+    assert!(matches!(nul_err, FsError::InvalidPath(_)));
+}
+
+fn write_test_zip(
+    zip_path: &Path,
+    entries: &[(&str, Option<&[u8]>)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let file = fs::File::create(zip_path)?;
+    let mut writer = ZipWriter::new(file);
+    let options = SimpleFileOptions::default();
+
+    for &(name, contents) in entries {
+        if let Some(bytes) = contents {
+            writer.start_file(name, options)?;
+            writer.write_all(bytes)?;
+        } else {
+            writer.add_directory(name, options)?;
+        }
+    }
+
+    writer.finish()?;
+    Ok(())
+}
+
+#[test]
+fn archive_rejects_zip_slip_traversal_entries() {
+    let tmp = TempDir::new().unwrap();
+    let interner = ExtInterner::new();
+
+    let traversal_cases = [
+        ("parent_posix.zip", "../evil.txt"),
+        ("parent_win.zip", r"..\evil.txt"),
+        ("leading_slash.zip", "/evil.txt"),
+        ("drive_prefix.zip", r"C:\evil.txt"),
+    ];
+
+    for (zip_name, evil_entry) in traversal_cases {
+        let zip_path = tmp.path().join(zip_name);
+        write_test_zip(
+            &zip_path,
+            &[
+                (evil_entry, Some(b"pwned")),
+                ("subdir/good.txt", Some(b"safe")),
+            ],
+        )
+        .unwrap();
+
+        let list_err = list_zip_dir(&zip_path, "", &interner).unwrap_err();
+        assert!(
+            matches!(list_err, FsError::InvalidPath(_)),
+            "list_zip_dir should reject `{evil_entry}` with InvalidPath, got: {list_err:?}"
+        );
+
+        let dest_root = tmp.path().join(format!("extract_{zip_name}"));
+        let dest_dir = dest_root.join("inner");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        let extract_err = extract_zip_entries(&zip_path, None, &dest_dir).unwrap_err();
+        assert!(
+            matches!(extract_err, FsError::InvalidPath(_)),
+            "extract_zip_entries should reject `{evil_entry}` with InvalidPath, got: {extract_err:?}"
+        );
+
+        assert!(
+            !dest_root.join("evil.txt").exists(),
+            "Zip Slip wrote evil.txt outside dest_dir for case `{evil_entry}`"
+        );
+        assert!(
+            !tmp.path().join("evil.txt").exists(),
+            "Zip Slip escaped into temp root for case `{evil_entry}`"
+        );
+    }
+}
+
+#[test]
+fn archive_lists_nested_directories_and_extracts_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let zip_path = tmp.path().join("bundle.zip");
+
+    // Deliberately omit an explicit `docs/` directory entry so `list_zip_dir` must synthesize it,
+    // while including an explicit `assets/` directory entry to verify deduplication.
+    write_test_zip(
+        &zip_path,
+        &[
+            ("README.MD", Some(b"# ExplorerRS\n")),
+            ("docs/guide.txt", Some(b"hello guide")),
+            ("docs/nested/spec.json", Some(b"{\"ok\":true}")),
+            ("assets/", None),
+            ("assets/logo.png", Some(&[0x89, b'P', b'N', b'G'])),
+        ],
+    )
+    .unwrap();
+
+    let interner = ExtInterner::new();
+    let root_entries = list_zip_dir(&zip_path, "", &interner).unwrap();
+    let root_names: HashSet<&str> = root_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(root_names, HashSet::from(["README.MD", "docs", "assets"]));
+
+    let docs_dir = root_entries.iter().find(|e| e.name == "docs").unwrap();
+    assert!(docs_dir.flags.is_dir());
+    assert_eq!(docs_dir.ext_id, ExtId::NONE);
+    assert_eq!(docs_dir.size, 0);
+
+    let readme = root_entries.iter().find(|e| e.name == "README.MD").unwrap();
+    assert!(!readme.flags.is_dir());
+    assert_eq!(readme.name_fold.as_str(), "readme.md");
+    assert_eq!(interner.resolve(readme.ext_id).as_deref(), Some("md"));
+    assert_eq!(readme.size, 13);
+
+    let docs_entries = list_zip_dir(&zip_path, "docs/", &interner).unwrap();
+    let docs_names: HashSet<&str> = docs_entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(docs_names, HashSet::from(["guide.txt", "nested"]));
+
+    let nested_dir = docs_entries.iter().find(|e| e.name == "nested").unwrap();
+    assert!(nested_dir.flags.is_dir());
+
+    let guide = docs_entries.iter().find(|e| e.name == "guide.txt").unwrap();
+    assert!(!guide.flags.is_dir());
+    assert_eq!(interner.resolve(guide.ext_id).as_deref(), Some("txt"));
+    assert_eq!(guide.size, 11);
+
+    // Full extraction preserves exact bytes and directory structure.
+    let full_dest = tmp.path().join("full_out");
+    let full_count = extract_zip_entries(&zip_path, None, &full_dest).unwrap();
+    assert_eq!(full_count, 4);
+    assert_eq!(
+        fs::read(full_dest.join("README.MD")).unwrap(),
+        b"# ExplorerRS\n"
+    );
+    assert_eq!(
+        fs::read(full_dest.join("docs").join("guide.txt")).unwrap(),
+        b"hello guide"
+    );
+    assert_eq!(
+        fs::read(full_dest.join("docs").join("nested").join("spec.json")).unwrap(),
+        b"{\"ok\":true}"
+    );
+    assert_eq!(
+        fs::read(full_dest.join("assets").join("logo.png")).unwrap(),
+        &[0x89, b'P', b'N', b'G']
+    );
+
+    // Selective extraction extracts only matching entries (file and directory-prefix selectors).
+    let partial_dest = tmp.path().join("partial_out");
+    let partial_count =
+        extract_zip_entries(&zip_path, Some(&["docs/guide.txt"]), &partial_dest).unwrap();
+    assert_eq!(partial_count, 1);
+    assert_eq!(
+        fs::read(partial_dest.join("docs").join("guide.txt")).unwrap(),
+        b"hello guide"
+    );
+    assert!(!partial_dest.join("README.MD").exists());
+
+    let dir_dest = tmp.path().join("dir_out");
+    let dir_count = extract_zip_entries(&zip_path, Some(&["docs/"]), &dir_dest).unwrap();
+    assert_eq!(dir_count, 2);
+    assert_eq!(
+        fs::read(dir_dest.join("docs").join("guide.txt")).unwrap(),
+        b"hello guide"
+    );
+    assert_eq!(
+        fs::read(dir_dest.join("docs").join("nested").join("spec.json")).unwrap(),
+        b"{\"ok\":true}"
+    );
+    assert!(!dir_dest.join("README.MD").exists());
+    assert!(!dir_dest.join("assets").exists());
+}
+
+#[test]
+fn memory_credential_store_roundtrips_and_deletes_secret() {
+    let store: Arc<dyn CredentialStore> = Arc::new(MemoryCredentialStore::new());
+
+    assert_eq!(store.get_secret("openai").unwrap(), None);
+
+    store.set_secret("openai", "sk-test-secret-123").unwrap();
+    assert_eq!(
+        store.get_secret("openai").unwrap().as_deref(),
+        Some("sk-test-secret-123")
+    );
+
+    // Overwrite existing key.
+    store.set_secret("openai", "sk-rotated-456").unwrap();
+    assert_eq!(
+        store.get_secret("openai").unwrap().as_deref(),
+        Some("sk-rotated-456")
+    );
+
+    // Delete and verify absence; deleting again is idempotent.
+    store.delete_secret("openai").unwrap();
+    assert_eq!(store.get_secret("openai").unwrap(), None);
+    store.delete_secret("openai").unwrap();
+
+    // Empty or NUL keys are rejected.
+    assert!(matches!(
+        store.set_secret("", "value"),
+        Err(FsError::Credential(_))
+    ));
+    assert!(matches!(
+        store.get_secret("bad\0key"),
+        Err(FsError::Credential(_))
+    ));
+}
+
+#[test]
+#[ignore = "mutates host Windows Credential Manager"]
+fn windows_credential_store_roundtrips_and_deletes_ephemeral_secret() {
+    struct Cleanup<'a>(&'a WindowsCredentialStore, &'a str);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = self.0.delete_secret(self.1);
+        }
+    }
+
+    let store = WindowsCredentialStore::new();
+    let key = "test-ephemeral";
+    let _cleanup = Cleanup(&store, key);
+
+    let _ = store.delete_secret(key);
+    assert_eq!(store.get_secret(key).unwrap(), None);
+
+    store.set_secret(key, "ephemeral-secret-value").unwrap();
+    assert_eq!(
+        store.get_secret(key).unwrap().as_deref(),
+        Some("ephemeral-secret-value")
+    );
+
+    store.delete_secret(key).unwrap();
+    assert_eq!(store.get_secret(key).unwrap(), None);
 }

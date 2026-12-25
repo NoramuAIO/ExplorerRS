@@ -1,0 +1,42 @@
+---
+source: crates/explorer-ai/src/provider.rs
+expression: "json!({ \"cloud\": cloud_payload, \"local\": local_payload, })"
+---
+cloud:
+  existing_categories:
+    - Belgeler
+  items:
+    - is_ambiguous: true
+      is_atomic_unit: false
+      is_dir: false
+      rel_path: notlar.txt
+      root_index: 0
+      size: 128
+      snippet: "Meeting notes api_key=[REDACTED]"
+    - is_ambiguous: true
+      is_atomic_unit: false
+      is_dir: false
+      rel_path: scan_001.pdf
+      root_index: 0
+      size: 4096
+      snippet: "IBAN [REDACTED]"
+  system_instruction: "You are ExplorerRS AI Organizer. Return strict JSON matching RawAiPlan { summary, categories, ops }.\nAllowed ops: create_dir, move, move_and_rename. Never delete files or split atomic units.\nLanguage: Name all destination folders and rationales in Turkish (tr).\nPreset: general_cleanup (group by broad purpose: Documents, Media, Archives, Projects).\nRenaming: You may use `move_and_rename` only when `is_ambiguous` is true and a descriptive name is clear.\nReuse existing top-level categories when appropriate: Belgeler\nUser instruction: Faturalari ayir"
+local:
+  existing_categories:
+    - Belgeler
+  items:
+    - is_ambiguous: true
+      is_atomic_unit: false
+      is_dir: false
+      rel_path: notlar.txt
+      root_index: 0
+      size: 128
+      snippet: Meeting notes api_key=sk-live1234567890abcdef
+    - is_ambiguous: true
+      is_atomic_unit: false
+      is_dir: false
+      rel_path: scan_001.pdf
+      root_index: 0
+      size: 4096
+      snippet: IBAN TR330006100519786457841326
+  system_instruction: "You are ExplorerRS AI Organizer. Return strict JSON matching RawAiPlan { summary, categories, ops }.\nAllowed ops: create_dir, move, move_and_rename. Never delete files or split atomic units.\nLanguage: Name all destination folders and rationales in Turkish (tr).\nPreset: general_cleanup (group by broad purpose: Documents, Media, Archives, Projects).\nRenaming: You may use `move_and_rename` only when `is_ambiguous` is true and a descriptive name is clear.\nReuse existing top-level categories when appropriate: Belgeler\nUser instruction: Faturalari ayir"

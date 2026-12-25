@@ -38,6 +38,18 @@ pub enum AiError {
     /// The operation was cancelled via the cancellation flag.
     #[error("operation cancelled")]
     Cancelled,
+
+    /// HTTP transport or TLS error communicating with an AI provider.
+    #[error("AI provider HTTP error: {0}")]
+    Http(#[from] reqwest::Error),
+
+    /// AI provider returned an unexpected HTTP status or malformed structured response.
+    #[error("invalid AI provider response: {0}")]
+    InvalidResponse(String),
+
+    /// Required API key or credential was not provided for a cloud AI provider.
+    #[error("missing credentials for AI provider: {0}")]
+    MissingCredentials(String),
 }
 
 /// Validation errors for AI-proposed folder organization plans.

@@ -9,6 +9,7 @@ pub mod extract;
 pub mod guard;
 pub mod journal;
 pub mod plan;
+pub mod provider;
 pub mod redact;
 pub mod scanner;
 
@@ -23,6 +24,11 @@ pub use journal::{
 pub use plan::{
     ApprovalSelection, Approved, ConflictResolution, Draft, ExecProgress, ExecutionReport,
     FailedOp, OrganizationPlan, PlanOp, SafetyPolicy, Validated,
+};
+pub use provider::{
+    AiProvider, ChunkedPlanner, ClaudeProvider, GeminiProvider, OpenAiCompatProvider,
+    OrganizationPreset, PlanRequest, PlannerOptions, PromptItem, ProviderConfig, ProviderKind,
+    RawAiOp, RawAiPlan,
 };
 pub use redact::redact_for_cloud;
 pub use scanner::{

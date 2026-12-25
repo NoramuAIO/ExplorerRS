@@ -9,7 +9,8 @@ use std::time::Duration;
 use crossbeam_channel::unbounded;
 use explorer_fs::{EntryFlags, ExtInterner};
 use explorer_search::{
-    ParallelWin32Backend, SearchBackend, SearchHit, parse_query, should_descend,
+    HotMemoryIndexBackend, ParallelWin32Backend, SearchBackend, SearchCoordinator, SearchHit,
+    parse_query, should_descend,
 };
 use tempfile::tempdir;
 
@@ -126,4 +127,116 @@ fn does_not_recurse_into_directory_symlinks_or_junctions() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].name.as_str(), "target_file.txt");
     assert!(!cancel.load(Ordering::Relaxed));
+}
+
+#[test]
+fn stays_at_zero_bytes_until_first_root_indexed() {
+    let interner = Arc::new(ExtInterner::new());
+    let index = HotMemoryIndexBackend::new(interner, 8 * 1024 * 1024);
+    assert_eq!(index.estimated_bytes(), 0);
+}
+
+#[test]
+fn enforces_byte_budget_by_evicting_oldest_subtree() {
+    let root_a = tempdir().expect("tempdir a");
+    let root_b = tempdir().expect("tempdir b");
+    let root_c = tempdir().expect("tempdir c");
+
+    for (tag, dir) in [("alpha", &root_a), ("bravo", &root_b), ("charlie", &root_c)] {
+        for i in 0..45 {
+            fs::write(
+                dir.path()
+                    .join(format!("{tag}_{i:02}_x{i:02}_budget_entry.txt")),
+                b"payload",
+            )
+            .expect("write file");
+        }
+    }
+
+    let interner = Arc::new(ExtInterner::new());
+    let cap_bytes = 64 * 1024;
+    let index = HotMemoryIndexBackend::new(interner, cap_bytes);
+
+    let count_a = index.index_root(root_a.path()).expect("index a");
+    assert_eq!(count_a, 45);
+    assert!(index.estimated_bytes() <= cap_bytes);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let count_b = index.index_root(root_b.path()).expect("index b");
+    assert_eq!(count_b, 45);
+    assert!(index.estimated_bytes() <= cap_bytes);
+
+    std::thread::sleep(Duration::from_millis(5));
+    let count_c = index.index_root(root_c.path()).expect("index c");
+    assert_eq!(count_c, 45);
+    assert!(
+        index.estimated_bytes() <= cap_bytes,
+        "estimated_bytes {} exceeded cap {}",
+        index.estimated_bytes(),
+        cap_bytes
+    );
+    assert!(!index.supports_scope(root_a.path()));
+    assert!(index.supports_scope(root_c.path()));
+}
+
+#[test]
+fn reflects_live_file_creation_via_dir_watcher() {
+    let dir = tempdir().expect("tempdir");
+    fs::write(dir.path().join("existing.txt"), b"init").expect("write existing");
+
+    let interner = Arc::new(ExtInterner::new());
+    let index = HotMemoryIndexBackend::new(interner, 8 * 1024 * 1024);
+    index.index_root(dir.path()).expect("index root");
+
+    fs::write(dir.path().join("yeni_rapor.pdf"), b"pdf").expect("write yeni_rapor.pdf");
+
+    let query = parse_query("yeni_rapor", 0);
+    let cancel = AtomicBool::new(false);
+    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+
+    loop {
+        let (tx, rx) = unbounded();
+        index
+            .search(&query, dir.path(), &cancel, &tx)
+            .expect("search hot index");
+        drop(tx);
+        let hits: Vec<SearchHit> = rx.iter().collect();
+        if hits.iter().any(|h| h.name.as_str() == "yeni_rapor.pdf") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "live file creation `yeni_rapor.pdf` was not reflected within 500 ms"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn starting_new_search_cancels_previous_generation_token() {
+    let dir = tempdir().expect("tempdir");
+    for i in 0..50 {
+        fs::write(dir.path().join(format!("item_{i}.txt")), b"data").expect("write");
+    }
+
+    let interner = Arc::new(ExtInterner::new());
+    let coordinator =
+        SearchCoordinator::new(interner, 8 * 1024 * 1024).expect("create coordinator");
+
+    let (tx1, _rx1) = unbounded();
+    let handle1 = coordinator.start_search("item", dir.path(), tx1);
+    assert!(!handle1.is_cancelled());
+
+    let (tx2, rx2) = unbounded();
+    let handle2 = coordinator.start_search("item_1", dir.path(), tx2);
+
+    assert!(handle1.is_cancelled());
+    assert!(!handle2.is_cancelled());
+    assert!(handle2.generation() > handle1.generation());
+
+    let _ = handle1.wait();
+    let stats2 = handle2.wait().expect("second search completes");
+    assert!(!stats2.cancelled);
+    assert!(stats2.matched > 0);
+    assert!(rx2.iter().next().is_some());
 }

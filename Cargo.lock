@@ -1685,9 +1685,11 @@ name = "explorer-search"
 version = "0.1.0"
 dependencies = [
  "compact_str",
+ "criterion",
  "crossbeam-channel",
  "explorer-fs",
  "nucleo-matcher",
+ "parking_lot 0.13.0",
  "rayon",
  "tempfile",
  "thiserror 2.0.24",

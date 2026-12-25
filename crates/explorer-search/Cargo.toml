@@ -9,11 +9,17 @@ compact_str = { workspace = true }
 crossbeam-channel = { workspace = true }
 explorer-fs = { path = "../explorer-fs" }
 nucleo-matcher = { workspace = true }
+parking_lot = { workspace = true }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+criterion = { workspace = true }
 tempfile = { workspace = true }
+
+[[bench]]
+name = "search_bench"
+harness = false
 
 [lints]
 workspace = true

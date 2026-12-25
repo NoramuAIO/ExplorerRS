@@ -76,7 +76,9 @@ impl FileKind {
         }
     }
 
-    const fn extensions(self) -> &'static [&'static str] {
+    /// Returns the static list of lowercase file extensions associated with this category.
+    #[must_use]
+    pub const fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::Image => IMAGE_EXTS,
             Self::Video => VIDEO_EXTS,

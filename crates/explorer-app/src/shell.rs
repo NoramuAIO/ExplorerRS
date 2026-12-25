@@ -38,9 +38,9 @@ use crate::file_list::{
     CancelInlineEdit, ContextMenuAction, ContextMenuState, CopySelected, CutSelected,
     DeletePermanentSelected, DeleteSelected, FileListCallbacks, FileListRenderProps, FileListState,
     NewFolder, OpenProperties, OpenSelected, PasteClipboard, RenameSelected, SelectAll,
-    ShellMenuRequestPayload, UndoAction, UndoFileOp, find_vscode_executable, open_in_terminal,
-    open_in_vscode, render_context_menu_overlay, render_file_list, spawn_shell_menu_helper,
-    validate_windows_filename,
+    ShellMenuRequestPayload, UndoAction, UndoFileOp, filename_stem_selection_range,
+    find_vscode_executable, open_in_terminal, open_in_vscode, render_context_menu_overlay,
+    render_file_list, spawn_shell_menu_helper, validate_windows_filename,
 };
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::sidebar::{SidebarState, render_sidebar};
@@ -1167,11 +1167,13 @@ impl ExplorerWindow {
             return;
         };
         let current_name = entry.name.to_string();
+        let stem_range = filename_stem_selection_range(&current_name, entry.flags.is_dir());
         self.file_list.renaming_index = Some(idx);
         self.file_list.rename_error = None;
         self.file_list.rename_input.update(cx, |input, cx| {
             input.set_value(current_name, window, cx);
             input.focus(window, cx);
+            input.set_selected_range(stem_range, cx);
         });
         cx.notify();
     }
@@ -1619,12 +1621,21 @@ impl ExplorerWindow {
         if paths.is_empty() {
             return;
         }
-        // Win32 `DoDragDrop` runs a modal OLE drag-drop loop on the UI/STA thread owning mouse capture.
-        match OleDragDropBridge::start_file_drag(&paths) {
-            Ok(DropEffect::Move) => self.refresh_active_tab(window, cx),
-            Ok(_) => {}
-            Err(err) => tracing::debug!(?err, "DoDragDrop ended with error"),
-        }
+        // Schedule `DoDragDrop` on the foreground UI/STA executor so it runs outside any active
+        // `Entity::update` lease or element `RefCell` borrow.
+        cx.spawn_in(
+            window,
+            async move |this, cx| match OleDragDropBridge::start_file_drag(&paths) {
+                Ok(DropEffect::Move) => {
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        view.refresh_active_tab(window, cx);
+                    });
+                }
+                Ok(_) => {}
+                Err(err) => tracing::debug!(?err, "DoDragDrop ended with error"),
+            },
+        )
+        .detach();
     }
 
     fn handle_ole_drop(

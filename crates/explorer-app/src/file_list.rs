@@ -1,6 +1,7 @@
 //! Virtualized file list views (`Details`, `List`, `LargeIcons`), inline `F2` rename,
 //! context menus, and keyboard/mouse file operations.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::ops::Range;
@@ -16,8 +17,8 @@ use explorer_fs::{
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, App, AppContext, Context, Entity, FocusHandle, ImageSource, InteractiveElement,
-    IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
+    AnyElement, App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
     RenderImage, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions,
     deferred, div, img, px, rgb, uniform_list,
 };
@@ -139,7 +140,6 @@ pub fn validate_windows_filename(name: &str) -> Result<(), FilenameValidationErr
 /// Directories select the entire name (`0..name.len()`). Files select the stem before the final
 /// `.` when a non-leading extension exists (for example `"archive.tar.gz"` -> `0..11`), and select
 /// the full name for dotfiles without a secondary extension (for example `".gitignore"` -> `0..10`).
-#[allow(dead_code)]
 #[must_use]
 pub fn filename_stem_selection_range(name: &str, is_dir: bool) -> Range<usize> {
     if is_dir {
@@ -315,14 +315,6 @@ pub enum UndoAction {
     },
 }
 
-struct EmptyDragPreview;
-
-impl Render for EmptyDragPreview {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-    }
-}
-
 /// Floating GPUI context menu state.
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
@@ -422,6 +414,9 @@ pub struct FileListCallbacks {
     pub on_drag_start: DragStartCallback,
 }
 
+/// Shared cell tracking an armed left-button drag `(index, origin_position)` before threshold.
+pub type PendingDragCell = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
+
 /// View-local UI state for the virtualized file list (scroll handle, inline rename, context menu,
 /// selection anchor, undo stack, and render caches).
 pub struct FileListState {
@@ -433,6 +428,7 @@ pub struct FileListState {
     pub rename_error: Option<TextKey>,
     pub context_menu: Option<ContextMenuState>,
     pub drop_highlight: bool,
+    pub pending_drag: PendingDragCell,
     pub undo_stack: Vec<UndoAction>,
     pub caches: FileListRenderCaches,
 }
@@ -454,6 +450,7 @@ impl FileListState {
             rename_error: None,
             context_menu: None,
             drop_highlight: false,
+            pending_drag: Rc::new(Cell::new(None)),
             undo_stack: Vec::new(),
             caches: FileListRenderCaches::new(icon_cache, thumbnail_cache),
         }
@@ -561,6 +558,9 @@ pub fn render_file_list(
     let cb = Rc::new(cb);
 
     let cb_bg = Rc::clone(&cb);
+    let cb_drag = Rc::clone(&cb);
+    let pending_drag_move = Rc::clone(&state.pending_drag);
+    let pending_drag_up = Rc::clone(&state.pending_drag);
     let mut container = div()
         .id("file-list-root")
         .relative()
@@ -583,7 +583,22 @@ pub fn render_file_list(
                     cx,
                 );
             },
-        );
+        )
+        .on_mouse_up(MouseButton::Left, move |_, _, _| {
+            pending_drag_up.set(None);
+        })
+        .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
+            if event.pressed_button == Some(MouseButton::Left)
+                && let Some((idx, origin)) = pending_drag_move.get()
+            {
+                let dx = (f32::from(event.position.x) - f32::from(origin.x)).abs();
+                let dy = (f32::from(event.position.y) - f32::from(origin.y)).abs();
+                if dx > 4.0 || dy > 4.0 {
+                    pending_drag_move.set(None);
+                    (cb_drag.on_drag_start)(idx, window, cx);
+                }
+            }
+        });
 
     if state.drop_highlight {
         container = container.border_2().border_color(rgb(props.theme.accent));
@@ -735,6 +750,7 @@ fn render_uniform_rows(
     let rename_input = state.rename_input.clone();
     let rename_error = state.rename_error;
     let selected_set = selected_set.clone();
+    let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
 
     // Snapshot already-decoded icons so the uniform_list closure only clones cheap Arcs.
@@ -775,6 +791,7 @@ fn render_uniform_rows(
                     compact_list,
                     theme,
                     locale,
+                    &pending_drag,
                     &cb,
                 ));
             }
@@ -805,11 +822,12 @@ fn render_row_item(
     compact_list: bool,
     theme: FluentTheme,
     locale: Locale,
+    pending_drag: &PendingDragCell,
     cb: &Rc<FileListCallbacks>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let cb_left = Rc::clone(cb);
     let cb_right = Rc::clone(cb);
-    let cb_drag = Rc::clone(cb);
+    let pending_drag = Rc::clone(pending_drag);
 
     let icon_el = if let Some(render_img) = icon {
         img(ImageSource::Render(render_img))
@@ -893,8 +911,10 @@ fn render_row_item(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
                 if event.click_count >= 2 {
+                    pending_drag.set(None);
                     (cb_left.on_open_index)(idx, window, cx);
                 } else {
+                    pending_drag.set(Some((idx, event.position)));
                     (cb_left.on_select)(
                         idx,
                         event.modifiers.control,
@@ -918,10 +938,6 @@ fn render_row_item(
                 );
             },
         )
-        .on_drag(idx, move |&drag_idx, _offset, window, cx| {
-            (cb_drag.on_drag_start)(drag_idx, window, cx);
-            cx.new(|_| EmptyDragPreview)
-        })
         .child(icon_el)
         .child(name_el);
 
@@ -991,6 +1007,7 @@ fn render_uniform_grid(
     let renaming_index = state.renaming_index;
     let rename_input = state.rename_input.clone();
     let selected_set = selected_set.clone();
+    let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
     let row_count = entries.len().div_ceil(LARGE_ICON_COLUMNS);
 
@@ -1055,6 +1072,7 @@ fn render_uniform_grid(
                     &rename_input,
                     theme,
                     locale,
+                    &pending_drag,
                     &cb,
                 ));
             }
@@ -1081,11 +1099,12 @@ fn render_grid_tile(
     rename_input: &Entity<InputState>,
     theme: FluentTheme,
     _locale: Locale,
+    pending_drag: &PendingDragCell,
     cb: &Rc<FileListCallbacks>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let cb_left = Rc::clone(cb);
     let cb_right = Rc::clone(cb);
-    let cb_drag = Rc::clone(cb);
+    let pending_drag = Rc::clone(pending_drag);
 
     let preview_el = if let Some(render_img) = visual {
         img(ImageSource::Render(render_img))
@@ -1149,8 +1168,10 @@ fn render_grid_tile(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
                 if event.click_count >= 2 {
+                    pending_drag.set(None);
                     (cb_left.on_open_index)(idx, window, cx);
                 } else {
+                    pending_drag.set(Some((idx, event.position)));
                     (cb_left.on_select)(
                         idx,
                         event.modifiers.control,
@@ -1174,10 +1195,6 @@ fn render_grid_tile(
                 );
             },
         )
-        .on_drag(idx, move |&drag_idx, _offset, window, cx| {
-            (cb_drag.on_drag_start)(drag_idx, window, cx);
-            cx.new(|_| EmptyDragPreview)
-        })
         .child(preview_el)
         .child(label_el)
 }

@@ -5,6 +5,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, DV_E_FORMATETC, E_INVALIDARG,
@@ -134,6 +135,7 @@ impl OleDragDropBridge {
 
         let target: IDropTarget = com_impl::FileDropTarget {
             sink: sink as Arc<dyn DropSink>,
+            accepts: AtomicBool::new(false),
         }
         .into();
 
@@ -236,10 +238,12 @@ mod com_impl {
     };
     use std::ffi::c_void;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[implement(IDropTarget)]
     pub(super) struct FileDropTarget {
         pub(super) sink: Arc<dyn DropSink>,
+        pub(super) accepts: AtomicBool,
     }
 
     impl IDropTarget_Impl for FileDropTarget_Impl {
@@ -251,6 +255,7 @@ mod com_impl {
             pdweffect: *mut DROPEFFECT,
         ) -> WinResult<()> {
             let accepts = pdataobj.as_ref().is_some_and(data_object_has_hdrop);
+            self.accepts.store(accepts, Ordering::Release);
             let effect = if accepts {
                 choose_drop_effect(grfkeystate, pdweffect)
             } else {
@@ -270,7 +275,11 @@ mod com_impl {
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> WinResult<()> {
-            let effect = choose_drop_effect(grfkeystate, pdweffect);
+            let effect = if self.accepts.load(Ordering::Acquire) {
+                choose_drop_effect(grfkeystate, pdweffect)
+            } else {
+                DROPEFFECT_NONE
+            };
             if !pdweffect.is_null() {
                 // SAFETY: `pdweffect` was checked non-null and is provided by OLE `DragOver`.
                 unsafe { *pdweffect = effect };
@@ -279,6 +288,7 @@ mod com_impl {
         }
 
         fn DragLeave(&self) -> WinResult<()> {
+            self.accepts.store(false, Ordering::Release);
             self.sink.on_drag_over(false);
             Ok(())
         }
@@ -290,7 +300,15 @@ mod com_impl {
             _pt: &POINTL,
             pdweffect: *mut DROPEFFECT,
         ) -> WinResult<()> {
+            let accepted = self.accepts.swap(false, Ordering::AcqRel);
             self.sink.on_drag_over(false);
+            if !accepted {
+                if !pdweffect.is_null() {
+                    // SAFETY: `pdweffect` is non-null.
+                    unsafe { *pdweffect = DROPEFFECT_NONE };
+                }
+                return Ok(());
+            }
             let Some(data_obj) = pdataobj.as_ref() else {
                 if !pdweffect.is_null() {
                     // SAFETY: `pdweffect` is non-null.
@@ -628,4 +646,51 @@ unsafe fn duplicate_hglobal(src: HGLOBAL) -> Option<HGLOBAL> {
         let _ = GlobalUnlock(dst);
     }
     Some(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use windows::Win32::Foundation::POINTL;
+    use windows::Win32::System::Ole::{
+        DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE, IDropTarget,
+    };
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+
+    use super::{DropEffect, DropSink, com_impl::FileDropTarget};
+
+    struct NoopDropSink;
+
+    impl DropSink for NoopDropSink {
+        fn on_drag_over(&self, _active: bool) {}
+        fn on_drop(&self, _paths: Vec<PathBuf>, _effect: DropEffect) {}
+    }
+
+    #[test]
+    fn drag_over_returns_dropeffect_none_when_drag_enter_rejected() {
+        let target: IDropTarget = FileDropTarget {
+            sink: Arc::new(NoopDropSink),
+            accepts: AtomicBool::new(false),
+        }
+        .into();
+
+        let mut effect = DROPEFFECT_COPY | DROPEFFECT_MOVE;
+        #[expect(
+            unsafe_code,
+            reason = "Invoking IDropTarget::DragOver directly in unit test"
+        )]
+        // SAFETY: `target` is a valid `IDropTarget` COM object and `effect` is a valid out-pointer.
+        let res = unsafe {
+            target.DragOver(
+                MODIFIERKEYS_FLAGS(0),
+                POINTL { x: 10, y: 20 },
+                &raw mut effect,
+            )
+        };
+        assert!(res.is_ok());
+        assert_eq!(effect, DROPEFFECT_NONE);
+    }
 }

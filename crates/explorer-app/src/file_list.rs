@@ -16,10 +16,10 @@ use explorer_fs::{
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderImage,
-    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions, deferred, div,
-    img, px, rgb, uniform_list,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, ImageSource, InteractiveElement,
+    IntoElement, KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, Render,
+    RenderImage, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions,
+    deferred, div, img, px, rgb, uniform_list,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use serde::Serialize;
@@ -308,6 +308,19 @@ pub enum UndoAction {
         /// New path after the rename.
         to: PathBuf,
     },
+    /// Reverts a move operation by moving each destination path back to its original location.
+    Move {
+        /// `(original_src, moved_dst)` pairs recorded when the move succeeded.
+        moves: Vec<(PathBuf, PathBuf)>,
+    },
+}
+
+struct EmptyDragPreview;
+
+impl Render for EmptyDragPreview {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
 }
 
 /// Floating GPUI context menu state.
@@ -547,6 +560,7 @@ pub fn render_file_list(
     let selected_set: HashSet<usize> = props.selection.iter().copied().collect();
     let cb = Rc::new(cb);
 
+    let cb_bg = Rc::clone(&cb);
     let mut container = div()
         .id("file-list-root")
         .relative()
@@ -557,14 +571,25 @@ pub fn render_file_list(
         .overflow_hidden()
         .bg(rgb(props.theme.surface))
         .key_context("FileList")
-        .track_focus(&state.focus_handle);
+        .track_focus(&state.focus_handle)
+        .on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, window, cx| {
+                (cb_bg.on_open_context_menu)(
+                    None,
+                    event.position,
+                    event.modifiers.shift,
+                    window,
+                    cx,
+                );
+            },
+        );
 
     if state.drop_highlight {
         container = container.border_2().border_color(rgb(props.theme.accent));
     }
 
     if props.entries.is_empty() && !props.is_loading {
-        let cb_bg = Rc::clone(&cb);
         container = container.child(
             div()
                 .id("file-list-empty")
@@ -575,18 +600,6 @@ pub fn render_file_list(
                 .justify_center()
                 .text_sm()
                 .text_color(rgb(props.theme.text_muted))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    move |event: &MouseDownEvent, window, cx| {
-                        (cb_bg.on_open_context_menu)(
-                            None,
-                            event.position,
-                            event.modifiers.shift,
-                            window,
-                            cx,
-                        );
-                    },
-                )
                 .child(tr(props.locale, TextKey::EmptyFolder)),
         );
     } else {
@@ -895,6 +908,7 @@ fn render_row_item(
         .on_mouse_down(
             MouseButton::Right,
             move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
                 (cb_right.on_open_context_menu)(
                     Some(idx),
                     event.position,
@@ -904,8 +918,9 @@ fn render_row_item(
                 );
             },
         )
-        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
-            (cb_drag.on_drag_start)(idx, window, cx);
+        .on_drag(idx, move |&drag_idx, _offset, window, cx| {
+            (cb_drag.on_drag_start)(drag_idx, window, cx);
+            cx.new(|_| EmptyDragPreview)
         })
         .child(icon_el)
         .child(name_el);
@@ -1070,6 +1085,7 @@ fn render_grid_tile(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let cb_left = Rc::clone(cb);
     let cb_right = Rc::clone(cb);
+    let cb_drag = Rc::clone(cb);
 
     let preview_el = if let Some(render_img) = visual {
         img(ImageSource::Render(render_img))
@@ -1148,6 +1164,7 @@ fn render_grid_tile(
         .on_mouse_down(
             MouseButton::Right,
             move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
                 (cb_right.on_open_context_menu)(
                     Some(idx),
                     event.position,
@@ -1157,6 +1174,10 @@ fn render_grid_tile(
                 );
             },
         )
+        .on_drag(idx, move |&drag_idx, _offset, window, cx| {
+            (cb_drag.on_drag_start)(drag_idx, window, cx);
+            cx.new(|_| EmptyDragPreview)
+        })
         .child(preview_el)
         .child(label_el)
 }

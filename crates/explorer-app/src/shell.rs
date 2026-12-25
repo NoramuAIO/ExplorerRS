@@ -3,6 +3,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +30,9 @@ use gpui_kit::{
     WeakEntity, Window, WindowBackgroundAppearance, div, px, rgb,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::file_list::{
     CancelInlineEdit, ContextMenuAction, ContextMenuState, CopySelected, CutSelected,
@@ -320,7 +324,7 @@ impl ExplorerWindow {
             loop {
                 match drop_rx.try_recv() {
                     Ok(ev) => {
-                        let _ = this.update(cx, |view, cx| match ev {
+                        let _ = this.update_in(cx, |view, window, cx| match ev {
                             OleDropEvent::DragOver(active) => {
                                 if view.file_list.drop_highlight != active {
                                     view.file_list.drop_highlight = active;
@@ -329,7 +333,7 @@ impl ExplorerWindow {
                             }
                             OleDropEvent::Drop(paths, effect) => {
                                 view.file_list.drop_highlight = false;
-                                view.handle_ole_drop(paths, effect, cx);
+                                view.handle_ole_drop(paths, effect, window, cx);
                             }
                         });
                     }
@@ -1304,38 +1308,76 @@ impl ExplorerWindow {
     }
 
     fn undo_last_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(UndoAction::Rename { from, to }) = self.file_list.undo_stack.pop() else {
-            return;
-        };
-        let Some(orig_name) = from.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        let Some(action) = self.file_list.undo_stack.pop() else {
             return;
         };
         let Some(worker) = self.services.shell_op_worker.clone() else {
             return;
         };
         let hwnd = window_hwnd(window);
-        cx.spawn_in(window, async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    worker.submit(
-                        ShellOpKind::Rename {
-                            src: to,
-                            new_name: orig_name,
-                        },
-                        hwnd,
-                    )
+        match action {
+            UndoAction::Rename { from, to } => {
+                let Some(orig_name) = from.file_name().map(|n| n.to_string_lossy().into_owned())
+                else {
+                    return;
+                };
+                cx.spawn_in(window, async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            worker.submit(
+                                ShellOpKind::Rename {
+                                    src: to,
+                                    new_name: orig_name,
+                                },
+                                hwnd,
+                            )
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        if let Err(err) = res {
+                            tracing::warn!(?err, "undo rename failed");
+                        } else {
+                            view.refresh_active_tab(window, cx);
+                        }
+                    });
                 })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                if let Err(err) = res {
-                    tracing::warn!(?err, "undo rename failed");
-                } else {
-                    view.refresh_active_tab(window, cx);
+                .detach();
+            }
+            UndoAction::Move { moves } => {
+                if moves.is_empty() {
+                    return;
                 }
-            });
-        })
-        .detach();
+                cx.spawn_in(window, async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            for (orig_src, moved_dst) in moves {
+                                let Some(orig_parent) = orig_src.parent() else {
+                                    continue;
+                                };
+                                worker.submit(
+                                    ShellOpKind::Move {
+                                        srcs: vec![moved_dst],
+                                        dst_dir: orig_parent.to_path_buf(),
+                                    },
+                                    hwnd,
+                                )?;
+                            }
+                            Ok::<(), explorer_fs::FsError>(())
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        if let Err(err) = res {
+                            tracing::warn!(?err, "undo move failed");
+                        } else {
+                            view.refresh_active_tab(window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+        }
     }
 
     fn copy_or_cut_selected(&mut self, op: ClipboardOp, cx: &mut Context<Self>) {
@@ -1364,6 +1406,18 @@ impl ExplorerWindow {
         };
         let hwnd = window_hwnd(window);
         let is_cut = intent.op == ClipboardOp::Cut;
+        let move_undo: Vec<(PathBuf, PathBuf)> = if is_cut {
+            intent
+                .paths
+                .iter()
+                .filter_map(|src| {
+                    src.file_name()
+                        .map(|name| (src.clone(), dst_dir.join(name)))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let op = match intent.op {
             ClipboardOp::Copy => ShellOpKind::Copy {
                 srcs: intent.paths,
@@ -1386,6 +1440,11 @@ impl ExplorerWindow {
                 if let Err(err) = res {
                     tracing::warn!(?err, "paste failed");
                 } else {
+                    if !move_undo.is_empty() {
+                        view.file_list
+                            .undo_stack
+                            .push(UndoAction::Move { moves: move_undo });
+                    }
                     view.refresh_active_tab(window, cx);
                 }
             });
@@ -1473,14 +1532,28 @@ impl ExplorerWindow {
             return;
         }
         let hwnd = window_hwnd(window).unwrap_or(0);
+        let scale = window.scale_factor();
         #[allow(clippy::cast_possible_truncation)]
-        let screen_x = f32::from(pos.x).round() as i32;
-        #[allow(clippy::cast_possible_truncation)]
-        let screen_y = f32::from(pos.y).round() as i32;
+        let mut pt = POINT {
+            x: (f32::from(pos.x) * scale).round() as i32,
+            y: (f32::from(pos.y) * scale).round() as i32,
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Converting GPUI logical window-relative coordinates to physical screen coordinates"
+        )]
+        // SAFETY: `pt` is a stack-allocated `POINT`; `ClientToScreen` and `GetCursorPos` write into it.
+        let converted = unsafe {
+            (hwnd != 0 && ClientToScreen(HWND(hwnd as *mut c_void), &raw mut pt).as_bool())
+                || GetCursorPos(&raw mut pt).is_ok()
+        };
+        if !converted {
+            return;
+        }
         spawn_shell_menu_helper(ShellMenuRequestPayload {
             owner_hwnd: hwnd,
-            screen_x,
-            screen_y,
+            screen_x: pt.x,
+            screen_y: pt.y,
             paths,
         });
     }
@@ -1528,22 +1601,39 @@ impl ExplorerWindow {
         }
     }
 
-    fn start_outbound_drag(&self, _idx: usize) {
+    fn start_outbound_drag(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Location::Fs(_)) = self.active_location() else {
+            return;
+        };
+        let already_selected = {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .is_some_and(|t| t.selection().contains(&idx))
+        };
+        if !already_selected {
+            self.handle_select_entry(idx, false, false, window, cx);
+        }
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
         }
-        std::thread::Builder::new()
-            .name("explorer-ole-drag".to_owned())
-            .spawn(move || {
-                if let Err(err) = OleDragDropBridge::start_file_drag(&paths) {
-                    tracing::debug!(?err, "DoDragDrop ended with error");
-                }
-            })
-            .ok();
+        // Win32 `DoDragDrop` runs a modal OLE drag-drop loop on the UI/STA thread owning mouse capture.
+        match OleDragDropBridge::start_file_drag(&paths) {
+            Ok(DropEffect::Move) => self.refresh_active_tab(window, cx),
+            Ok(_) => {}
+            Err(err) => tracing::debug!(?err, "DoDragDrop ended with error"),
+        }
     }
 
-    fn handle_ole_drop(&mut self, paths: Vec<PathBuf>, effect: DropEffect, cx: &mut Context<Self>) {
+    fn handle_ole_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        effect: DropEffect,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(Location::Fs(dst_dir)) = self.active_location() else {
             return;
         };
@@ -1552,6 +1642,18 @@ impl ExplorerWindow {
         }
         let Some(worker) = self.services.shell_op_worker.clone() else {
             return;
+        };
+        let hwnd = window_hwnd(window);
+        let move_undo: Vec<(PathBuf, PathBuf)> = if effect == DropEffect::Move {
+            paths
+                .iter()
+                .filter_map(|src| {
+                    src.file_name()
+                        .map(|name| (src.clone(), dst_dir.join(name)))
+                })
+                .collect()
+        } else {
+            Vec::new()
         };
         let op = match effect {
             DropEffect::Move => ShellOpKind::Move {
@@ -1563,13 +1665,22 @@ impl ExplorerWindow {
                 dst_dir,
             },
         };
-        cx.spawn(async move |this, cx| {
-            let _ = cx
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
                 .background_executor()
-                .spawn(async move { worker.submit(op, None) })
+                .spawn(async move { worker.submit(op, hwnd) })
                 .await;
-            let _ = this.update(cx, |_, cx| {
-                cx.notify();
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = res {
+                    tracing::warn!(?err, "OLE drop operation failed");
+                } else {
+                    if !move_undo.is_empty() {
+                        view.file_list
+                            .undo_stack
+                            .push(UndoAction::Move { moves: move_undo });
+                    }
+                    view.refresh_active_tab(window, cx);
+                }
             });
         })
         .detach();
@@ -1920,9 +2031,9 @@ impl ExplorerWindow {
                                 .ensure_thumbnail_requested(path, flags, generation, cx);
                         });
                     }),
-                    on_drag_start: Box::new(move |idx, _, cx| {
-                        e_drag.update(cx, |this, _| {
-                            this.start_outbound_drag(idx);
+                    on_drag_start: Box::new(move |idx, window, cx| {
+                        e_drag.update(cx, |this, cx| {
+                            this.start_outbound_drag(idx, window, cx);
                         });
                     }),
                 },

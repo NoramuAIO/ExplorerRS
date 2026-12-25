@@ -2,6 +2,7 @@
 
 mod file_list;
 mod ipc;
+mod preview_drawer;
 mod shell;
 mod sidebar;
 mod status_bar;

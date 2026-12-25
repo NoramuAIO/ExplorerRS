@@ -43,6 +43,7 @@ use crate::file_list::{
     render_file_list, spawn_shell_menu_helper, validate_windows_filename,
 };
 use crate::ipc::{IpcCommand, IpcServer};
+use crate::preview_drawer::{PreviewState, render_preview_drawer};
 use crate::sidebar::{SidebarState, render_sidebar};
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
@@ -220,6 +221,7 @@ pub struct ExplorerWindow {
     is_loading: bool,
     sidebar: SidebarState,
     pub(crate) file_list: FileListState,
+    pub(crate) preview: PreviewState,
     _drop_target: Option<DropTargetRegistration>,
     has_vscode: bool,
     theme: FluentTheme,
@@ -367,6 +369,7 @@ impl ExplorerWindow {
             is_loading: false,
             sidebar: SidebarState::load(pinned_unc_shares),
             file_list,
+            preview: PreviewState::new(),
             _drop_target: drop_target,
             has_vscode: find_vscode_executable().is_some(),
             theme: FluentTheme::for_preference(theme_pref),
@@ -617,10 +620,68 @@ impl ExplorerWindow {
                 win.toggle_drawer(drawer);
             }
         }
+        self.sync_preview(cx);
         cx.notify();
     }
 
+    fn sync_preview(&mut self, cx: &mut Context<Self>) {
+        let (is_preview_open, location, first_selected) = {
+            let state = self.app_state.borrow();
+            let Some(win) = state.window(self.window_id) else {
+                return;
+            };
+            let is_preview_open = win.right_drawer() == RightDrawer::Preview;
+            let Some(tab) = win.active_tab() else {
+                return;
+            };
+            (
+                is_preview_open,
+                tab.location().clone(),
+                tab.selection().first().copied(),
+            )
+        };
+
+        if !is_preview_open {
+            self.preview.clear();
+            return;
+        }
+
+        let Some(entry) = first_selected.and_then(|idx| self.entries.get(idx).cloned()) else {
+            self.preview.clear();
+            return;
+        };
+
+        match location {
+            Location::Fs(dir) => {
+                let path = dir.join(entry.name.as_str());
+                self.preview.request_preview(
+                    path,
+                    entry,
+                    Arc::clone(&self.services.thumbnail_cache),
+                    cx,
+                );
+            }
+            Location::ThisPc => {
+                self.preview.clear();
+            }
+            Location::ZipArchive {
+                archive_path,
+                inner_dir,
+            } => {
+                let virtual_path = if inner_dir.is_empty() {
+                    archive_path.join(entry.name.as_str())
+                } else {
+                    archive_path
+                        .join(inner_dir.as_str())
+                        .join(entry.name.as_str())
+                };
+                self.preview.set_summary_only(virtual_path, &entry);
+            }
+        }
+    }
+
     fn start_directory_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_preview(cx);
         let (location, generation, sort_col, sort_dir, include_hidden) = {
             let state = self.app_state.borrow();
             let include_hidden = state.settings().show_hidden;
@@ -899,13 +960,16 @@ impl ExplorerWindow {
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
         let count = self.entries.len();
-        let mut state = self.app_state.borrow_mut();
-        if let Some(tab) = state
-            .window_mut(self.window_id)
-            .and_then(|w| w.active_tab_mut())
         {
-            tab.set_selection(0..count);
+            let mut state = self.app_state.borrow_mut();
+            if let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            {
+                tab.set_selection(0..count);
+            }
         }
+        self.sync_preview(cx);
         cx.notify();
     }
 
@@ -1061,35 +1125,38 @@ impl ExplorerWindow {
     ) {
         self.file_list.context_menu = None;
         window.focus(&self.file_list.focus_handle, cx);
-        let mut state = self.app_state.borrow_mut();
-        let Some(tab) = state
-            .window_mut(self.window_id)
-            .and_then(|w| w.active_tab_mut())
-        else {
-            return;
-        };
-
-        if shift {
-            let anchor = self.file_list.selection_anchor.unwrap_or(idx);
-            let (start, end) = if anchor <= idx {
-                (anchor, idx)
-            } else {
-                (idx, anchor)
+        {
+            let mut state = self.app_state.borrow_mut();
+            let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            else {
+                return;
             };
-            tab.set_selection(start..=end);
-        } else if ctrl {
-            let mut current = tab.selection().to_vec();
-            if let Some(pos) = current.iter().position(|&v| v == idx) {
-                current.remove(pos);
+
+            if shift {
+                let anchor = self.file_list.selection_anchor.unwrap_or(idx);
+                let (start, end) = if anchor <= idx {
+                    (anchor, idx)
+                } else {
+                    (idx, anchor)
+                };
+                tab.set_selection(start..=end);
+            } else if ctrl {
+                let mut current = tab.selection().to_vec();
+                if let Some(pos) = current.iter().position(|&v| v == idx) {
+                    current.remove(pos);
+                } else {
+                    current.push(idx);
+                }
+                tab.set_selection(current);
+                self.file_list.selection_anchor = Some(idx);
             } else {
-                current.push(idx);
+                tab.set_selection(std::iter::once(idx));
+                self.file_list.selection_anchor = Some(idx);
             }
-            tab.set_selection(current);
-            self.file_list.selection_anchor = Some(idx);
-        } else {
-            tab.set_selection(std::iter::once(idx));
-            self.file_list.selection_anchor = Some(idx);
         }
+        self.sync_preview(cx);
         cx.notify();
     }
 
@@ -2060,26 +2127,31 @@ impl ExplorerWindow {
             .child(sidebar)
             .child(main_pane);
 
-        if right_drawer != RightDrawer::Closed {
-            let drawer_title = match right_drawer {
-                RightDrawer::Preview => tr(self.locale, TextKey::Preview),
-                RightDrawer::AiOrganizer => tr(self.locale, TextKey::AiOrganizer),
-                RightDrawer::Closed => "",
-            };
-            body = body.child(
-                div()
-                    .w(px(300.0))
-                    .h_full()
-                    .flex_shrink_0()
-                    .p(px(12.0))
-                    .bg(rgb(self.theme.background))
-                    .border_l_1()
-                    .border_color(rgb(self.theme.border))
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(rgb(self.theme.text_primary))
-                    .child(drawer_title),
-            );
+        match right_drawer {
+            RightDrawer::Preview => {
+                body = body.child(render_preview_drawer(
+                    &self.preview,
+                    self.theme,
+                    self.locale,
+                ));
+            }
+            RightDrawer::AiOrganizer => {
+                body = body.child(
+                    div()
+                        .w(px(300.0))
+                        .h_full()
+                        .flex_shrink_0()
+                        .p(px(12.0))
+                        .bg(rgb(self.theme.background))
+                        .border_l_1()
+                        .border_color(rgb(self.theme.border))
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(rgb(self.theme.text_primary))
+                        .child(tr(self.locale, TextKey::AiOrganizer)),
+                );
+            }
+            RightDrawer::Closed => {}
         }
 
         body

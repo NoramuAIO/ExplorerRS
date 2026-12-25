@@ -222,6 +222,22 @@ define_text_keys! {
 
     /// Preview drawer toggle label.
     Preview => ("Önizleme", "Preview"),
+    /// Empty-state prompt shown in the preview drawer when nothing is selected.
+    PreviewSelectPrompt => ("Önizlemek için bir dosya seçin", "Select a file to preview"),
+    /// Banner shown when a text preview is truncated at 64 KB.
+    PreviewTruncated => ("İlk 64 KB gösteriliyor", "Showing first 64 KB"),
+    /// Summary card kind label for ZIP archives.
+    PreviewZipArchive => ("ZIP Arşivi", "ZIP Archive"),
+    /// Summary card detail label for ZIP archive entry count.
+    PreviewArchiveEntries => ("Arşiv Öğeleri", "Archive Entries"),
+    /// Summary card kind label for image files.
+    PreviewImage => ("Görsel", "Image"),
+    /// Summary card kind label for binary files.
+    PreviewBinaryFile => ("İkili Dosya", "Binary File"),
+    /// Summary card detail label for file extension.
+    PreviewExtension => ("Uzantı", "Extension"),
+    /// Notice shown when a text file has zero bytes.
+    PreviewEmptyFile => ("Boş dosya", "Empty file"),
     /// Warning notice shown for cloud-only placeholders that are not hydrated.
     CloudPlaceholderNotice => (
         "Yalnızca bulutta depolanıyor (indirilmedi)",

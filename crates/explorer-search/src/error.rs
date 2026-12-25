@@ -22,4 +22,8 @@ pub enum SearchError {
     /// The search operation was cancelled.
     #[error("search cancelled")]
     Cancelled,
+
+    /// Failed to initialize the parallel search thread pool.
+    #[error("failed to initialize search thread pool: {0}")]
+    ThreadPool(#[from] rayon::ThreadPoolBuildError),
 }

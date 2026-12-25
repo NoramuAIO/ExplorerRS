@@ -1,9 +1,14 @@
-//! Hybrid search query parsing, Turkish-safe text folding, and filtering for `ExplorerRS`.
+//! Hybrid search query parsing, Turkish-safe text folding, filtering, and parallel scanning
+//! for `ExplorerRS`.
 
 #![deny(missing_docs)]
 
+pub mod backend;
 pub mod error;
+pub mod parallel;
 pub mod query;
 
+pub use backend::{SearchBackend, SearchHit, SearchStats};
 pub use error::SearchError;
+pub use parallel::{ParallelWin32Backend, should_descend};
 pub use query::{FileKind, ParsedQuery, fold_search_text, matches_filters, parse_query};

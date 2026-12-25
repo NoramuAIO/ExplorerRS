@@ -1,0 +1,779 @@
+//! Byte-bounded Win32 extension icon cache and cloud-safe LRU thumbnail cache.
+
+use std::ffi::c_void;
+use std::hash::Hash;
+use std::mem::size_of;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use lru::LruCache;
+use parking_lot::Mutex;
+use windows::Win32::Foundation::{GetLastError, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
+    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
+};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY,
+    SIIGBF_THUMBNAILONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
+use windows::core::{HRESULT, PCWSTR};
+
+use crate::{EntryFlags, ExtId, FsError};
+
+/// Default byte budget for [`IconCache`] (4 MiB).
+pub const DEFAULT_ICON_CACHE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default byte budget for [`ThumbnailCache`] (16 MiB).
+pub const DEFAULT_THUMBNAIL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+const E_PENDING_CODE: i32 = 0x8000_000A_u32.cast_signed();
+const E_FAIL_CODE: i32 = 0x8000_4005_u32.cast_signed();
+const E_NOTIMPL_CODE: i32 = 0x8000_4001_u32.cast_signed();
+const STG_E_FILENOTFOUND_CODE: i32 = 0x8003_0002_u32.cast_signed();
+const WTS_E_EXTRACTIONPENDING_CODE: i32 = 0x8004_B200_u32.cast_signed();
+const WTS_E_FAILEDEXTRACTION_CODE: i32 = 0x8004_B201_u32.cast_signed();
+const WIN32_FILE_NOT_FOUND_HR: i32 = 0x8007_0002_u32.cast_signed();
+
+/// Decoded 32-bit RGBA8 image buffer shared across cache hits via [`Arc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaImage {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Tightly packed row-major RGBA8 pixel bytes (`width * height * 4` bytes).
+    pub pixels: Arc<[u8]>,
+}
+
+impl RgbaImage {
+    /// Returns the total byte length of the pixel buffer (`pixels.len()`).
+    #[must_use]
+    pub fn byte_len(&self) -> usize {
+        self.pixels.len()
+    }
+}
+
+/// Selects `IShellItemImageFactory::GetImage` flags for the given [`EntryFlags`].
+///
+/// Cloud-only placeholders (`EntryFlags::CLOUD_PLACEHOLDER`) always include `SIIGBF_INCACHEONLY`
+/// so Windows never hydrates an offline `OneDrive` file to generate a thumbnail.
+#[must_use]
+pub const fn thumbnail_flags_for(flags: EntryFlags) -> SIIGBF {
+    if flags.is_cloud_placeholder() {
+        SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_INCACHEONLY.0 | SIIGBF_BIGGERSIZEOK.0)
+    } else {
+        SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_BIGGERSIZEOK.0)
+    }
+}
+
+#[derive(Debug)]
+struct BoundedImageCache<K: Hash + Eq> {
+    entries: LruCache<K, RgbaImage>,
+    current_bytes: usize,
+}
+
+impl<K: Hash + Eq> BoundedImageCache<K> {
+    fn new() -> Self {
+        Self {
+            entries: LruCache::unbounded(),
+            current_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<RgbaImage> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert_bounded(&mut self, key: K, image: RgbaImage, max_bytes: usize) {
+        let incoming = image.byte_len();
+        if incoming > max_bytes {
+            return;
+        }
+        if let Some(prev) = self.entries.pop(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(prev.byte_len());
+        }
+        while self.current_bytes.saturating_add(incoming) > max_bytes {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                break;
+            };
+            self.current_bytes = self.current_bytes.saturating_sub(evicted.byte_len());
+        }
+        self.entries.put(key, image);
+        self.current_bytes = self.current_bytes.saturating_add(incoming);
+    }
+
+    fn evict_to_budget(&mut self, max_bytes: usize) {
+        while self.current_bytes > max_bytes {
+            let Some((_, evicted)) = self.entries.pop_lru() else {
+                self.current_bytes = 0;
+                break;
+            };
+            self.current_bytes = self.current_bytes.saturating_sub(evicted.byte_len());
+        }
+    }
+}
+
+/// Byte-bounded cache of Win32 shell file-type and directory icons keyed by `(ExtId, is_dir)`.
+#[derive(Debug)]
+pub struct IconCache {
+    max_bytes: usize,
+    inner: Mutex<BoundedImageCache<(ExtId, bool)>>,
+}
+
+impl IconCache {
+    /// Creates a new [`IconCache`] with the given maximum pixel-byte budget.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            inner: Mutex::new(BoundedImageCache::new()),
+        }
+    }
+
+    /// Returns the cached icon for `(ext_id, is_dir)` or loads it from the Windows Shell.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Win32`] if Win32 icon extraction or GDI bitmap conversion fails.
+    pub fn get_or_load_ext(
+        &self,
+        ext_id: ExtId,
+        ext: &str,
+        is_dir: bool,
+    ) -> Result<RgbaImage, FsError> {
+        let key = (ext_id, is_dir);
+        if let Some(cached) = self.inner.lock().get(&key) {
+            return Ok(cached);
+        }
+
+        let loaded = load_ext_icon(ext, is_dir)?;
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.get(&key) {
+            return Ok(cached);
+        }
+        inner.insert_bounded(key, loaded.clone(), self.max_bytes);
+        Ok(loaded)
+    }
+
+    /// Returns the current total pixel bytes stored in the cache.
+    #[must_use]
+    pub fn current_bytes(&self) -> usize {
+        self.inner.lock().current_bytes
+    }
+}
+
+impl Default for IconCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_ICON_CACHE_BYTES)
+    }
+}
+
+/// Byte-bounded, cloud-safe LRU cache of Win32 shell thumbnails keyed by `(PathBuf, edge_px)`.
+#[derive(Debug)]
+pub struct ThumbnailCache {
+    max_bytes: usize,
+    inner: Mutex<BoundedImageCache<(PathBuf, u32)>>,
+}
+
+impl ThumbnailCache {
+    /// Creates a new [`ThumbnailCache`] with the given maximum pixel-byte budget.
+    #[must_use]
+    pub fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            inner: Mutex::new(BoundedImageCache::new()),
+        }
+    }
+
+    /// Returns the cached thumbnail for `(path, edge_px)` or loads it from the Windows Shell.
+    ///
+    /// Cloud-only placeholders (`EntryFlags::CLOUD_PLACEHOLDER`) are queried exclusively with
+    /// `SIIGBF_INCACHEONLY` so offline files are never hydrated. Returns `Ok(None)` if `edge_px`
+    /// is `0` or if no thumbnail is available (for example an uncached cloud placeholder).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL character,
+    /// or [`FsError::Win32`] if a Win32 shell or GDI call fails unexpectedly.
+    pub fn get_or_load(
+        &self,
+        path: &Path,
+        flags: EntryFlags,
+        edge_px: u32,
+    ) -> Result<Option<RgbaImage>, FsError> {
+        if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|unit| unit == 0) {
+            return Err(FsError::InvalidPath(path.to_path_buf()));
+        }
+        if edge_px == 0 {
+            return Ok(None);
+        }
+
+        let key = (path.to_path_buf(), edge_px);
+        if let Some(cached) = self.inner.lock().get(&key) {
+            return Ok(Some(cached));
+        }
+
+        let siigbf = thumbnail_flags_for(flags);
+        let Some(loaded) = load_shell_thumbnail(path, edge_px, siigbf)? else {
+            return Ok(None);
+        };
+
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.get(&key) {
+            return Ok(Some(cached));
+        }
+        inner.insert_bounded(key, loaded.clone(), self.max_bytes);
+        Ok(Some(loaded))
+    }
+
+    /// Evicts least-recently-used entries until `current_bytes() <= max_bytes`.
+    pub fn evict_to_budget(&self) {
+        self.inner.lock().evict_to_budget(self.max_bytes);
+    }
+
+    /// Returns the current total pixel bytes stored in the cache.
+    #[must_use]
+    pub fn current_bytes(&self) -> usize {
+        self.inner.lock().current_bytes
+    }
+
+    #[cfg(test)]
+    fn insert_synthetic(&self, path: PathBuf, edge_px: u32, image: RgbaImage) {
+        let mut inner = self.inner.lock();
+        let incoming = image.byte_len();
+        if let Some(prev) = inner.entries.put((path, edge_px), image) {
+            inner.current_bytes = inner.current_bytes.saturating_sub(prev.byte_len());
+        }
+        inner.current_bytes = inner.current_bytes.saturating_add(incoming);
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, path: &Path, edge_px: u32) -> bool {
+        self.inner
+            .lock()
+            .entries
+            .contains(&(path.to_path_buf(), edge_px))
+    }
+}
+
+impl Default for ThumbnailCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_THUMBNAIL_CACHE_BYTES)
+    }
+}
+
+struct ComGuard {
+    should_uninit: bool,
+}
+
+impl ComGuard {
+    fn init_sta() -> Result<Self, FsError> {
+        #[expect(
+            unsafe_code,
+            reason = "Initializing thread-local COM apartment for Windows Shell APIs"
+        )]
+        // SAFETY: `CoInitializeEx` with `None` reserved pointer and `COINIT_APARTMENTTHREADED`
+        // is safe on any thread; `should_uninit` records whether this guard incremented the COM
+        // initialization count so `Drop` only uninitializes matching calls.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Ok(Self {
+                should_uninit: false,
+            })
+        } else {
+            Err(FsError::Win32 {
+                api: "CoInitializeEx",
+                code: hr.0.cast_unsigned(),
+                path: None,
+            })
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            #[expect(unsafe_code, reason = "Balancing CoInitializeEx on the current thread")]
+            // SAFETY: `should_uninit` is true only when `CoInitializeEx` returned `S_OK` or
+            // `S_FALSE` on this thread.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct IconGuard(HICON);
+
+impl Drop for IconGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            #[expect(unsafe_code, reason = "Releasing Win32 HICON handle on drop")]
+            // SAFETY: `self.0` is a valid owned `HICON` returned by `SHGetFileInfoW`.
+            let _ = unsafe { DestroyIcon(self.0) };
+        }
+    }
+}
+
+struct BitmapGuard(HBITMAP);
+
+impl Drop for BitmapGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            #[expect(unsafe_code, reason = "Releasing Win32 GDI HBITMAP handle on drop")]
+            // SAFETY: `self.0` is a valid owned `HBITMAP` returned by `GetIconInfo` or
+            // `IShellItemImageFactory::GetImage`.
+            let _ = unsafe { DeleteObject(HGDIOBJ(self.0.0)) };
+        }
+    }
+}
+
+struct DcGuard(HDC);
+
+impl DcGuard {
+    fn create_compatible() -> Result<Self, FsError> {
+        #[expect(
+            unsafe_code,
+            reason = "Creating memory device context for GetDIBits bitmap extraction"
+        )]
+        // SAFETY: `CreateCompatibleDC(None)` creates a memory DC compatible with the screen.
+        let hdc = unsafe { CreateCompatibleDC(None) };
+        if hdc.is_invalid() {
+            return Err(FsError::Win32 {
+                api: "CreateCompatibleDC",
+                code: last_win32_error(),
+                path: None,
+            });
+        }
+        Ok(Self(hdc))
+    }
+}
+
+impl Drop for DcGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            #[expect(unsafe_code, reason = "Releasing Win32 GDI memory HDC on drop")]
+            // SAFETY: `self.0` is a valid owned `HDC` created by `CreateCompatibleDC`.
+            let _ = unsafe { DeleteDC(self.0) };
+        }
+    }
+}
+
+fn last_win32_error() -> u32 {
+    #[expect(unsafe_code, reason = "Reading GetLastError after a failed Win32 call")]
+    // SAFETY: `GetLastError` reads the calling thread's last-error code.
+    unsafe {
+        GetLastError().0
+    }
+}
+
+fn load_ext_icon(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
+    let _com = ComGuard::init_sta()?;
+
+    let (dummy_name, attrs) = if is_dir {
+        ("folder".to_owned(), FILE_ATTRIBUTE_DIRECTORY)
+    } else {
+        let trimmed = ext.trim_start_matches('.');
+        if trimmed.is_empty() {
+            ("file".to_owned(), FILE_ATTRIBUTE_NORMAL)
+        } else {
+            (format!("file.{trimmed}"), FILE_ATTRIBUTE_NORMAL)
+        }
+    };
+
+    let mut wide: Vec<u16> = dummy_name.encode_utf16().collect();
+    wide.push(0);
+
+    let mut shfi = SHFILEINFOW::default();
+    let cb_size = u32::try_from(size_of::<SHFILEINFOW>()).unwrap_or(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Querying Shell file-type icon without touching disk via SHGFI_USEFILEATTRIBUTES"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `shfi` is zero-initialized with its exact byte
+    // size passed in `cb_size`.
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            attrs,
+            Some(&raw mut shfi),
+            cb_size,
+            SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | SHGFI_LARGEICON,
+        )
+    };
+
+    if res == 0 || shfi.hIcon.is_invalid() {
+        return Err(FsError::Win32 {
+            api: "SHGetFileInfoW",
+            code: last_win32_error(),
+            path: None,
+        });
+    }
+
+    let icon = IconGuard(shfi.hIcon);
+    hicon_to_rgba(icon.0)
+}
+
+fn load_shell_thumbnail(
+    path: &Path,
+    edge_px: u32,
+    flags: SIIGBF,
+) -> Result<Option<RgbaImage>, FsError> {
+    let _com = ComGuard::init_sta()?;
+    let wide = crate::ops::to_shell_wide_path(path)?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Creating IShellItemImageFactory for thumbnail extraction"
+    )]
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path produced by `to_shell_wide_path`.
+    let factory: IShellItemImageFactory = unsafe {
+        SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+    }
+    .map_err(|err| FsError::Win32 {
+        api: "SHCreateItemFromParsingName",
+        code: err.code().0.cast_unsigned(),
+        path: Some(path.to_path_buf()),
+    })?;
+
+    let edge_i32 = i32::try_from(edge_px).unwrap_or(i32::MAX);
+    let size = SIZE {
+        cx: edge_i32,
+        cy: edge_i32,
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Extracting shell thumbnail bitmap via IShellItemImageFactory::GetImage"
+    )]
+    // SAFETY: `factory` is a valid COM interface pointer initialized on this STA thread.
+    let hbm = match unsafe { factory.GetImage(size, flags) } {
+        Ok(hbm) => BitmapGuard(hbm),
+        Err(err) if is_no_thumbnail_hresult(err.code()) => return Ok(None),
+        Err(err) => {
+            return Err(FsError::Win32 {
+                api: "IShellItemImageFactory::GetImage",
+                code: err.code().0.cast_unsigned(),
+                path: Some(path.to_path_buf()),
+            });
+        }
+    };
+
+    if hbm.0.is_invalid() {
+        return Ok(None);
+    }
+
+    let (width, height, pixels) = hbitmap_to_rgba_vec(hbm.0)?;
+    Ok(Some(RgbaImage {
+        width,
+        height,
+        pixels: Arc::from(pixels),
+    }))
+}
+
+const fn is_no_thumbnail_hresult(hr: HRESULT) -> bool {
+    matches!(
+        hr.0,
+        WTS_E_EXTRACTIONPENDING_CODE
+            | WTS_E_FAILEDEXTRACTION_CODE
+            | STG_E_FILENOTFOUND_CODE
+            | WIN32_FILE_NOT_FOUND_HR
+            | E_PENDING_CODE
+            | E_FAIL_CODE
+            | E_NOTIMPL_CODE
+    )
+}
+
+fn hicon_to_rgba(hicon: HICON) -> Result<RgbaImage, FsError> {
+    let mut icon_info = ICONINFO::default();
+
+    #[expect(
+        unsafe_code,
+        reason = "Extracting color and mask HBITMAPs from Win32 HICON"
+    )]
+    // SAFETY: `hicon` is a valid `HICON` and `icon_info` is a stack-allocated `ICONINFO`.
+    unsafe { GetIconInfo(hicon, &raw mut icon_info) }.map_err(|err| FsError::Win32 {
+        api: "GetIconInfo",
+        code: err.code().0.cast_unsigned(),
+        path: None,
+    })?;
+
+    let color_bm = BitmapGuard(icon_info.hbmColor);
+    let mask_bm = BitmapGuard(icon_info.hbmMask);
+
+    if color_bm.0.is_invalid() {
+        if mask_bm.0.is_invalid() {
+            return Err(FsError::Win32 {
+                api: "GetIconInfo",
+                code: 0,
+                path: None,
+            });
+        }
+        let (width, height, pixels) = hbitmap_to_rgba_vec(mask_bm.0)?;
+        return Ok(RgbaImage {
+            width,
+            height,
+            pixels: Arc::from(pixels),
+        });
+    }
+
+    let (width, height, mut pixels) = hbitmap_to_rgba_vec(color_bm.0)?;
+    let has_alpha = pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+    if !has_alpha {
+        if !mask_bm.0.is_invalid()
+            && let Ok((mask_w, mask_h, mask_pixels)) = hbitmap_to_rgba_vec(mask_bm.0)
+            && mask_w == width
+            && mask_h >= height
+        {
+            for (dst, src) in pixels
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(mask_pixels.as_chunks::<4>().0.iter())
+            {
+                dst[3] = if src[0] == 0 { 255 } else { 0 };
+            }
+        } else {
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+        }
+    }
+
+    Ok(RgbaImage {
+        width,
+        height,
+        pixels: Arc::from(pixels),
+    })
+}
+
+fn hbitmap_to_rgba_vec(hbm: HBITMAP) -> Result<(u32, u32, Vec<u8>), FsError> {
+    let mut bmp = BITMAP::default();
+    let bmp_size = i32::try_from(size_of::<BITMAP>()).unwrap_or(0);
+
+    #[expect(unsafe_code, reason = "Querying HBITMAP dimensions via GetObjectW")]
+    // SAFETY: `hbm` is a valid `HBITMAP` and `bmp` has exact size `bmp_size`.
+    let written = unsafe { GetObjectW(HGDIOBJ(hbm.0), bmp_size, Some((&raw mut bmp).cast())) };
+    if written == 0 || bmp.bmWidth <= 0 || bmp.bmHeight == 0 {
+        return Err(FsError::Win32 {
+            api: "GetObjectW",
+            code: last_win32_error(),
+            path: None,
+        });
+    }
+
+    let width = u32::try_from(bmp.bmWidth).map_err(|_| FsError::Win32 {
+        api: "GetObjectW",
+        code: 0,
+        path: None,
+    })?;
+    let height = bmp.bmHeight.unsigned_abs();
+    let height_i32 = i32::try_from(height).map_err(|_| FsError::Win32 {
+        api: "GetObjectW",
+        code: 0,
+        path: None,
+    })?;
+
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or(FsError::Win32 {
+            api: "GetDIBits",
+            code: 0,
+            path: None,
+        })?;
+    let byte_len = pixel_count.checked_mul(4).ok_or(FsError::Win32 {
+        api: "GetDIBits",
+        code: 0,
+        path: None,
+    })?;
+
+    let mut pixels = vec![0_u8; byte_len];
+    let dc = DcGuard::create_compatible()?;
+
+    let mut bmi = BITMAPINFO::default();
+    bmi.bmiHeader.biSize = u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap_or(0);
+    bmi.bmiHeader.biWidth = bmp.bmWidth;
+    // Negative height requests a top-down DIB so row 0 is the top of the image.
+    bmi.bmiHeader.biHeight = -height_i32;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+
+    #[expect(unsafe_code, reason = "Reading 32-bit BGRA pixels via GetDIBits")]
+    // SAFETY: `dc.0` is a valid memory DC, `hbm` is a valid bitmap, `pixels` is sized for
+    // `width * height * 4` bytes matching `bmi`, and `bmi` is properly initialized.
+    let scanlines = unsafe {
+        GetDIBits(
+            dc.0,
+            hbm,
+            0,
+            height,
+            Some(pixels.as_mut_ptr().cast::<c_void>()),
+            &raw mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    if scanlines == 0 {
+        return Err(FsError::Win32 {
+            api: "GetDIBits",
+            code: last_win32_error(),
+            path: None,
+        });
+    }
+
+    // Convert BGRA -> RGBA in place.
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+
+    Ok((width, height, pixels))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExtInterner;
+
+    fn synthetic_image(width: u32, height: u32) -> RgbaImage {
+        let len = (width as usize) * (height as usize) * 4;
+        RgbaImage {
+            width,
+            height,
+            pixels: Arc::from(vec![0xFF_u8; len]),
+        }
+    }
+
+    mod thumbnail_cache {
+        use super::*;
+
+        #[test]
+        fn evicts_lru_entries_when_byte_budget_exceeded() {
+            const BUDGET: usize = 1_048_576; // 1 MiB
+            let cache = ThumbnailCache::new(BUDGET);
+
+            // 400 * 400 * 4 = 640,000 bytes each; two entries = 1,280,000 > 1 MiB.
+            let img1 = synthetic_image(400, 400);
+            let img2 = synthetic_image(400, 400);
+            let p1 = PathBuf::from(r"C:\test\oldest.png");
+            let p2 = PathBuf::from(r"C:\test\newest.png");
+
+            cache.insert_synthetic(p1.clone(), 128, img1);
+            cache.insert_synthetic(p2.clone(), 128, img2);
+            cache.evict_to_budget();
+
+            assert!(
+                cache.current_bytes() <= BUDGET,
+                "cache exceeded budget: {} > {}",
+                cache.current_bytes(),
+                BUDGET
+            );
+            assert!(
+                !cache.contains_key(&p1, 128),
+                "oldest entry should be evicted"
+            );
+            assert!(cache.contains_key(&p2, 128), "newest entry should remain");
+        }
+
+        #[test]
+        fn selects_incacheonly_flag_for_cloud_placeholders() {
+            let cloud_flags = thumbnail_flags_for(EntryFlags::CLOUD_PLACEHOLDER);
+            assert_ne!(
+                cloud_flags.0 & SIIGBF_INCACHEONLY.0,
+                0,
+                "cloud placeholders must set SIIGBF_INCACHEONLY"
+            );
+
+            let local_flags = thumbnail_flags_for(EntryFlags::ARCHIVE);
+            assert_eq!(
+                local_flags.0 & SIIGBF_INCACHEONLY.0,
+                0,
+                "normal local files should not restrict to cache-only"
+            );
+            assert_eq!(
+                local_flags.0,
+                SIIGBF_THUMBNAILONLY.0 | SIIGBF_BIGGERSIZEOK.0
+            );
+        }
+
+        #[test]
+        fn rejects_empty_path_and_returns_none_for_zero_edge() {
+            let cache = ThumbnailCache::default();
+            assert!(matches!(
+                cache.get_or_load(Path::new(""), EntryFlags::EMPTY, 64),
+                Err(FsError::InvalidPath(_))
+            ));
+            assert!(matches!(
+                cache.get_or_load(
+                    Path::new(r"C:\Windows\System32\notepad.exe"),
+                    EntryFlags::EMPTY,
+                    0
+                ),
+                Ok(None)
+            ));
+        }
+
+        #[test]
+        fn uncached_cloud_placeholder_returns_none_without_error() {
+            let dir = match tempfile::tempdir() {
+                Ok(d) => d,
+                Err(err) => panic!("tempdir failed: {err}"),
+            };
+            let file_path = dir.path().join("cloud-only.txt");
+            if let Err(err) = std::fs::write(&file_path, b"stub") {
+                panic!("write failed: {err}");
+            }
+
+            let cache = ThumbnailCache::default();
+            let result = cache.get_or_load(&file_path, EntryFlags::CLOUD_PLACEHOLDER, 128);
+            assert!(
+                matches!(result, Ok(None)),
+                "uncached cloud placeholder should return Ok(None), got {result:?}"
+            );
+        }
+    }
+
+    mod icon_cache {
+        use super::*;
+
+        #[test]
+        fn loads_windows_directory_and_txt_icons_within_budget() {
+            let interner = ExtInterner::new();
+            let cache = IconCache::default();
+
+            let dir_icon = match cache.get_or_load_ext(ExtId::NONE, "", true) {
+                Ok(img) => img,
+                Err(err) => panic!("failed to load directory icon: {err}"),
+            };
+            assert!(dir_icon.width > 0 && dir_icon.height > 0);
+            assert_eq!(
+                dir_icon.byte_len(),
+                (dir_icon.width as usize) * (dir_icon.height as usize) * 4
+            );
+
+            let txt_id = interner.intern("txt");
+            let txt_icon = match cache.get_or_load_ext(txt_id, "txt", false) {
+                Ok(img) => img,
+                Err(err) => panic!("failed to load .txt icon: {err}"),
+            };
+            assert!(txt_icon.width > 0 && txt_icon.height > 0);
+            assert_eq!(
+                txt_icon.byte_len(),
+                (txt_icon.width as usize) * (txt_icon.height as usize) * 4
+            );
+
+            assert!(cache.current_bytes() > 0);
+            assert!(cache.current_bytes() <= DEFAULT_ICON_CACHE_BYTES);
+        }
+    }
+}

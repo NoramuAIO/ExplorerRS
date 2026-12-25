@@ -855,7 +855,7 @@ fn extended_path_buf(path: &Path) -> PathBuf {
 /// Converts `path` into an absolute NUL-terminated UTF-16 path suitable for Windows Shell APIs
 /// (`SHCreateItemFromParsingName` and `ShellExecuteExW`), stripping `\\?\` when under `MAX_PATH`
 /// because Shell parsing rejects verbatim prefixes for ordinary short paths.
-fn to_shell_wide_path(path: &Path) -> Result<Vec<u16>, FsError> {
+pub(crate) fn to_shell_wide_path(path: &Path) -> Result<Vec<u16>, FsError> {
     validate_win32_path(path)?;
 
     let abs = std::path::absolute(path).map_err(|source| FsError::Io {

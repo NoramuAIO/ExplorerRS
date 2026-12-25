@@ -6,6 +6,7 @@
 pub mod archive;
 pub mod credentials;
 pub mod error;
+pub mod icons;
 pub mod model;
 pub mod ops;
 pub mod path;
@@ -17,6 +18,10 @@ pub use credentials::{
     CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
 };
 pub use error::FsError;
+pub use icons::{
+    DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, RgbaImage, ThumbnailCache,
+    thumbnail_flags_for,
+};
 pub use model::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, Location, QuickAccessKind,
 };

@@ -1,6 +1,7 @@
 //! Fluent Light and Dark theme tokens for `ExplorerRS`.
 
 use explorer_core::ThemePreference;
+use gpui_kit::{Rgba, rgba};
 
 /// Resolved Fluent UI color palette and DWM dark-mode flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,36 @@ impl FluentTheme {
     #[must_use]
     pub fn for_preference(preference: ThemePreference) -> Self {
         Self::resolve(preference, crate::win32_chrome::detect_system_dark_mode())
+    }
+
+    /// Translucent window root background allowing Windows 11 Mica Alt backdrop to show through.
+    #[must_use]
+    pub fn bg_mica(self) -> Rgba {
+        rgba((self.background << 8) | 0xC4)
+    }
+
+    /// Translucent chrome background for titlebar, toolbar, sidebar, and status bar.
+    #[must_use]
+    pub fn bg_chrome(self) -> Rgba {
+        rgba((self.background << 8) | 0xB8)
+    }
+
+    /// Subtle translucent content surface so Mica Alt tint remains visible behind lists and cards.
+    #[must_use]
+    pub fn surface_translucent(self) -> Rgba {
+        rgba((self.surface << 8) | 0xD8)
+    }
+
+    /// Translucent accent tint for selected rows/tiles preserving high text contrast.
+    #[must_use]
+    pub fn selection_bg(self) -> Rgba {
+        rgba((self.accent << 8) | 0x38)
+    }
+
+    /// Subtle translucent hover background for list rows, tiles, and menu items.
+    #[must_use]
+    pub fn hover_bg(self) -> Rgba {
+        rgba((self.surface << 8) | 0x80)
     }
 }
 

@@ -19,10 +19,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use explorer_core::{AppSettings, AppState};
+use explorer_core::{AppSettings, AppState, default_settings_path, load_settings};
 use explorer_fs::{
-    DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, Location, ShellOpWorker,
-    ThumbnailCache,
+    DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, ExtInterner, IconCache, Location,
+    ShellOpWorker, ThumbnailCache,
 };
 use gpui_kit::{App, TaskExt};
 
@@ -57,6 +57,13 @@ impl CliArgs {
             }
         }
 
+        if let Some(p) = path.as_mut()
+            && p.is_relative()
+            && let Ok(cwd) = std::env::current_dir()
+        {
+            *p = cwd.join(&*p);
+        }
+
         Self {
             measure_idle_ram,
             new_window,
@@ -67,7 +74,17 @@ impl CliArgs {
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse();
-    let settings = AppSettings::default();
+    let settings = if let Some(settings_path) = default_settings_path() {
+        match load_settings(&settings_path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                tracing::debug!(?err, path = %settings_path.display(), "using default settings");
+                AppSettings::default()
+            }
+        }
+    } else {
+        AppSettings::default()
+    };
     let initial_path = cli.path.clone();
 
     let ipc_server = if cli.measure_idle_ram {
@@ -101,6 +118,7 @@ fn main() -> Result<()> {
         let services = SharedServices {
             icon_cache: Arc::new(IconCache::new(DEFAULT_ICON_CACHE_BYTES)),
             thumbnail_cache: Arc::new(ThumbnailCache::new(DEFAULT_THUMBNAIL_CACHE_BYTES)),
+            interner: Arc::new(ExtInterner::new()),
             shell_op_worker: ShellOpWorker::spawn().ok().map(Arc::new),
         };
         let window_id = app_state.borrow_mut().open_window(initial_location);

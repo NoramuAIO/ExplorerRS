@@ -186,6 +186,16 @@ mod win32 {
         cm3: Option<IContextMenu3>,
     }
 
+    /// RAII guard clearing `GWLP_USERDATA` on drop so `MenuHookState` is never referenced after free.
+    struct HookUserDataGuard(HWND);
+
+    impl Drop for HookUserDataGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` (`helper_hwnd`) outlives this guard and `hook_state`.
+            unsafe { SetWindowLongPtrW(self.0, GWLP_USERDATA, 0) };
+        }
+    }
+
     /// Displays the Windows shell context menu for `request.paths` and invokes the chosen command.
     pub fn show_context_menu(request: &ShellMenuRequest, _parent_dir: &Path) -> Result<()> {
         let _ole = OleInitGuard::new()?;
@@ -224,7 +234,7 @@ mod win32 {
             cm3: context_menu.cast::<IContextMenu3>().ok(),
         };
 
-        // SAFETY: `hook_state` outlives `TrackPopupMenuEx` and is cleared before `helper_hwnd` drops.
+        // SAFETY: `hook_state` outlives `hook_guard` and is cleared on any early return or unwind.
         unsafe {
             SetWindowLongPtrW(
                 helper_hwnd.0,
@@ -232,6 +242,7 @@ mod win32 {
                 (&raw const hook_state) as isize,
             );
         }
+        let hook_guard = HookUserDataGuard(helper_hwnd.0);
 
         // SAFETY: Creating an empty popup menu on the STA UI thread.
         let hmenu = OwnedMenu(unsafe { CreatePopupMenu() }.context("CreatePopupMenu failed")?);
@@ -275,8 +286,7 @@ mod win32 {
         let _ = unsafe { PostMessageW(Some(helper_hwnd.0), WM_NULL, WPARAM(0), LPARAM(0)) };
 
         // Clear the hook pointer before invoking the command or dropping `hook_state`.
-        // SAFETY: `helper_hwnd.0` is still valid.
-        unsafe { SetWindowLongPtrW(helper_hwnd.0, GWLP_USERDATA, 0) };
+        drop(hook_guard);
 
         if selected_cmd.0 >= CMD_ID_FIRST.cast_signed() {
             let verb_offset = (selected_cmd.0.cast_unsigned() - CMD_ID_FIRST) as usize;

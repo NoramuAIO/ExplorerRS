@@ -14,7 +14,8 @@ use std::time::Duration;
 use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError};
 use explorer_core::{
     AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, Locale, RightDrawer, SortColumn,
-    SortDirection, TextKey, ViewMode, WindowId, detect_system_locale, sort_entries, tr,
+    SortDirection, TextKey, ViewMode, WindowId, detect_system_locale, format_bytes, sort_entries,
+    tr,
 };
 use explorer_fs::{
     DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
@@ -25,9 +26,10 @@ use explorer_fs::{
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Point, Render, Styled, Subscription, Task, TaskExt,
-    WeakEntity, Window, WindowBackgroundAppearance, div, px, rgb,
+    AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
+    Subscription, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, div, px, relative,
+    rgb,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -63,6 +65,8 @@ pub struct SharedServices {
     pub icon_cache: Arc<IconCache>,
     /// Byte-bounded cloud-safe Win32 thumbnail cache.
     pub thumbnail_cache: Arc<ThumbnailCache>,
+    /// Shared extension interner so all windows share one `ExtId` namespace for `IconCache`.
+    pub interner: Arc<ExtInterner>,
     /// Dedicated STA `IFileOperation` worker thread.
     pub shell_op_worker: Option<Arc<ShellOpWorker>>,
 }
@@ -209,6 +213,10 @@ fn window_hwnd(window: &Window) -> Option<isize> {
 }
 
 /// Main `ExplorerRS` window view owning tab chrome, directory streaming, and file watcher state.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent UI lifecycle flags on ExplorerWindow"
+)]
 pub struct ExplorerWindow {
     window_id: WindowId,
     app_state: Rc<RefCell<AppState>>,
@@ -219,6 +227,8 @@ pub struct ExplorerWindow {
     watcher: Option<DirWatcher>,
     scan_gen: Arc<AtomicU64>,
     is_loading: bool,
+    load_error: Option<String>,
+    pending_refresh: bool,
     sidebar: SidebarState,
     pub(crate) file_list: FileListState,
     pub(crate) preview: PreviewState,
@@ -304,7 +314,7 @@ impl ExplorerWindow {
                     this.commit_inline_rename(&new_name, window, cx);
                 }
                 InputEvent::Blur => {
-                    this.cancel_inline_rename(cx);
+                    this.cancel_inline_rename(window, cx);
                 }
                 _ => {}
             },
@@ -319,8 +329,16 @@ impl ExplorerWindow {
 
         let (drop_tx, drop_rx) = crossbeam_channel::bounded::<OleDropEvent>(16);
         let drop_target = window_hwnd(window).and_then(|hwnd| {
-            OleDragDropBridge::register_drop_target(hwnd, Arc::new(WindowDropSink { tx: drop_tx }))
-                .ok()
+            match OleDragDropBridge::register_drop_target(
+                hwnd,
+                Arc::new(WindowDropSink { tx: drop_tx }),
+            ) {
+                Ok(reg) => Some(reg),
+                Err(err) => {
+                    tracing::warn!(?err, "failed to register OLE drop target");
+                    None
+                }
+            }
         });
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -357,16 +375,19 @@ impl ExplorerWindow {
             cx.focus_handle(),
         );
 
+        let interner = Arc::clone(&services.interner);
         let mut shell = Self {
             window_id,
             app_state,
             registry,
             services,
             entries: Arc::new(Vec::new()),
-            interner: Arc::new(ExtInterner::new()),
+            interner,
             watcher: None,
             scan_gen: Arc::new(AtomicU64::new(0)),
             is_loading: false,
+            load_error: None,
+            pending_refresh: false,
             sidebar: SidebarState::load(pinned_unc_shares),
             file_list,
             preview: PreviewState::new(),
@@ -588,10 +609,16 @@ impl ExplorerWindow {
                     SortColumn::Size => SortColumn::Name,
                 };
             }
+            tab.clear_selection();
             (tab.sort_column, tab.sort_direction)
         };
+        self.file_list.selection_anchor = None;
+        self.file_list.renaming_index = None;
+        self.file_list.rename_error = None;
+        self.file_list.context_menu = None;
         let entries = Arc::make_mut(&mut self.entries);
         sort_entries(entries, col, dir, true, &self.interner);
+        self.sync_preview(cx);
         cx.notify();
     }
 
@@ -682,11 +709,15 @@ impl ExplorerWindow {
 
     fn start_directory_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (location, generation, sort_col, sort_dir, include_hidden) = {
-            let state = self.app_state.borrow();
+            let mut state = self.app_state.borrow_mut();
             let include_hidden = state.settings().show_hidden;
-            let Some(tab) = state.window(self.window_id).and_then(|w| w.active_tab()) else {
+            let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            else {
                 return;
             };
+            tab.clear_selection();
             (
                 tab.location().clone(),
                 tab.generation(),
@@ -699,6 +730,13 @@ impl ExplorerWindow {
         self.scan_gen.store(generation, Ordering::Release);
         self.entries = Arc::new(Vec::new());
         self.watcher = None;
+        self.load_error = None;
+        self.pending_refresh = false;
+        self.file_list.selection_anchor = None;
+        self.file_list.renaming_index = None;
+        self.file_list.rename_error = None;
+        self.file_list.context_menu = None;
+        self.file_list.clear_failed_caches();
         self.sync_preview(cx);
 
         match location {
@@ -768,7 +806,11 @@ impl ExplorerWindow {
                                 while watch_rx.try_recv().is_ok() {}
                                 let alive = this
                                     .update_in(cx, |view, window, cx| {
-                                        view.refresh_active_tab(window, cx);
+                                        if view.file_list.renaming_index.is_some() {
+                                            view.pending_refresh = true;
+                                        } else {
+                                            view.refresh_active_tab(window, cx);
+                                        }
                                     })
                                     .is_ok();
                                 if !alive {
@@ -804,6 +846,7 @@ impl ExplorerWindow {
         cx: &mut Context<Self>,
     ) {
         let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<DirChunk>(16);
+        let (err_tx, err_rx) = crossbeam_channel::bounded::<String>(1);
         let interner = Arc::clone(&self.interner);
         let scan_gen = Arc::clone(&self.scan_gen);
         let opts = ReadOptions {
@@ -811,17 +854,21 @@ impl ExplorerWindow {
             ..ReadOptions::default()
         };
 
+        let interner_bg = Arc::clone(&interner);
         cx.background_executor()
             .spawn(async move {
                 if let Err(err) =
-                    stream_directory(&path, &interner, opts, generation, &scan_gen, &chunk_tx)
+                    stream_directory(&path, &interner_bg, opts, generation, &scan_gen, &chunk_tx)
                 {
                     tracing::debug!(?err, "directory stream ended");
+                    let _ = err_tx.send(err.to_string());
                 }
             })
             .detach();
 
         cx.spawn_in(window, async move |this, cx| {
+            let mut staged: Vec<FileEntry> = Vec::new();
+            let mut published_initial = false;
             loop {
                 let mut batches = Vec::new();
                 let mut disconnected = false;
@@ -837,23 +884,43 @@ impl ExplorerWindow {
                 }
 
                 if !batches.is_empty() || disconnected {
+                    let mut saw_final = false;
+                    for chunk in batches {
+                        if chunk.generation == generation {
+                            staged.extend(chunk.entries);
+                            if chunk.is_final {
+                                saw_final = true;
+                            }
+                        }
+                    }
+                    let final_entries = if saw_final || disconnected {
+                        let mut final_vec = std::mem::take(&mut staged);
+                        sort_entries(&mut final_vec, sort_col, sort_dir, true, &interner);
+                        Some(Arc::new(final_vec))
+                    } else if !published_initial && !staged.is_empty() {
+                        published_initial = true;
+                        Some(Arc::new(staged.clone()))
+                    } else {
+                        None
+                    };
+                    let stream_err = if !saw_final && disconnected {
+                        err_rx.try_recv().ok()
+                    } else {
+                        None
+                    };
+
                     let ok = this
                         .update(cx, |view, cx| {
                             if view.scan_gen.load(Ordering::Acquire) != generation {
                                 return;
                             }
-                            let mut saw_final = false;
-                            let entries = Arc::make_mut(&mut view.entries);
-                            for chunk in batches {
-                                if chunk.generation == generation {
-                                    entries.extend(chunk.entries);
-                                    if chunk.is_final {
-                                        saw_final = true;
-                                    }
-                                }
+                            if let Some(entries) = final_entries {
+                                view.entries = entries;
                             }
                             if saw_final || disconnected {
-                                sort_entries(entries, sort_col, sort_dir, true, &view.interner);
+                                if let Some(err) = stream_err {
+                                    view.load_error = Some(err);
+                                }
                                 view.is_loading = false;
                                 view.sync_preview(cx);
                             }
@@ -1063,7 +1130,7 @@ impl ExplorerWindow {
             cx.notify();
             return;
         }
-        self.cancel_inline_rename(cx);
+        self.cancel_inline_rename(window, cx);
         window.focus(&self.file_list.focus_handle, cx);
     }
 }
@@ -1110,10 +1177,16 @@ impl ExplorerWindow {
                 tab.sort_column = col;
                 tab.sort_direction = SortDirection::Ascending;
             }
+            tab.clear_selection();
             (tab.sort_column, tab.sort_direction)
         };
+        self.file_list.selection_anchor = None;
+        self.file_list.renaming_index = None;
+        self.file_list.rename_error = None;
+        self.file_list.context_menu = None;
         let entries = Arc::make_mut(&mut self.entries);
         sort_entries(entries, col, dir, true, &self.interner);
+        self.sync_preview(cx);
         cx.notify();
     }
 
@@ -1262,15 +1335,15 @@ impl ExplorerWindow {
             return;
         }
         let Some(Location::Fs(dir)) = self.active_location() else {
-            self.cancel_inline_rename(cx);
+            self.cancel_inline_rename(window, cx);
             return;
         };
         let Some(entry) = self.entries.get(idx) else {
-            self.cancel_inline_rename(cx);
+            self.cancel_inline_rename(window, cx);
             return;
         };
         if entry.name.as_str() == new_name {
-            self.cancel_inline_rename(cx);
+            self.cancel_inline_rename(window, cx);
             window.focus(&self.file_list.focus_handle, cx);
             return;
         }
@@ -1280,7 +1353,7 @@ impl ExplorerWindow {
         let new_name_owned = new_name.to_owned();
         let hwnd = window_hwnd(window);
         let Some(worker) = self.services.shell_op_worker.clone() else {
-            self.cancel_inline_rename(cx);
+            self.cancel_inline_rename(window, cx);
             return;
         };
 
@@ -1305,10 +1378,15 @@ impl ExplorerWindow {
             let _ = this.update_in(cx, |view, window, cx| {
                 if let Err(err) = res {
                     tracing::warn!(?err, "inline rename failed");
+                    if view.pending_refresh {
+                        view.pending_refresh = false;
+                        view.refresh_active_tab(window, cx);
+                    }
                 } else {
                     view.file_list
                         .undo_stack
                         .push(UndoAction::Rename { from: src, to: dst });
+                    view.pending_refresh = false;
                     view.refresh_active_tab(window, cx);
                 }
             });
@@ -1316,11 +1394,16 @@ impl ExplorerWindow {
         .detach();
     }
 
-    fn cancel_inline_rename(&mut self, cx: &mut Context<Self>) {
+    fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_list.renaming_index.is_some() || self.file_list.rename_error.is_some() {
             self.file_list.renaming_index = None;
             self.file_list.rename_error = None;
-            cx.notify();
+            if self.pending_refresh {
+                self.pending_refresh = false;
+                self.refresh_active_tab(window, cx);
+            } else {
+                cx.notify();
+            }
         }
     }
 
@@ -1889,7 +1972,7 @@ impl Render for ExplorerWindow {
             .on_action(cx.listener(Self::on_cancel_inline_edit))
             .flex()
             .flex_col()
-            .bg(rgb(self.theme.background))
+            .bg(self.theme.bg_mica())
             .text_color(rgb(self.theme.text_primary))
             .child(titlebar)
             .child(toolbar)
@@ -1974,6 +2057,12 @@ impl ExplorerWindow {
         let e_ref = entity.clone();
         let e_nav = entity.clone();
         let e_edit = entity.clone();
+        let e_new_folder = entity.clone();
+        let e_cut = entity.clone();
+        let e_copy = entity.clone();
+        let e_paste = entity.clone();
+        let e_rename = entity.clone();
+        let e_delete = entity.clone();
         let e_sort = entity.clone();
         let e_view = entity.clone();
         let e_drawer = entity.clone();
@@ -2012,6 +2101,28 @@ impl ExplorerWindow {
                 begin_address_edit: Box::new(move |window, cx| {
                     e_edit.update(cx, |this, cx| this.begin_address_edit(window, cx));
                 }),
+                new_folder: Box::new(move |window, cx| {
+                    e_new_folder.update(cx, |this, cx| this.create_new_folder(window, cx));
+                }),
+                cut: Box::new(move |_, cx| {
+                    e_cut.update(cx, |this, cx| {
+                        this.copy_or_cut_selected(ClipboardOp::Cut, cx);
+                    });
+                }),
+                copy: Box::new(move |_, cx| {
+                    e_copy.update(cx, |this, cx| {
+                        this.copy_or_cut_selected(ClipboardOp::Copy, cx);
+                    });
+                }),
+                paste: Box::new(move |window, cx| {
+                    e_paste.update(cx, |this, cx| this.paste_clipboard(window, cx));
+                }),
+                rename: Box::new(move |window, cx| {
+                    e_rename.update(cx, |this, cx| this.begin_inline_rename(window, cx));
+                }),
+                delete: Box::new(move |window, cx| {
+                    e_delete.update(cx, |this, cx| this.delete_selected(false, window, cx));
+                }),
                 cycle_sort: Box::new(move |_, cx| {
                     e_sort.update(cx, Self::cycle_sort);
                 }),
@@ -2041,19 +2152,7 @@ impl ExplorerWindow {
         right_drawer: RightDrawer,
     ) -> gpui_kit::Div {
         let main_pane = if *location == Location::ThisPc {
-            div()
-                .flex_1()
-                .h_full()
-                .p(px(16.0))
-                .bg(rgb(self.theme.surface))
-                .text_sm()
-                .text_color(rgb(self.theme.text_muted))
-                .child(format!(
-                    "{}: {}",
-                    tr(self.locale, TextKey::ThisPc),
-                    self.sidebar.drives.len()
-                ))
-                .into_any_element()
+            self.render_this_pc_view(entity)
         } else {
             let e_sel = entity.clone();
             let e_open = entity.clone();
@@ -2075,6 +2174,7 @@ impl ExplorerWindow {
                     sort_column,
                     sort_direction,
                     is_loading: self.is_loading,
+                    load_error: self.load_error.as_deref(),
                     theme: self.theme,
                     locale: self.locale,
                 },
@@ -2144,7 +2244,7 @@ impl ExplorerWindow {
                         .h_full()
                         .flex_shrink_0()
                         .p(px(12.0))
-                        .bg(rgb(self.theme.background))
+                        .bg(self.theme.bg_chrome())
                         .border_l_1()
                         .border_color(rgb(self.theme.border))
                         .text_sm()
@@ -2157,5 +2257,107 @@ impl ExplorerWindow {
         }
 
         body
+    }
+
+    fn render_this_pc_view(&self, entity: &Entity<Self>) -> AnyElement {
+        let theme = self.theme;
+        let locale = self.locale;
+        let mut grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
+
+        for (idx, drive) in self.sidebar.drives.iter().enumerate() {
+            let target = Location::Fs(drive.root.clone());
+            let root_str = drive.root.to_string_lossy();
+            let short_root = root_str.trim_end_matches('\\');
+            let display_name = if drive.label.is_empty() {
+                format!("{} ({short_root})", tr(locale, TextKey::DriveLocal))
+            } else {
+                format!("{} ({short_root})", drive.label)
+            };
+
+            #[allow(clippy::cast_precision_loss)]
+            let used_ratio = if drive.total_bytes > 0 {
+                let used = drive.total_bytes.saturating_sub(drive.free_bytes);
+                (used as f32 / drive.total_bytes as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bar_color = if used_ratio > 0.90 {
+                0x00E8_1123
+            } else {
+                theme.accent
+            };
+
+            let free_text = format_bytes(drive.free_bytes, locale);
+            let total_text = format_bytes(drive.total_bytes, locale);
+            let subtitle = format!(
+                "{free_text} {} / {total_text}",
+                tr(locale, TextKey::DriveFree)
+            );
+            let e_nav = entity.clone();
+
+            grid = grid.child(
+                div()
+                    .id(("this-pc-drive-card", idx))
+                    .w(px(240.0))
+                    .p(px(12.0))
+                    .rounded(px(8.0))
+                    .bg(theme.bg_chrome())
+                    .border_1()
+                    .border_color(rgb(theme.border))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .hover(|s| s.bg(theme.hover_bg()))
+                    .on_click(move |_, window, cx| {
+                        e_nav.update(cx, |this, cx| {
+                            this.navigate_active_tab(target.clone(), window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme.text_primary))
+                            .truncate()
+                            .child(display_name),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(theme.border))
+                            .overflow_hidden()
+                            .child(div().h_full().w(relative(used_ratio)).bg(rgb(bar_color))),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .child(subtitle),
+                    ),
+            );
+        }
+
+        div()
+            .id("this-pc-landing")
+            .flex_1()
+            .h_full()
+            .p(px(20.0))
+            .bg(theme.surface_translucent())
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .text_color(rgb(theme.text_primary))
+                    .child(tr(locale, TextKey::ThisPc)),
+            )
+            .child(grid)
+            .into_any_element()
     }
 }

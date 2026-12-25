@@ -1640,6 +1640,7 @@ dependencies = [
  "explorer-fs",
  "gpui-kit",
  "image",
+ "lru",
  "raw-window-handle",
  "serde",
  "serde_json",

@@ -159,7 +159,7 @@ pub fn render_titlebar(
         .flex()
         .flex_row()
         .items_center()
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .border_b_1()
         .border_color(rgb(theme.border))
         .child(tab_strip)

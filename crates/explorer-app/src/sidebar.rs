@@ -74,14 +74,7 @@ pub fn render_sidebar(
 ) -> AnyElement {
     let on_nav: NavHandler = Rc::new(on_navigate);
 
-    let mut top_sections = div()
-        .flex_1()
-        .w_full()
-        .p(px(8.0))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .overflow_hidden();
+    let mut top_sections = div().w_full().p(px(8.0)).flex().flex_col().gap(px(4.0));
 
     top_sections = render_quick_access_section(
         top_sections,
@@ -117,10 +110,17 @@ pub fn render_sidebar(
         .flex()
         .flex_col()
         .justify_between()
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .border_r_1()
         .border_color(rgb(theme.border))
-        .child(top_sections)
+        .child(
+            div()
+                .id("sidebar-scroll")
+                .flex_1()
+                .w_full()
+                .overflow_y_scroll()
+                .child(top_sections),
+        )
         .child(render_recycle_bin_footer(theme, locale))
         .into_any_element()
 }

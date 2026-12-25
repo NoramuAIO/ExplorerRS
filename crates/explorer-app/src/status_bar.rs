@@ -42,7 +42,7 @@ pub fn render_status_bar(
         .flex_row()
         .items_center()
         .justify_between()
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .border_t_1()
         .border_color(rgb(theme.border))
         .text_xs()

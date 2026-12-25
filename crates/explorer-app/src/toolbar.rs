@@ -214,6 +214,12 @@ pub struct ToolbarCallbacks {
     pub refresh: ActionCallback,
     pub navigate: NavigateCallback,
     pub begin_address_edit: ActionCallback,
+    pub new_folder: ActionCallback,
+    pub cut: ActionCallback,
+    pub copy: ActionCallback,
+    pub paste: ActionCallback,
+    pub rename: ActionCallback,
+    pub delete: ActionCallback,
     pub cycle_sort: ActionCallback,
     pub cycle_view: ActionCallback,
     pub toggle_drawer: DrawerCallback,
@@ -236,6 +242,12 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
         ))
         .child(render_command_row(
             props,
+            cb.new_folder,
+            cb.cut,
+            cb.copy,
+            cb.paste,
+            cb.rename,
+            cb.delete,
             cb.cycle_sort,
             cb.cycle_view,
             cb.toggle_drawer,
@@ -267,7 +279,7 @@ fn render_nav_row(
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .border_b_1()
         .border_color(rgb(theme.border))
         .child(nav_icon_btn(
@@ -405,13 +417,26 @@ fn render_address_box(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Command row forwards toolbar action callbacks"
+)]
 fn render_command_row(
     props: &ToolbarProps<'_>,
+    new_folder: ActionCallback,
+    cut: ActionCallback,
+    copy: ActionCallback,
+    paste: ActionCallback,
+    rename: ActionCallback,
+    delete: ActionCallback,
     cycle_sort: ActionCallback,
     cycle_view: ActionCallback,
     toggle_drawer: DrawerCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
+    let actions = render_command_actions(
+        props, new_folder, cut, copy, paste, rename, delete, cycle_sort, cycle_view,
+    );
     div()
         .h(px(36.0))
         .w_full()
@@ -420,10 +445,10 @@ fn render_command_row(
         .flex_row()
         .items_center()
         .justify_between()
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .border_b_1()
         .border_color(rgb(theme.border))
-        .child(render_command_actions(props, cycle_sort, cycle_view))
+        .child(actions)
         .child(render_drawer_toggles(
             props.right_drawer,
             theme,
@@ -432,8 +457,18 @@ fn render_command_row(
         ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Command bar action group wires each toolbar button callback"
+)]
 fn render_command_actions(
     props: &ToolbarProps<'_>,
+    new_folder: ActionCallback,
+    cut: ActionCallback,
+    copy: ActionCallback,
+    paste: ActionCallback,
+    rename: ActionCallback,
+    delete: ActionCallback,
     cycle_sort: ActionCallback,
     cycle_view: ActionCallback,
 ) -> gpui_kit::Div {
@@ -445,53 +480,81 @@ fn render_command_actions(
         ViewMode::LargeIcons => tr(locale, TextKey::ViewLargeIcons),
     };
 
+    let btn_new = cmd_btn(
+        "cmd-new",
+        tr(locale, TextKey::NewFolder),
+        true,
+        false,
+        theme,
+    )
+    .on_click(move |_, window, cx| new_folder(window, cx));
+
+    let mut btn_cut = cmd_btn(
+        "cmd-cut",
+        tr(locale, TextKey::Cut),
+        props.has_selection,
+        false,
+        theme,
+    );
+    if props.has_selection {
+        btn_cut = btn_cut.on_click(move |_, window, cx| cut(window, cx));
+    }
+
+    let mut btn_copy = cmd_btn(
+        "cmd-copy",
+        tr(locale, TextKey::Copy),
+        props.has_selection,
+        false,
+        theme,
+    );
+    if props.has_selection {
+        btn_copy = btn_copy.on_click(move |_, window, cx| copy(window, cx));
+    }
+
+    let mut btn_paste = cmd_btn(
+        "cmd-paste",
+        tr(locale, TextKey::Paste),
+        props.has_clipboard,
+        false,
+        theme,
+    );
+    if props.has_clipboard {
+        btn_paste = btn_paste.on_click(move |_, window, cx| paste(window, cx));
+    }
+
+    let mut btn_rename = cmd_btn(
+        "cmd-rename",
+        tr(locale, TextKey::Rename),
+        props.has_selection,
+        false,
+        theme,
+    );
+    if props.has_selection {
+        btn_rename = btn_rename.on_click(move |_, window, cx| rename(window, cx));
+    }
+
+    let mut btn_delete = cmd_btn(
+        "cmd-delete",
+        tr(locale, TextKey::Delete),
+        props.has_selection,
+        false,
+        theme,
+    );
+    if props.has_selection {
+        btn_delete = btn_delete.on_click(move |_, window, cx| delete(window, cx));
+    }
+
     div()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .child(cmd_btn(
-            "cmd-new",
-            tr(locale, TextKey::NewFolder),
-            true,
-            false,
-            theme,
-        ))
-        .child(cmd_btn(
-            "cmd-cut",
-            tr(locale, TextKey::Cut),
-            props.has_selection,
-            false,
-            theme,
-        ))
-        .child(cmd_btn(
-            "cmd-copy",
-            tr(locale, TextKey::Copy),
-            props.has_selection,
-            false,
-            theme,
-        ))
-        .child(cmd_btn(
-            "cmd-paste",
-            tr(locale, TextKey::Paste),
-            props.has_clipboard,
-            false,
-            theme,
-        ))
-        .child(cmd_btn(
-            "cmd-rename",
-            tr(locale, TextKey::Rename),
-            props.has_selection,
-            false,
-            theme,
-        ))
-        .child(cmd_btn(
-            "cmd-delete",
-            tr(locale, TextKey::Delete),
-            props.has_selection,
-            false,
-            theme,
-        ))
+        .child(btn_new)
+        .child(btn_cut)
+        .child(btn_copy)
+        .child(btn_paste)
+        .child(btn_rename)
+        .child(btn_delete)
         .child(
             div()
                 .w(px(1.0))

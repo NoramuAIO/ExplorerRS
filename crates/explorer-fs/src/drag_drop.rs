@@ -141,10 +141,14 @@ impl OleDragDropBridge {
 
         #[expect(
             unsafe_code,
-            reason = "Registering our COM IDropTarget implementation with Win32 RegisterDragDrop"
+            reason = "Revoking any prior IDropTarget (e.g., GPUI's default target) and registering ours"
         )]
         // SAFETY: `win_hwnd` is a non-null window handle and `target` is a valid `IDropTarget` COM object.
-        unsafe { RegisterDragDrop(win_hwnd, &target) }.map_err(|err| {
+        unsafe {
+            let _ = RevokeDragDrop(win_hwnd);
+            RegisterDragDrop(win_hwnd, &target)
+        }
+        .map_err(|err| {
             if ole_initialized {
                 // SAFETY: Balances the `OleInitialize` call above on registration failure.
                 unsafe { OleUninitialize() };

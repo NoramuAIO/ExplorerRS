@@ -1,9 +1,10 @@
 //! Virtualized file list views (`Details`, `List`, `LargeIcons`), inline `F2` rename,
 //! context menus, and keyboard/mouse file operations.
 
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::io::Write as _;
+use std::num::NonZeroUsize;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,6 +24,7 @@ use gpui_kit::{
     deferred, div, img, px, rgb, uniform_list,
 };
 use image::{Frame, ImageBuffer, Rgba};
+use lru::LruCache;
 use serde::Serialize;
 
 use crate::theme::FluentTheme;
@@ -32,6 +34,8 @@ const LIST_ROW_HEIGHT: f32 = 26.0;
 const LARGE_ICON_ROW_HEIGHT: f32 = 128.0;
 const LARGE_ICON_COLUMNS: usize = 5;
 const THUMBNAIL_EDGE_PX: u32 = 96;
+const RENDER_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+const RENDER_THUMB_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 
 const RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -324,12 +328,17 @@ pub struct ContextMenuState {
     pub target_index: Option<usize>,
 }
 
-/// Shared icon and thumbnail caches paired with converted GPU-ready `RenderImage` maps.
+type RenderIconLru = Rc<RefCell<LruCache<(ExtId, bool), Arc<RenderImage>>>>;
+type RenderThumbLru = Rc<RefCell<LruCache<(PathBuf, u32), Arc<RenderImage>>>>;
+
+/// Shared icon and thumbnail caches paired with bounded GPU-ready `RenderImage` LRU maps.
 pub struct FileListRenderCaches {
     icon_cache: Arc<IconCache>,
     thumbnail_cache: Arc<ThumbnailCache>,
-    render_icons: HashMap<(ExtId, bool), Arc<RenderImage>>,
-    render_thumbs: HashMap<(PathBuf, u32), Arc<RenderImage>>,
+    render_icons: RenderIconLru,
+    render_thumbs: RenderThumbLru,
+    failed_icons: HashSet<(ExtId, bool)>,
+    failed_thumbs: HashSet<(PathBuf, u32)>,
     pending_icons: HashSet<(ExtId, bool)>,
     pending_thumbs: HashSet<(PathBuf, u32)>,
 }
@@ -341,11 +350,19 @@ impl FileListRenderCaches {
         Self {
             icon_cache,
             thumbnail_cache,
-            render_icons: HashMap::new(),
-            render_thumbs: HashMap::new(),
+            render_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
+            render_thumbs: Rc::new(RefCell::new(LruCache::new(RENDER_THUMB_CACHE_CAP))),
+            failed_icons: HashSet::new(),
+            failed_thumbs: HashSet::new(),
             pending_icons: HashSet::new(),
             pending_thumbs: HashSet::new(),
         }
+    }
+
+    /// Clears negative-cache entries so a manual directory refresh can retry failed loads.
+    pub fn clear_failed(&mut self) {
+        self.failed_icons.clear();
+        self.failed_thumbs.clear();
     }
 }
 
@@ -456,7 +473,12 @@ impl FileListState {
         }
     }
 
-    /// Requests an icon in the background if not already cached or pending.
+    /// Clears negative-cached icon and thumbnail misses on directory refresh.
+    pub fn clear_failed_caches(&mut self) {
+        self.caches.clear_failed();
+    }
+
+    /// Requests an icon in the background if not already cached, negative-cached, or pending.
     pub fn ensure_icon_requested(
         &mut self,
         ext_id: ExtId,
@@ -466,7 +488,10 @@ impl FileListState {
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
         let key = (ext_id, is_dir);
-        if self.caches.render_icons.contains_key(&key) || !self.caches.pending_icons.insert(key) {
+        if self.caches.render_icons.borrow().contains(&key)
+            || self.caches.failed_icons.contains(&key)
+            || !self.caches.pending_icons.insert(key)
+        {
             return;
         }
         let icon_cache = Arc::clone(&self.caches.icon_cache);
@@ -484,15 +509,21 @@ impl FileListState {
                 if let Ok(rgba) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list.caches.render_icons.insert(key, render_img);
+                    win.file_list
+                        .caches
+                        .render_icons
+                        .borrow_mut()
+                        .put(key, render_img);
                     cx.notify();
+                } else {
+                    win.file_list.caches.failed_icons.insert(key);
                 }
             });
         })
         .detach();
     }
 
-    /// Requests a thumbnail in the background if not already cached or pending.
+    /// Requests a thumbnail in the background if not already cached, negative-cached, or pending.
     ///
     /// Cloud-only placeholders (`EntryFlags::CLOUD_PLACEHOLDER`) are passed through to
     /// [`ThumbnailCache::get_or_load`], which enforces `SIIGBF_INCACHEONLY` so offline files are
@@ -505,7 +536,8 @@ impl FileListState {
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
         let key = (path.clone(), THUMBNAIL_EDGE_PX);
-        if self.caches.render_thumbs.contains_key(&key)
+        if self.caches.render_thumbs.borrow().contains(&key)
+            || self.caches.failed_thumbs.contains(&key)
             || !self.caches.pending_thumbs.insert(key.clone())
         {
             return;
@@ -524,8 +556,14 @@ impl FileListState {
                 if let Ok(Some(rgba)) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list.caches.render_thumbs.insert(key, render_img);
+                    win.file_list
+                        .caches
+                        .render_thumbs
+                        .borrow_mut()
+                        .put(key, render_img);
                     cx.notify();
+                } else {
+                    win.file_list.caches.failed_thumbs.insert(key);
                 }
             });
         })
@@ -543,12 +581,17 @@ pub struct FileListRenderProps<'a> {
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
     pub is_loading: bool,
+    pub load_error: Option<&'a str>,
     pub theme: FluentTheme,
     pub locale: Locale,
 }
 
 /// Renders the virtualized [`FileListState`] (`Details`, `List`, or `LargeIcons`) plus any
 /// floating GPUI context menu overlay.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Renders virtualized file list container with drag/drop and empty/error states"
+)]
 pub fn render_file_list(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
@@ -569,7 +612,7 @@ pub fn render_file_list(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(rgb(props.theme.surface))
+        .bg(props.theme.surface_translucent())
         .key_context("FileList")
         .track_focus(&state.focus_handle)
         .on_mouse_down(
@@ -605,7 +648,19 @@ pub fn render_file_list(
     }
 
     if props.entries.is_empty() && !props.is_loading {
-        container = container.child(
+        let empty_or_err = if let Some(err) = props.load_error {
+            div()
+                .id("file-list-error")
+                .flex_1()
+                .size_full()
+                .px(px(24.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgb(0x00E8_5D5D))
+                .child(err.to_owned())
+        } else {
             div()
                 .id("file-list-empty")
                 .flex_1()
@@ -615,8 +670,9 @@ pub fn render_file_list(
                 .justify_center()
                 .text_sm()
                 .text_color(rgb(props.theme.text_muted))
-                .child(tr(props.locale, TextKey::EmptyFolder)),
-        );
+                .child(tr(props.locale, TextKey::EmptyFolder))
+        };
+        container = container.child(empty_or_err);
     } else {
         match props.view_mode {
             ViewMode::Details => {
@@ -707,7 +763,7 @@ fn render_details_header(
         .items_center()
         .border_b_1()
         .border_color(rgb(theme.border))
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .child(header_cell(
             SortColumn::Name,
             TextKey::ColumnName,
@@ -753,11 +809,7 @@ fn render_uniform_rows(
     let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
 
-    // Snapshot already-decoded icons so the uniform_list closure only clones cheap Arcs.
-    let mut icon_snapshot: HashMap<(ExtId, bool), Arc<RenderImage>> = HashMap::new();
-    for (&k, v) in &state.caches.render_icons {
-        icon_snapshot.insert(k, Arc::clone(v));
-    }
+    let render_icons = Rc::clone(&state.caches.render_icons);
 
     uniform_list(
         "file-list-rows",
@@ -771,7 +823,8 @@ fn render_uniform_rows(
                 let is_selected = selected_set.contains(&idx);
                 let is_renaming = renaming_index == Some(idx);
                 let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
-                let icon = icon_snapshot
+                let icon = render_icons
+                    .borrow_mut()
                     .get(&(entry.ext_id, entry.flags.is_dir()))
                     .cloned();
                 if icon.is_none() {
@@ -895,51 +948,55 @@ fn render_row_item(
         .items_center()
         .gap(px(8.0))
         .cursor_pointer()
-        .bg(rgb(if is_selected {
-            theme.accent
+        .bg(if is_selected {
+            theme.selection_bg()
         } else {
-            theme.surface
-        }))
+            theme.surface_translucent()
+        })
         .hover(|s| {
             if is_selected {
                 s
             } else {
-                s.bg(rgb(theme.background))
+                s.bg(theme.hover_bg())
             }
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            move |event: &MouseDownEvent, window, cx| {
-                if event.click_count >= 2 {
-                    pending_drag.set(None);
-                    (cb_left.on_open_index)(idx, window, cx);
-                } else {
-                    pending_drag.set(Some((idx, event.position)));
-                    (cb_left.on_select)(
-                        idx,
-                        event.modifiers.control,
+        });
+
+    if !is_renaming {
+        row = row
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    if event.click_count >= 2 {
+                        pending_drag.set(None);
+                        (cb_left.on_open_index)(idx, window, cx);
+                    } else {
+                        pending_drag.set(Some((idx, event.position)));
+                        (cb_left.on_select)(
+                            idx,
+                            event.modifiers.control,
+                            event.modifiers.shift,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    (cb_right.on_open_context_menu)(
+                        Some(idx),
+                        event.position,
                         event.modifiers.shift,
                         window,
                         cx,
                     );
-                }
-            },
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            move |event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                (cb_right.on_open_context_menu)(
-                    Some(idx),
-                    event.position,
-                    event.modifiers.shift,
-                    window,
-                    cx,
-                );
-            },
-        )
-        .child(icon_el)
-        .child(name_el);
+                },
+            );
+    }
+
+    row = row.child(icon_el).child(name_el);
 
     if !compact_list {
         let modified_text = format_modified_ns(entry.modified_ns);
@@ -1006,19 +1063,14 @@ fn render_uniform_grid(
     let locale = props.locale;
     let renaming_index = state.renaming_index;
     let rename_input = state.rename_input.clone();
+    let rename_error = state.rename_error;
     let selected_set = selected_set.clone();
     let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
     let row_count = entries.len().div_ceil(LARGE_ICON_COLUMNS);
 
-    let mut icon_snapshot: HashMap<(ExtId, bool), Arc<RenderImage>> = HashMap::new();
-    for (&k, v) in &state.caches.render_icons {
-        icon_snapshot.insert(k, Arc::clone(v));
-    }
-    let mut thumb_snapshot: HashMap<(PathBuf, u32), Arc<RenderImage>> = HashMap::new();
-    for (k, v) in &state.caches.render_thumbs {
-        thumb_snapshot.insert(k.clone(), Arc::clone(v));
-    }
+    let render_icons = Rc::clone(&state.caches.render_icons);
+    let render_thumbs = Rc::clone(&state.caches.render_thumbs);
 
     uniform_list("file-list-grid", row_count, move |range, _window, cx| {
         let mut grid_rows = Vec::with_capacity(range.len());
@@ -1047,7 +1099,9 @@ fn render_uniform_grid(
                     && let Location::Fs(dir) = &location
                 {
                     let full_path = dir.join(entry.name.as_str());
-                    if let Some(thumb) = thumb_snapshot.get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
+                    if let Some(thumb) = render_thumbs
+                        .borrow_mut()
+                        .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
                     {
                         visual = Some(Arc::clone(thumb));
                     } else {
@@ -1055,7 +1109,8 @@ fn render_uniform_grid(
                     }
                 }
                 if visual.is_none() {
-                    visual = icon_snapshot
+                    visual = render_icons
+                        .borrow_mut()
                         .get(&(entry.ext_id, entry.flags.is_dir()))
                         .cloned();
                     if visual.is_none() {
@@ -1070,6 +1125,7 @@ fn render_uniform_grid(
                     is_selected,
                     is_renaming,
                     &rename_input,
+                    rename_error,
                     theme,
                     locale,
                     &pending_drag,
@@ -1088,7 +1144,8 @@ fn render_uniform_grid(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Grid tile rendering takes item metadata and callbacks"
+    clippy::too_many_lines,
+    reason = "Grid tile rendering takes item metadata, inline rename state, and callbacks"
 )]
 fn render_grid_tile(
     idx: usize,
@@ -1097,8 +1154,9 @@ fn render_grid_tile(
     is_selected: bool,
     is_renaming: bool,
     rename_input: &Entity<InputState>,
+    rename_error: Option<TextKey>,
     theme: FluentTheme,
-    _locale: Locale,
+    locale: Locale,
     pending_drag: &PendingDragCell,
     cb: &Rc<FileListCallbacks>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
@@ -1125,10 +1183,22 @@ fn render_grid_tile(
     };
 
     let label_el = if is_renaming {
-        div()
+        let mut edit_box = div()
             .w_full()
-            .child(Input::new(rename_input).cleanable(false))
-            .into_any_element()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(Input::new(rename_input).cleanable(false));
+        if let Some(err_key) = rename_error {
+            edit_box = edit_box.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x00E8_5D5D))
+                    .truncate()
+                    .child(tr(locale, err_key)),
+            );
+        }
+        edit_box.into_any_element()
     } else {
         div()
             .w_full()
@@ -1140,7 +1210,7 @@ fn render_grid_tile(
             .into_any_element()
     };
 
-    div()
+    let mut tile = div()
         .id(("file-tile", idx))
         .w(px(116.0))
         .h(px(112.0))
@@ -1152,51 +1222,55 @@ fn render_grid_tile(
         .gap(px(6.0))
         .rounded(px(6.0))
         .cursor_pointer()
-        .bg(rgb(if is_selected {
-            theme.accent
+        .bg(if is_selected {
+            theme.selection_bg()
         } else {
-            theme.surface
-        }))
+            theme.surface_translucent()
+        })
         .hover(|s| {
             if is_selected {
                 s
             } else {
-                s.bg(rgb(theme.background))
+                s.bg(theme.hover_bg())
             }
-        })
-        .on_mouse_down(
-            MouseButton::Left,
-            move |event: &MouseDownEvent, window, cx| {
-                if event.click_count >= 2 {
-                    pending_drag.set(None);
-                    (cb_left.on_open_index)(idx, window, cx);
-                } else {
-                    pending_drag.set(Some((idx, event.position)));
-                    (cb_left.on_select)(
-                        idx,
-                        event.modifiers.control,
+        });
+
+    if !is_renaming {
+        tile = tile
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    if event.click_count >= 2 {
+                        pending_drag.set(None);
+                        (cb_left.on_open_index)(idx, window, cx);
+                    } else {
+                        pending_drag.set(Some((idx, event.position)));
+                        (cb_left.on_select)(
+                            idx,
+                            event.modifiers.control,
+                            event.modifiers.shift,
+                            window,
+                            cx,
+                        );
+                    }
+                },
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    (cb_right.on_open_context_menu)(
+                        Some(idx),
+                        event.position,
                         event.modifiers.shift,
                         window,
                         cx,
                     );
-                }
-            },
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            move |event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                (cb_right.on_open_context_menu)(
-                    Some(idx),
-                    event.position,
-                    event.modifiers.shift,
-                    window,
-                    cx,
-                );
-            },
-        )
-        .child(preview_el)
-        .child(label_el)
+                },
+            );
+    }
+
+    tile.child(preview_el).child(label_el)
 }
 
 /// Renders the floating GPUI context menu overlay when [`FileListState::context_menu`] is open.
@@ -1238,7 +1312,7 @@ pub fn render_context_menu_overlay(
         if enabled {
             row = row
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(theme.accent)))
+                .hover(|s| s.bg(theme.selection_bg()))
                 .on_click(move |_, window, cx| {
                     on_act(action, window, cx);
                 });

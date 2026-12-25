@@ -12,8 +12,8 @@ use explorer_fs::{ExtInterner, FileEntry, RgbaImage, ThumbnailCache, list_zip_di
 use gpui_kit::base::StyledExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, ImageSource, IntoElement, ParentElement, RenderImage, Styled, div, img,
-    px, rgb,
+    AnyElement, Context, ImageSource, InteractiveElement, IntoElement, ParentElement, RenderImage,
+    StatefulInteractiveElement, Styled, div, img, px, rgb,
 };
 
 use crate::file_list::rgba_to_render_image;
@@ -402,7 +402,7 @@ pub fn render_preview_drawer(
         .flex_shrink_0()
         .flex()
         .flex_col()
-        .bg(rgb(theme.background))
+        .bg(theme.bg_chrome())
         .border_l_1()
         .border_color(rgb(theme.border))
         .overflow_hidden()
@@ -468,12 +468,13 @@ fn render_text_preview(
     locale: Locale,
 ) -> AnyElement {
     let mut col = div()
+        .id("preview-text-col")
         .flex_1()
         .p(px(12.0))
         .flex()
         .flex_col()
         .gap(px(8.0))
-        .overflow_hidden();
+        .overflow_y_scroll();
     if truncated {
         col = col.child(
             div()
@@ -490,11 +491,13 @@ fn render_text_preview(
     }
     let text_body = if content.is_empty() {
         div()
+            .id("preview-text-empty")
             .text_xs()
             .text_color(rgb(theme.text_muted))
             .child(tr(locale, TextKey::PreviewEmptyFile))
     } else {
         div()
+            .id("preview-text-body")
             .flex_1()
             .p(px(10.0))
             .rounded(px(6.0))
@@ -503,7 +506,7 @@ fn render_text_preview(
             .border_color(rgb(theme.border))
             .text_xs()
             .text_color(rgb(theme.text_primary))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .child(content.to_owned())
     };
     col.child(text_body).into_any_element()

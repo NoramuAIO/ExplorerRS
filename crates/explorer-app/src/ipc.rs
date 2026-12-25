@@ -409,9 +409,10 @@ fn read_exact_pipe(
         };
         if let Err(err) = res {
             if err.code() == ERROR_IO_PENDING.to_hresult() {
+                const IPC_READ_TIMEOUT_MS: u32 = 2_000;
                 let handles = [io_event, shutdown_event];
                 // SAFETY: `handles` contains two valid Win32 event handles.
-                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, IPC_READ_TIMEOUT_MS) };
                 if wait == WAIT_OBJECT_0 {
                     // SAFETY: `handle` and `overlapped` are valid and `io_event` is signaled.
                     unsafe {
@@ -426,6 +427,9 @@ fn read_exact_pipe(
                     let _ = unsafe {
                         GetOverlappedResult(handle, &raw const overlapped, &raw mut ignored, true)
                     };
+                    if wait == windows::Win32::Foundation::WAIT_TIMEOUT {
+                        bail!("named pipe read timed out after {IPC_READ_TIMEOUT_MS}ms");
+                    }
                     bail!("named pipe read cancelled due to shutdown");
                 }
             } else {

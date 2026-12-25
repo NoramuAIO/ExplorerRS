@@ -50,7 +50,6 @@ struct SubtreeIndex {
     last_used: Instant,
     string_arena: String,
     records: Vec<CompactRecord>,
-    trigrams: HashMap<[u8; 3], Vec<u32>>,
     approx_bytes: usize,
 }
 
@@ -66,35 +65,28 @@ struct RecordInput<'a> {
 
 impl SubtreeIndex {
     fn new(root: PathBuf) -> Self {
+        let approx_bytes = size_of::<Self>() + root.as_os_str().len();
         Self {
             root,
             last_used: Instant::now(),
             string_arena: String::new(),
             records: Vec::new(),
-            trigrams: HashMap::new(),
-            approx_bytes: 0,
+            approx_bytes,
         }
     }
 
     fn recalculate_bytes(&mut self) -> usize {
-        let trigram_entries_bytes: usize = self
-            .trigrams
-            .values()
-            .map(|postings| postings.capacity() * size_of::<u32>())
-            .sum();
-        let trigram_table_bytes =
-            self.trigrams.capacity() * (size_of::<[u8; 3]>() + size_of::<Vec<u32>>() + 8);
-
         self.approx_bytes = size_of::<Self>()
             + self.root.as_os_str().len()
             + self.string_arena.capacity()
-            + self.records.capacity() * size_of::<CompactRecord>()
-            + trigram_table_bytes
-            + trigram_entries_bytes;
+            + self.records.capacity() * size_of::<CompactRecord>();
         self.approx_bytes
     }
 
     fn push_record(&mut self, input: &RecordInput<'_>) -> Option<u32> {
+        let prev_arena_cap = self.string_arena.capacity();
+        let prev_records_cap = self.records.capacity();
+
         let rel_path_off = u32::try_from(self.string_arena.len()).ok()?;
         let rel_path_len = u16::try_from(input.rel_path.len()).ok()?;
         self.string_arena.push_str(input.rel_path);
@@ -120,16 +112,16 @@ impl SubtreeIndex {
             modified_ns: input.modified_ns,
         });
 
-        let folded_bytes = input.folded_name.as_bytes();
-        for win in folded_bytes.windows(3) {
-            let key = [win[0], win[1], win[2]];
-            let postings = self.trigrams.entry(key).or_default();
-            if postings.last().copied() != Some(idx) {
-                postings.push(idx);
-            }
-        }
-
-        let _ = self.recalculate_bytes();
+        let arena_delta = self.string_arena.capacity().saturating_sub(prev_arena_cap);
+        let records_delta = self
+            .records
+            .capacity()
+            .saturating_sub(prev_records_cap)
+            .saturating_mul(size_of::<CompactRecord>());
+        self.approx_bytes = self
+            .approx_bytes
+            .saturating_add(arena_delta)
+            .saturating_add(records_delta);
         Some(idx)
     }
 
@@ -811,21 +803,38 @@ fn apply_watch_event(
             }
 
             let _ = subtree.recalculate_bytes();
-            let total: usize = guard.iter().map(|s| s.approx_bytes).sum();
-            if total > max_bytes {
-                guard.retain(|s| s.root != root);
-            }
+            enforce_budget_evicting_lru_except(&mut guard, max_bytes, &root);
         }
         WatchEvent::RescanRequired { root } => {
             if let Ok(Some(fresh)) = build_subtree_index(&root, interner, max_bytes) {
                 let mut guard = subtrees.write();
                 guard.retain(|s| s.root != root);
-                let total: usize = guard.iter().map(|s| s.approx_bytes).sum();
-                if total.saturating_add(fresh.approx_bytes) <= max_bytes {
-                    guard.push(fresh);
-                }
+                guard.push(fresh);
+                enforce_budget_evicting_lru_except(&mut guard, max_bytes, &root);
             }
         }
+    }
+}
+
+fn enforce_budget_evicting_lru_except(
+    subtrees: &mut Vec<SubtreeIndex>,
+    max_bytes: usize,
+    keep_root: &Path,
+) {
+    let mut total: usize = subtrees.iter().map(|s| s.approx_bytes).sum();
+    while total > max_bytes {
+        let Some((oldest_idx, _)) = subtrees
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.root != keep_root)
+            .min_by_key(|(_, s)| s.last_used)
+        else {
+            // No other subtrees left to evict; the active root itself exceeds `max_bytes`.
+            subtrees.retain(|s| s.root != keep_root);
+            break;
+        };
+        let removed = subtrees.swap_remove(oldest_idx);
+        total = total.saturating_sub(removed.approx_bytes);
     }
 }
 
@@ -902,5 +911,59 @@ mod tests {
         let interner = Arc::new(ExtInterner::new());
         let index = HotMemoryIndexBackend::new(interner, DEFAULT_HOT_INDEX_MAX_BYTES);
         assert!(!index.evict_lru_subtree());
+    }
+
+    #[test]
+    fn watch_event_evicts_lru_other_subtree_before_dropping_active_root() {
+        let Ok(dir_old) = tempfile::tempdir() else {
+            panic!("tempdir old");
+        };
+        let Ok(dir_active) = tempfile::tempdir() else {
+            panic!("tempdir active");
+        };
+
+        for i in 0..40 {
+            assert!(
+                std::fs::write(dir_old.path().join(format!("old_{i:02}.txt")), b"x").is_ok(),
+                "write old"
+            );
+            assert!(
+                std::fs::write(dir_active.path().join(format!("act_{i:02}.txt")), b"x").is_ok(),
+                "write active"
+            );
+        }
+
+        let interner = Arc::new(ExtInterner::new());
+        let index = HotMemoryIndexBackend::new(interner.clone(), 16 * 1024);
+        assert!(index.index_root(dir_old.path()).is_ok());
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(index.index_root(dir_active.path()).is_ok());
+
+        // Create extra files in `dir_active` and trigger `RescanRequired` so total > 16 KB.
+        for i in 40..120 {
+            assert!(
+                std::fs::write(
+                    dir_active
+                        .path()
+                        .join(format!("act_extra_long_filename_{i:03}.txt")),
+                    b"x"
+                )
+                .is_ok(),
+                "write extra"
+            );
+        }
+
+        apply_watch_event(
+            &index.subtrees,
+            &interner,
+            16 * 1024,
+            WatchEvent::RescanRequired {
+                root: dir_active.path().to_path_buf(),
+            },
+        );
+
+        assert!(index.estimated_bytes() <= 16 * 1024);
+        assert!(!index.supports_scope(dir_old.path()));
+        assert!(index.supports_scope(dir_active.path()));
     }
 }

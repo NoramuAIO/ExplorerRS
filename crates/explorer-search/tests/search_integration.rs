@@ -143,10 +143,10 @@ fn enforces_byte_budget_by_evicting_oldest_subtree() {
     let root_c = tempdir().expect("tempdir c");
 
     for (tag, dir) in [("alpha", &root_a), ("bravo", &root_b), ("charlie", &root_c)] {
-        for i in 0..45 {
+        for i in 0..250 {
             fs::write(
                 dir.path()
-                    .join(format!("{tag}_{i:02}_x{i:02}_budget_entry.txt")),
+                    .join(format!("{tag}_{i:03}_x{i:03}_budget_entry_longname.txt")),
                 b"payload",
             )
             .expect("write file");
@@ -158,17 +158,17 @@ fn enforces_byte_budget_by_evicting_oldest_subtree() {
     let index = HotMemoryIndexBackend::new(interner, cap_bytes);
 
     let count_a = index.index_root(root_a.path()).expect("index a");
-    assert_eq!(count_a, 45);
+    assert_eq!(count_a, 250);
     assert!(index.estimated_bytes() <= cap_bytes);
 
     std::thread::sleep(Duration::from_millis(5));
     let count_b = index.index_root(root_b.path()).expect("index b");
-    assert_eq!(count_b, 45);
+    assert_eq!(count_b, 250);
     assert!(index.estimated_bytes() <= cap_bytes);
 
     std::thread::sleep(Duration::from_millis(5));
     let count_c = index.index_root(root_c.path()).expect("index c");
-    assert_eq!(count_c, 45);
+    assert_eq!(count_c, 250);
     assert!(
         index.estimated_bytes() <= cap_bytes,
         "estimated_bytes {} exceeded cap {}",

@@ -12,6 +12,14 @@ pub enum AiError {
     /// A proposed AI organization plan failed safety or structural validation.
     #[error("invalid organization plan: {0}")]
     Validation(#[from] PlanValidationError),
+
+    /// Filesystem enumeration error from `explorer-fs`.
+    #[error("filesystem enumeration error: {0}")]
+    Fs(#[from] explorer_fs::FsError),
+
+    /// The operation was cancelled via the cancellation flag.
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 /// Validation errors for AI-proposed folder organization plans.

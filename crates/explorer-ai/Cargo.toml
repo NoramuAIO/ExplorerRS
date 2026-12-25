@@ -10,7 +10,11 @@ crossbeam-channel = { workspace = true }
 explorer-fs = { path = "../explorer-fs" }
 kamadak-exif = { workspace = true }
 lopdf = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
+time = { workspace = true }
+uuid = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]

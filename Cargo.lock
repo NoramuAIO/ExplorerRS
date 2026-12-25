@@ -1760,8 +1760,12 @@ dependencies = [
  "kamadak-exif",
  "lopdf",
  "rstest",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+ "time",
+ "uuid",
  "zip",
 ]
 

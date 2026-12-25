@@ -4,6 +4,7 @@ use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use compact_str::{CompactString, format_compact};
 use explorer_core::{Locale, TextKey, format_bytes, tr};
@@ -59,6 +60,7 @@ pub enum PreviewPayload {
 /// Generation-keyed preview state owned by [`ExplorerWindow`].
 pub struct PreviewState {
     generation: u64,
+    latest_gen: Arc<AtomicU64>,
     selected_path: Option<PathBuf>,
     selected_name: CompactString,
     is_loading: bool,
@@ -69,9 +71,10 @@ pub struct PreviewState {
 impl PreviewState {
     /// Creates an empty [`PreviewState`].
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             generation: 0,
+            latest_gen: Arc::new(AtomicU64::new(0)),
             selected_path: None,
             selected_name: CompactString::const_new(""),
             is_loading: false,
@@ -80,9 +83,15 @@ impl PreviewState {
         }
     }
 
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.latest_gen.store(self.generation, Ordering::Release);
+        self.generation
+    }
+
     /// Clears the preview and invalidates any in-flight background load.
     pub fn clear(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_generation();
         self.selected_path = None;
         self.selected_name.clear();
         self.is_loading = false;
@@ -92,7 +101,7 @@ impl PreviewState {
 
     /// Sets a metadata-only summary card without performing filesystem I/O (used for archive entries).
     pub fn set_summary_only(&mut self, virtual_path: PathBuf, entry: &FileEntry) {
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_generation();
         self.selected_path = Some(virtual_path);
         self.selected_name.clone_from(&entry.name);
         self.is_loading = false;
@@ -115,8 +124,8 @@ impl PreviewState {
             return;
         }
 
-        self.generation = self.generation.wrapping_add(1);
-        let generation = self.generation;
+        let generation = self.bump_generation();
+        let latest_gen = Arc::clone(&self.latest_gen);
         self.selected_path = Some(path.clone());
         self.selected_name.clone_from(&entry.name);
         self.rendered_image = None;
@@ -137,16 +146,22 @@ impl PreviewState {
             let payload = cx
                 .background_executor()
                 .spawn(async move {
-                    load_preview_with_cache(
+                    if latest_gen.load(Ordering::Acquire) != generation {
+                        return None;
+                    }
+                    Some(load_preview_with_cache(
                         &path,
                         &entry,
                         DEFAULT_MAX_TEXT_BYTES,
                         Some(&thumbnail_cache),
-                    )
+                    ))
                 })
                 .await;
 
             let _ = weak.update(cx, |win, cx| {
+                let Some(payload) = payload else {
+                    return;
+                };
                 if win.preview.generation != generation {
                     return;
                 }

@@ -681,7 +681,6 @@ impl ExplorerWindow {
     }
 
     fn start_directory_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.sync_preview(cx);
         let (location, generation, sort_col, sort_dir, include_hidden) = {
             let state = self.app_state.borrow();
             let include_hidden = state.settings().show_hidden;
@@ -700,6 +699,7 @@ impl ExplorerWindow {
         self.scan_gen.store(generation, Ordering::Release);
         self.entries = Arc::new(Vec::new());
         self.watcher = None;
+        self.sync_preview(cx);
 
         match location {
             Location::ThisPc => {
@@ -744,6 +744,7 @@ impl ExplorerWindow {
                             tracing::warn!(?err, "failed to list zip directory");
                         }
                         view.is_loading = false;
+                        view.sync_preview(cx);
                         cx.notify();
                     });
                     let _ = scan_gen;
@@ -854,6 +855,7 @@ impl ExplorerWindow {
                             if saw_final || disconnected {
                                 sort_entries(entries, sort_col, sort_dir, true, &view.interner);
                                 view.is_loading = false;
+                                view.sync_preview(cx);
                             }
                             cx.notify();
                         })

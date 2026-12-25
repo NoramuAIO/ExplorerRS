@@ -1643,6 +1643,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "serde_json",
+ "tempfile",
  "tracing",
  "windows 0.101.0",
 ]

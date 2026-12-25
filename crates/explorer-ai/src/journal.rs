@@ -414,15 +414,32 @@ fn append_entry(file: &mut File, entry: &JournalEntry) -> Result<(), AiError> {
 fn read_journal_entries(path: &Path) -> Result<Vec<JournalEntry>, AiError> {
     let file = File::open(path)?;
     let reader = BufReader::new(file);
-    let mut entries = Vec::new();
+    let mut non_empty_lines = Vec::new();
 
     for line_res in reader.lines() {
         let line = line_res?;
         let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+        if !trimmed.is_empty() {
+            non_empty_lines.push(trimmed.to_owned());
         }
-        entries.push(serde_json::from_str::<JournalEntry>(trimmed)?);
+    }
+
+    let total = non_empty_lines.len();
+    let mut entries = Vec::with_capacity(total);
+
+    for (idx, line) in non_empty_lines.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        match serde_json::from_str::<JournalEntry>(&line) {
+            Ok(entry) => entries.push(entry),
+            Err(err) if is_last => {
+                tracing::warn!(
+                    path = %path.display(),
+                    error = %err,
+                    "ignoring truncated trailing WAL journal line"
+                );
+            }
+            Err(err) => return Err(AiError::Json(err)),
+        }
     }
 
     Ok(entries)

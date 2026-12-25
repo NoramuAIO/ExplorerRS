@@ -10,8 +10,9 @@ use std::sync::atomic::AtomicBool;
 use compact_str::CompactString;
 use crossbeam_channel::unbounded;
 use explorer_ai::{
-    ApprovalSelection, AtomicUnitKind, ConflictResolution, Draft, JournalStore, OrganizationPlan,
-    PlanOp, PlanValidationError, SafetyPolicy, ScanSnapshot, ScannedItem, TransactionStatus,
+    AiError, ApprovalSelection, AtomicUnitKind, ConflictResolution, Draft, JournalStore,
+    OrganizationPlan, PlanOp, PlanValidationError, SafetyPolicy, ScanSnapshot, ScannedItem,
+    TransactionStatus,
 };
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -316,6 +317,147 @@ mod plan_validator {
 
         Ok(())
     }
+
+    #[test]
+    fn downgrades_move_and_rename_on_directory_to_move() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = test_tempdir()?;
+        let root = tmp.path();
+        let dir_src = root.join("IMG_0012");
+        fs::create_dir_all(&dir_src)?;
+
+        let snapshot = ScanSnapshot {
+            roots: vec![root.to_path_buf()],
+            items: vec![make_item(0, "IMG_0012", true, true)],
+            ..Default::default()
+        };
+        let policy = default_policy(root);
+
+        let plan = OrganizationPlan::<Draft>::new(vec![PlanOp::MoveAndRename {
+            src: dir_src,
+            dst: root.join("Archive").join("VacationPhotos"),
+            reason: "rename dir".to_owned(),
+        }]);
+        let validated = plan.validate(&snapshot, &policy)?;
+        match &validated.ops()[0] {
+            PlanOp::Move { dst, .. } => {
+                assert_eq!(dst.file_name().and_then(|n| n.to_str()), Some("IMG_0012"));
+            }
+            other => panic!("expected downgraded Move for directory, got {other:?}"),
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn renamed_target_dirs_enforces_safety_policy_and_resolves_collisions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = test_tempdir()?;
+        let root = tmp.path().join("workspace");
+        let repo = root.join("my-repo");
+        fs::create_dir_all(repo.join(".git"))?;
+        let file_a = root.join("a.txt");
+        let file_b = root.join("b.txt");
+        fs::write(&file_a, b"a")?;
+        fs::write(&file_b, b"b")?;
+
+        let snapshot = ScanSnapshot {
+            roots: vec![root.clone()],
+            items: vec![
+                ScannedItem {
+                    rel_path: CompactString::from("my-repo"),
+                    root_index: 0,
+                    is_dir: true,
+                    is_atomic_unit: true,
+                    atomic_kind: Some(AtomicUnitKind::GitRepo),
+                    is_cloud_placeholder: false,
+                    is_ambiguous: false,
+                    size: 0,
+                    modified_ns: 0,
+                    local_summary: None,
+                },
+                make_item(0, "a.txt", false, false),
+                make_item(0, "b.txt", false, false),
+            ],
+            ..Default::default()
+        };
+        let policy = default_policy(&root);
+
+        let old_dir = root.join("TargetA");
+        let plan = OrganizationPlan::<Draft>::new(vec![PlanOp::Move {
+            src: file_a.clone(),
+            dst: old_dir.join("a.txt"),
+            reason: "move".to_owned(),
+        }]);
+
+        // 1. Escape allowed_target_roots via `..` traversal
+        let validated_escape = plan.clone().validate(&snapshot, &policy)?;
+        let Err(escape_err) = validated_escape.approve(&ApprovalSelection {
+            enabled_op_ids: HashSet::from([0]),
+            renamed_target_dirs: HashMap::from([(
+                old_dir.clone(),
+                root.join("..").join("outside"),
+            )]),
+        }) else {
+            panic!("expected TargetOutsideAllowedRoots");
+        };
+        assert!(matches!(
+            escape_err,
+            AiError::Validation(PlanValidationError::TargetOutsideAllowedRoots(_))
+        ));
+
+        // 2. Remap into an atomic unit
+        let validated_atomic = plan.validate(&snapshot, &policy)?;
+        let Err(atomic_err) = validated_atomic.approve(&ApprovalSelection {
+            enabled_op_ids: HashSet::from([0]),
+            renamed_target_dirs: HashMap::from([(old_dir.clone(), repo.join("sub"))]),
+        }) else {
+            panic!("expected AtomicUnitViolation");
+        };
+        assert!(matches!(
+            atomic_err,
+            AiError::Validation(PlanValidationError::AtomicUnitViolation(_))
+        ));
+
+        // 3. Remap causes collision with existing file or another planned op -> auto-renamed
+        let target_b = root.join("TargetB");
+        fs::create_dir_all(&target_b)?;
+        let collision_plan = OrganizationPlan::<Draft>::new(vec![
+            PlanOp::Move {
+                src: file_a,
+                dst: old_dir.join("shared.txt"),
+                reason: "move a".to_owned(),
+            },
+            PlanOp::Move {
+                src: file_b,
+                dst: target_b.join("shared.txt"),
+                reason: "move b".to_owned(),
+            },
+        ]);
+        let validated_collision = collision_plan.validate(&snapshot, &policy)?;
+        let approved_collision = validated_collision.approve(&ApprovalSelection {
+            enabled_op_ids: HashSet::from([0, 1]),
+            renamed_target_dirs: HashMap::from([(old_dir, target_b)]),
+        })?;
+        match (&approved_collision.ops()[0], &approved_collision.ops()[1]) {
+            (PlanOp::Move { dst: dst0, .. }, PlanOp::Move { dst: dst1, .. }) => {
+                assert_eq!(
+                    dst0.file_name().and_then(|n| n.to_str()),
+                    Some("shared.txt")
+                );
+                assert_eq!(
+                    dst1.file_name().and_then(|n| n.to_str()),
+                    Some("shared (2).txt")
+                );
+            }
+            other => panic!("unexpected ops: {other:?}"),
+        }
+        assert!(matches!(
+            approved_collision.resolutions()[1],
+            ConflictResolution::AutoRenamed { .. }
+        ));
+
+        Ok(())
+    }
 }
 
 mod journal {
@@ -528,6 +670,50 @@ mod journal {
         assert_eq!(incomplete.len(), 1);
         assert_eq!(incomplete[0].tx_id, crash_id);
         assert_eq!(incomplete[0].status, TransactionStatus::InProgress);
+
+        Ok(())
+    }
+
+    #[test]
+    fn tolerates_truncated_trailing_line_and_rejects_corrupt_middle_line()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = test_tempdir()?;
+        let journal_dir = tmp.path().join("journals");
+        fs::create_dir_all(&journal_dir)?;
+
+        let store = JournalStore::new(journal_dir.clone(), 20);
+        let crash_id = Uuid::new_v4();
+        let crash_path = journal_dir.join(format!("{crash_id}.jsonl"));
+        let truncated_contents = format!(
+            "{{\"type\":\"Header\",\"tx_id\":\"{crash_id}\",\"created_at_ns\":1700000000000000000}}\n\
+             {{\"type\":\"Intent\",\"op_index\":0,\"src\":\"C:\\\\a.txt\",\"dst\":\"C:\\\\b.txt\"}}\n\
+             {{\"type\":\"Committed\",\"op_index\":0,\"src\":\"C:\\\\a.tx\n"
+        );
+        fs::write(&crash_path, truncated_contents)?;
+
+        let incomplete = store.find_incomplete_transactions()?;
+        assert_eq!(incomplete.len(), 1);
+        assert_eq!(incomplete[0].tx_id, crash_id);
+        assert_eq!(incomplete[0].status, TransactionStatus::InProgress);
+
+        let recent = store.list_recent()?;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].tx_id, crash_id);
+
+        // A corrupt non-final line must still return AiError::Json.
+        let corrupt_id = Uuid::new_v4();
+        let corrupt_path = journal_dir.join(format!("{corrupt_id}.jsonl"));
+        let corrupt_contents = format!(
+            "{{\"type\":\"Header\",\"tx_id\":\"{corrupt_id}\",\"created_at_ns\":1700000000000000001}}\n\
+             {{\"type\":\"Intent\",\"corrupt\n\
+             {{\"type\":\"Completed\",\"created_dirs\":0,\"committed_moves\":0,\"failed_ops\":0,\"cancelled\":false}}\n"
+        );
+        fs::write(&corrupt_path, corrupt_contents)?;
+
+        let Err(err) = store.list_recent() else {
+            panic!("corrupt non-final line must fail");
+        };
+        assert!(matches!(err, AiError::Json(_)), "unexpected error: {err:?}");
 
         Ok(())
     }

@@ -137,6 +137,12 @@ pub struct ExecutionReport {
     pub cancelled: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedContext {
+    allowed_target_roots: Vec<PathBuf>,
+    atomic_units: Vec<PathBuf>,
+}
+
 /// AI folder organization plan parameterized by its compile-time lifecycle state
 /// (`Draft` -> `Validated` -> `Approved`).
 ///
@@ -156,6 +162,7 @@ pub struct OrganizationPlan<State = Draft> {
     ops: Vec<PlanOp>,
     resolutions: Vec<ConflictResolution>,
     summary: String,
+    validated_ctx: Option<ValidatedContext>,
     _state: PhantomData<State>,
 }
 
@@ -187,6 +194,7 @@ impl OrganizationPlan<Draft> {
             ops,
             resolutions: Vec::new(),
             summary: String::new(),
+            validated_ctx: None,
             _state: PhantomData,
         }
     }
@@ -198,6 +206,7 @@ impl OrganizationPlan<Draft> {
             ops,
             resolutions: Vec::new(),
             summary: summary.into(),
+            validated_ctx: None,
             _state: PhantomData,
         }
     }
@@ -236,6 +245,10 @@ impl OrganizationPlan<Draft> {
             ops: validated_ops,
             resolutions,
             summary: self.summary,
+            validated_ctx: Some(ValidatedContext {
+                allowed_target_roots: ctx.allowed_target_roots,
+                atomic_units: ctx.atomic_units,
+            }),
             _state: PhantomData,
         })
     }
@@ -247,29 +260,48 @@ impl OrganizationPlan<Validated> {
     ///
     /// # Errors
     ///
-    /// Returns [`AiError::Validation`] if a user-remapped target directory targets a forbidden
-    /// system path or creates a circular move.
+    /// Returns [`AiError::Validation`] if a user-remapped target directory escapes
+    /// `allowed_target_roots`, targets a forbidden system path, secret file, or atomic unit,
+    /// or creates a circular move.
     pub fn approve(
         self,
         selection: &ApprovalSelection,
     ) -> Result<OrganizationPlan<Approved>, AiError> {
         let mut approved_ops = Vec::new();
         let mut approved_resolutions = Vec::new();
+        let mut reserved_targets = HashSet::new();
+
+        let normalized_remaps = normalize_remap_entries(&selection.renamed_target_dirs)?;
+        let has_remaps = !normalized_remaps.is_empty();
+        let ctx = self.validated_ctx.as_ref();
 
         for (idx, (op, resolution)) in self.ops.into_iter().zip(self.resolutions).enumerate() {
             if !selection.enabled_op_ids.contains(&idx) {
                 continue;
             }
 
-            let remapped = remap_op_target(op, &selection.renamed_target_dirs)?;
-            approved_ops.push(remapped);
-            approved_resolutions.push(resolution);
+            if !has_remaps {
+                approved_ops.push(op);
+                approved_resolutions.push(resolution);
+                continue;
+            }
+
+            let (remapped_op, remapped_resolution) = remap_op_target(
+                op,
+                resolution,
+                &normalized_remaps,
+                ctx,
+                &mut reserved_targets,
+            )?;
+            approved_ops.push(remapped_op);
+            approved_resolutions.push(remapped_resolution);
         }
 
         Ok(OrganizationPlan {
             ops: approved_ops,
             resolutions: approved_resolutions,
             summary: self.summary,
+            validated_ctx: None,
             _state: PhantomData,
         })
     }
@@ -466,7 +498,8 @@ impl<'a> ValidationContext<'a> {
         }
 
         let item = self.snapshot_items.get(&src_key).copied();
-        let effective_rename = if is_rename_op {
+        let is_dir = item.map_or_else(|| resolved_src.is_dir(), |snap_item| snap_item.is_dir);
+        let effective_rename = if is_rename_op && !is_dir {
             let is_ambiguous = item.map_or_else(
                 || {
                     resolved_src
@@ -605,71 +638,148 @@ impl<'a> ValidationContext<'a> {
     }
 }
 
+fn normalize_remap_entries(
+    renamed_target_dirs: &HashMap<PathBuf, PathBuf>,
+) -> Result<Vec<(PathBuf, PathBuf)>, AiError> {
+    let mut entries = Vec::with_capacity(renamed_target_dirs.len());
+    for (old_dir, new_dir) in renamed_target_dirs {
+        let resolved_old = resolve_with_canonical_ancestor(old_dir).map_err(AiError::Validation)?;
+        let resolved_new = resolve_with_canonical_ancestor(new_dir).map_err(AiError::Validation)?;
+        entries.push((resolved_old, resolved_new));
+    }
+    // Longest prefix first for deterministic nested directory remapping.
+    entries.sort_by_key(|a| std::cmp::Reverse(a.0.components().count()));
+    Ok(entries)
+}
+
 fn remap_op_target(
     op: PlanOp,
-    renamed_target_dirs: &HashMap<PathBuf, PathBuf>,
-) -> Result<PlanOp, AiError> {
-    if renamed_target_dirs.is_empty() {
-        return Ok(op);
-    }
-
+    original_resolution: ConflictResolution,
+    renamed_target_dirs: &[(PathBuf, PathBuf)],
+    ctx: Option<&ValidatedContext>,
+    reserved_targets: &mut HashSet<String>,
+) -> Result<(PlanOp, ConflictResolution), AiError> {
     match op {
         PlanOp::CreateDir { path } => {
-            let new_path = remap_path(&path, renamed_target_dirs);
-            if is_forbidden_system_path(&new_path) {
-                return Err(AiError::Validation(
-                    PlanValidationError::ForbiddenSystemPath(new_path.display().to_string()),
-                ));
-            }
-            Ok(PlanOp::CreateDir { path: new_path })
+            let (remapped, _) = remap_path(&path, renamed_target_dirs);
+            let resolved =
+                resolve_with_canonical_ancestor(&remapped).map_err(AiError::Validation)?;
+            validate_remapped_target(&resolved, &remapped, ctx)?;
+            Ok((PlanOp::CreateDir { path: resolved }, original_resolution))
         }
         PlanOp::Move { src, dst, reason } => {
-            let new_dst = remap_path(&dst, renamed_target_dirs);
-            validate_remapped_move(&src, &new_dst)?;
-            Ok(PlanOp::Move {
-                src,
-                dst: new_dst,
-                reason,
-            })
+            let (final_dst, resolution) = resolve_remapped_move_dst(
+                &src,
+                &dst,
+                original_resolution,
+                renamed_target_dirs,
+                ctx,
+                reserved_targets,
+            )?;
+            Ok((
+                PlanOp::Move {
+                    src,
+                    dst: final_dst,
+                    reason,
+                },
+                resolution,
+            ))
         }
         PlanOp::MoveAndRename { src, dst, reason } => {
-            let new_dst = remap_path(&dst, renamed_target_dirs);
-            validate_remapped_move(&src, &new_dst)?;
-            Ok(PlanOp::MoveAndRename {
-                src,
-                dst: new_dst,
-                reason,
-            })
+            let (final_dst, resolution) = resolve_remapped_move_dst(
+                &src,
+                &dst,
+                original_resolution,
+                renamed_target_dirs,
+                ctx,
+                reserved_targets,
+            )?;
+            Ok((
+                PlanOp::MoveAndRename {
+                    src,
+                    dst: final_dst,
+                    reason,
+                },
+                resolution,
+            ))
         }
     }
 }
 
-fn validate_remapped_move(src: &Path, dst: &Path) -> Result<(), AiError> {
-    if is_forbidden_system_path(dst) {
-        return Err(AiError::Validation(
-            PlanValidationError::ForbiddenSystemPath(dst.display().to_string()),
-        ));
-    }
-    if dst == src || dst.starts_with(src) {
+fn resolve_remapped_move_dst(
+    src: &Path,
+    dst: &Path,
+    original_resolution: ConflictResolution,
+    renamed_target_dirs: &[(PathBuf, PathBuf)],
+    ctx: Option<&ValidatedContext>,
+    reserved_targets: &mut HashSet<String>,
+) -> Result<(PathBuf, ConflictResolution), AiError> {
+    let (remapped, was_remapped) = remap_path(dst, renamed_target_dirs);
+    let resolved_dst = resolve_with_canonical_ancestor(&remapped).map_err(AiError::Validation)?;
+    validate_remapped_target(&resolved_dst, &remapped, ctx)?;
+
+    if resolved_dst == src || resolved_dst.starts_with(src) {
         return Err(AiError::Validation(PlanValidationError::CircularMove {
             src: src.to_path_buf(),
-            dst: dst.to_path_buf(),
+            dst: resolved_dst,
         }));
+    }
+
+    let (final_dst, new_resolution) = resolve_collision(reserved_targets, resolved_dst);
+    let final_resolution = if !was_remapped && new_resolution == ConflictResolution::None {
+        original_resolution
+    } else {
+        new_resolution
+    };
+    Ok((final_dst, final_resolution))
+}
+
+fn validate_remapped_target(
+    resolved_dst: &Path,
+    raw_dst: &Path,
+    ctx: Option<&ValidatedContext>,
+) -> Result<(), AiError> {
+    if is_forbidden_system_path(resolved_dst) {
+        return Err(AiError::Validation(
+            PlanValidationError::ForbiddenSystemPath(resolved_dst.display().to_string()),
+        ));
+    }
+    if is_secret_file(resolved_dst) {
+        return Err(AiError::Validation(
+            PlanValidationError::SecretFileViolation(resolved_dst.display().to_string()),
+        ));
+    }
+    if let Some(validated_ctx) = ctx {
+        if !is_under_any_root(resolved_dst, &validated_ctx.allowed_target_roots) {
+            return Err(AiError::Validation(
+                PlanValidationError::TargetOutsideAllowedRoots(raw_dst.display().to_string()),
+            ));
+        }
+        if validated_ctx
+            .atomic_units
+            .iter()
+            .any(|unit| resolved_dst.starts_with(unit))
+        {
+            return Err(AiError::Validation(
+                PlanValidationError::AtomicUnitViolation(resolved_dst.display().to_string()),
+            ));
+        }
     }
     Ok(())
 }
 
-fn remap_path(path: &Path, renamed_target_dirs: &HashMap<PathBuf, PathBuf>) -> PathBuf {
+fn remap_path(path: &Path, renamed_target_dirs: &[(PathBuf, PathBuf)]) -> (PathBuf, bool) {
     for (old_dir, new_dir) in renamed_target_dirs {
         if let Ok(rel) = path.strip_prefix(old_dir) {
-            return if rel.as_os_str().is_empty() {
+            let remapped = if rel.as_os_str().is_empty() {
                 new_dir.clone()
             } else {
                 new_dir.join(rel)
             };
+            return (remapped, true);
         }
     }
-    path.to_path_buf()
+    (path.to_path_buf(), false)
 }
 
 fn resolve_collision(

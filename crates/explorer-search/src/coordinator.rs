@@ -169,6 +169,13 @@ impl SearchCoordinator {
         }
     }
 
+    /// Cancels any currently active in-flight search without starting a new one.
+    pub fn cancel_active(&self) {
+        if let Some(active) = self.active_cancel.lock().take() {
+            active.store(true, Ordering::Release);
+        }
+    }
+
     /// Notifies the coordinator that the user navigated to `root`, lazily queuing it for
     /// background hot-index caching (or refreshing its LRU timestamp if already cached).
     pub fn notify_visited(&self, root: &Path) {
@@ -328,5 +335,54 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(coord.hot_index().estimated_bytes() > 0);
+    }
+
+    #[test]
+    fn cancel_active_sets_in_flight_handle_cancelled() {
+        struct BlockingBackend;
+
+        impl SearchBackend for BlockingBackend {
+            fn name(&self) -> &'static str {
+                "blocking"
+            }
+
+            fn supports_scope(&self, _root: &Path) -> bool {
+                true
+            }
+
+            fn search(
+                &self,
+                _query: &ParsedQuery,
+                _root: &Path,
+                cancel: &AtomicBool,
+                _sink: &Sender<SearchHit>,
+            ) -> Result<SearchStats, SearchError> {
+                while !cancel.load(Ordering::Acquire) {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Ok(SearchStats {
+                    cancelled: true,
+                    ..SearchStats::default()
+                })
+            }
+        }
+
+        let interner = Arc::new(ExtInterner::new());
+        let Ok(coord) = SearchCoordinator::new(interner, 1024 * 1024) else {
+            panic!("coordinator");
+        };
+        coord.register_priority_backend(Arc::new(BlockingBackend));
+
+        let (tx, _rx) = unbounded();
+        let handle = coord.start_search("anything", Path::new(r"C:\"), tx);
+        assert!(!handle.is_cancelled());
+
+        coord.cancel_active();
+        assert!(handle.is_cancelled());
+
+        let Ok(stats) = handle.wait() else {
+            panic!("wait");
+        };
+        assert!(stats.cancelled);
     }
 }

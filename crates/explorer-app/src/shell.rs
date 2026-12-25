@@ -2543,6 +2543,7 @@ impl ExplorerWindow {
         if let Some(cancel) = self.search_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
+        self.services.search_coordinator.cancel_active();
         self.search_active = false;
         self.search_loading = false;
         self.search_results.clear();
@@ -2625,6 +2626,7 @@ impl ExplorerWindow {
         if let Some(prev) = self.search_cancel.take() {
             prev.store(true, Ordering::Release);
         }
+        self.services.search_coordinator.cancel_active();
 
         if let Some(tab) = self
             .app_state
@@ -2660,6 +2662,11 @@ impl ExplorerWindow {
                         break;
                     }
                     let handle = coordinator.start_search(&query, &root, hit_tx.clone());
+                    if driver_cancel.load(Ordering::Acquire) {
+                        handle.cancel();
+                        let _ = handle.wait();
+                        break;
+                    }
                     let _ = handle.wait();
                 }
             })
@@ -2678,32 +2685,40 @@ impl ExplorerWindow {
                     && matches!(hit_rx.try_recv(), Err(CrossbeamTryRecvError::Disconnected));
 
                 if !batch.is_empty() || disconnected {
-                    let alive = this
-                        .update(cx, |view, cx| {
-                            if view.search_gen.load(Ordering::Acquire) != generation {
-                                return;
+                    let update_res = this.update(cx, |view, cx| {
+                        if view.search_gen.load(Ordering::Acquire) != generation {
+                            return true;
+                        }
+                        let mut changed = false;
+                        for hit in batch {
+                            if view.search_results.push_if_current(generation, hit) {
+                                changed = true;
                             }
-                            let mut changed = false;
-                            for hit in batch {
-                                if view.search_results.push_if_current(generation, hit) {
-                                    changed = true;
-                                }
-                            }
-                            if changed {
-                                view.search_results.sort_by_score_desc();
-                            }
-                            if disconnected {
-                                view.search_loading = false;
-                            }
-                            if changed || disconnected {
-                                cx.notify();
-                            }
-                        })
-                        .is_ok();
-                    if !alive || disconnected {
+                        }
+                        if changed {
+                            view.search_results.sort_by_score_desc();
+                        }
+                        if disconnected {
+                            view.search_loading = false;
+                        }
+                        if changed || disconnected {
+                            cx.notify();
+                        }
+                        false
+                    });
+                    let superseded = update_res.unwrap_or(true);
+                    if superseded || disconnected {
                         break;
                     }
                 } else {
+                    let superseded = this
+                        .update(cx, |view, _| {
+                            view.search_gen.load(Ordering::Acquire) != generation
+                        })
+                        .unwrap_or(true);
+                    if superseded {
+                        break;
+                    }
                     cx.background_executor()
                         .timer(Duration::from_millis(16))
                         .await;

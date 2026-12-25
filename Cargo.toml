@@ -6,6 +6,7 @@ members = [
     "crates/explorer-search",
     "crates/explorer-shell-helper",
     "crates/explorer-app",
+    "crates/explorer-ai",
     "xtask",
 ]
 
@@ -53,3 +54,9 @@ tracing = "0.1"
 rstest = "0.29"
 tempfile = "3.27"
 criterion = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+lopdf = "0.36"
+kamadak-exif = "0.6"
+insta = { version = "1", features = ["yaml"] }

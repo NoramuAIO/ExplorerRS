@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -286,12 +287,22 @@ fn build_system_instruction(req: &PlanRequest) -> String {
     out
 }
 
-fn build_http_client() -> Result<Client, AiError> {
-    Client::builder()
-        .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .timeout(HTTP_REQUEST_TIMEOUT)
-        .build()
-        .map_err(AiError::Http)
+static SHARED_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+
+fn shared_http_client() -> Result<Client, AiError> {
+    let cached = SHARED_HTTP_CLIENT.get_or_init(|| {
+        Client::builder()
+            .connect_timeout(HTTP_CONNECT_TIMEOUT)
+            .timeout(HTTP_REQUEST_TIMEOUT)
+            .build()
+            .map_err(|err| err.to_string())
+    });
+    match cached {
+        Ok(client) => Ok(client.clone()),
+        Err(msg) => Err(AiError::InvalidResponse(format!(
+            "failed to initialize shared HTTP client: {msg}"
+        ))),
+    }
 }
 
 fn strip_json_fences(raw: &str) -> &str {
@@ -330,7 +341,7 @@ impl OpenAiCompatProvider {
         if !config.is_local && api_key.as_deref().is_none_or(|k| k.trim().is_empty()) {
             return Err(AiError::MissingCredentials(config.id.to_string()));
         }
-        Ok(Self::with_client(config, api_key, build_http_client()?))
+        Ok(Self::with_client(config, api_key, shared_http_client()?))
     }
 
     /// Creates an [`OpenAiCompatProvider`] using a caller-supplied [`reqwest::Client`].
@@ -446,7 +457,7 @@ impl GeminiProvider {
         if api_key.trim().is_empty() {
             return Err(AiError::MissingCredentials(config.id.to_string()));
         }
-        Ok(Self::with_client(config, api_key, build_http_client()?))
+        Ok(Self::with_client(config, api_key, shared_http_client()?))
     }
 
     /// Creates a [`GeminiProvider`] using a caller-supplied [`reqwest::Client`].
@@ -568,7 +579,7 @@ impl ClaudeProvider {
         if api_key.trim().is_empty() {
             return Err(AiError::MissingCredentials(config.id.to_string()));
         }
-        Ok(Self::with_client(config, api_key, build_http_client()?))
+        Ok(Self::with_client(config, api_key, shared_http_client()?))
     }
 
     /// Creates a [`ClaudeProvider`] using a caller-supplied [`reqwest::Client`].

@@ -10,6 +10,7 @@ mod toolbar;
 mod win32_chrome;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -20,7 +21,7 @@ use explorer_fs::Location;
 use gpui_kit::{App, TaskExt};
 
 use crate::ipc::{InstanceRole, IpcCommand, acquire_or_forward, default_pipe_name};
-use crate::shell::open_explorer_window;
+use crate::shell::{WindowRegistry, open_explorer_window, spawn_ipc_listener};
 use crate::titlebar::register_keybindings;
 use crate::win32_chrome::query_process_memory_stats;
 
@@ -88,7 +89,12 @@ fn main() -> Result<()> {
 
         let initial_location = initial_path.map_or(Location::ThisPc, Location::Fs);
         let app_state = Rc::new(RefCell::new(AppState::new(settings)));
+        let registry: WindowRegistry = Rc::new(RefCell::new(HashMap::new()));
         let window_id = app_state.borrow_mut().open_window(initial_location);
+
+        if let Some(server) = ipc_server {
+            spawn_ipc_listener(server, Rc::clone(&app_state), Rc::clone(&registry), cx);
+        }
 
         if measure_idle_ram {
             cx.spawn(async move |cx| {
@@ -116,7 +122,7 @@ fn main() -> Result<()> {
             .detach();
         }
 
-        open_explorer_window(app_state, window_id, ipc_server, cx).detach_and_log_err(cx);
+        open_explorer_window(app_state, registry, window_id, cx).detach_and_log_err(cx);
     });
 
     Ok(())

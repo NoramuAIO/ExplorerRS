@@ -2,6 +2,7 @@
 //! status bar.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,8 +21,9 @@ use explorer_fs::{
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
-    Render, Styled, Subscription, Task, TaskExt, Window, WindowBackgroundAppearance, div, px, rgb,
+    AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
+    IntoElement, ParentElement, Render, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
+    WindowBackgroundAppearance, div, px, rgb,
 };
 
 use crate::ipc::{IpcCommand, IpcServer};
@@ -37,33 +39,108 @@ use crate::toolbar::{
 };
 use crate::win32_chrome::apply_mica_alt_to_window;
 
+/// Registry mapping open [`WindowId`]s to their GPUI window handle and weak view entity.
+pub type WindowRegistry =
+    Rc<RefCell<HashMap<WindowId, (AnyWindowHandle, WeakEntity<ExplorerWindow>)>>>;
+
 /// Opens a new top-level `ExplorerWindow` for `window_id` sharing `app_state`.
 pub fn open_explorer_window(
     app_state: Rc<RefCell<AppState>>,
+    registry: WindowRegistry,
     window_id: WindowId,
-    ipc_server: Option<IpcServer>,
     cx: &mut App,
-) -> Task<anyhow::Result<(gpui_kit::AnyWindowHandle, Entity<ExplorerWindow>)>> {
+) -> Task<anyhow::Result<(AnyWindowHandle, Entity<ExplorerWindow>)>> {
     let theme_pref = app_state.borrow().settings().theme;
     let active_theme = FluentTheme::for_preference(theme_pref);
     let mut options = gpui_kit::component::TitleBar::window_options();
     options.window_background = WindowBackgroundAppearance::MicaBackdrop;
 
-    let mut ipc_opt = ipc_server;
     gpui_kit::open_window(options, cx, move |window, cx| {
         if let Err(err) = apply_mica_alt_to_window(window, active_theme.dwm_dark) {
             tracing::debug!(?err, "failed to apply Mica Alt chrome");
         }
 
-        let server = ipc_opt.take();
-        cx.new(|cx| ExplorerWindow::new(window_id, app_state, server, window, cx))
+        let reg_for_view = Rc::clone(&registry);
+        let entity =
+            cx.new(|cx| ExplorerWindow::new(window_id, app_state, reg_for_view, window, cx));
+        registry
+            .borrow_mut()
+            .insert(window_id, (window.window_handle(), entity.downgrade()));
+        entity
     })
+}
+
+/// Spawns an application-scoped IPC listener independent of any individual window lifetime.
+pub fn spawn_ipc_listener(
+    server: IpcServer,
+    app_state: Rc<RefCell<AppState>>,
+    registry: WindowRegistry,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        loop {
+            match server.receiver().try_recv() {
+                Ok(cmd) => {
+                    cx.update(|cx| {
+                        dispatch_ipc_command(cmd, &app_state, &registry, cx);
+                    });
+                }
+                Err(TryRecvError::Empty) => {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
+                }
+                Err(TryRecvError::Disconnected) => break,
+            }
+        }
+    })
+    .detach();
+}
+
+fn dispatch_ipc_command(
+    cmd: IpcCommand,
+    app_state: &Rc<RefCell<AppState>>,
+    registry: &WindowRegistry,
+    cx: &mut App,
+) {
+    match cmd {
+        IpcCommand::OpenTab { path } => {
+            let loc = path.map_or(Location::ThisPc, Location::Fs);
+            let target_id = {
+                let state = app_state.borrow();
+                state
+                    .focused_window()
+                    .map(explorer_core::WindowState::id)
+                    .or_else(|| state.windows().first().map(explorer_core::WindowState::id))
+            };
+            let target_entry = target_id.and_then(|id| registry.borrow().get(&id).cloned());
+            if let Some((handle, weak_view)) = target_entry {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak_view.update(cx, |view, cx| {
+                        view.open_tab_at(loc, window, cx);
+                    });
+                    window.activate_window();
+                });
+            } else {
+                let new_win_id = app_state.borrow_mut().open_window(loc);
+                open_explorer_window(Rc::clone(app_state), Rc::clone(registry), new_win_id, cx)
+                    .detach_and_log_err(cx);
+            }
+        }
+        IpcCommand::OpenWindow { path } => {
+            let loc = path.map_or(Location::ThisPc, Location::Fs);
+            let new_win_id = app_state.borrow_mut().open_window(loc);
+            open_explorer_window(Rc::clone(app_state), Rc::clone(registry), new_win_id, cx)
+                .detach_and_log_err(cx);
+        }
+    }
 }
 
 /// Main `ExplorerRS` window view owning tab chrome, directory streaming, and file watcher state.
 pub struct ExplorerWindow {
     window_id: WindowId,
     app_state: Rc<RefCell<AppState>>,
+    registry: WindowRegistry,
     entries: Arc<Vec<FileEntry>>,
     interner: Arc<ExtInterner>,
     watcher: Option<DirWatcher>,
@@ -79,12 +156,23 @@ pub struct ExplorerWindow {
     _subscriptions: Vec<Subscription>,
 }
 
+impl Drop for ExplorerWindow {
+    fn drop(&mut self) {
+        if let Ok(mut reg) = self.registry.try_borrow_mut() {
+            reg.remove(&self.window_id);
+        }
+        if let Ok(mut state) = self.app_state.try_borrow_mut() {
+            let _ = state.close_window(self.window_id);
+        }
+    }
+}
+
 impl ExplorerWindow {
     /// Constructs a new [`ExplorerWindow`] and starts loading its initial active tab.
     pub fn new(
         window_id: WindowId,
         app_state: Rc<RefCell<AppState>>,
-        ipc_server: Option<IpcServer>,
+        registry: WindowRegistry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -135,6 +223,7 @@ impl ExplorerWindow {
         let mut shell = Self {
             window_id,
             app_state,
+            registry,
             entries: Arc::new(Vec::new()),
             interner: Arc::new(ExtInterner::new()),
             watcher: None,
@@ -150,12 +239,21 @@ impl ExplorerWindow {
             _subscriptions: subscriptions,
         };
 
+        window.focus(&shell.focus_handle, cx);
         shell.start_directory_load(window, cx);
-        if let Some(server) = ipc_server {
-            Self::attach_ipc_server(server, window, cx);
-        }
 
         shell
+    }
+
+    fn open_tab_at(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
+        let opened = {
+            let mut state = self.app_state.borrow_mut();
+            state.open_tab_in_window(self.window_id, loc).is_ok()
+        };
+        if opened {
+            self.address_editing = false;
+            self.start_directory_load(window, cx);
+        }
     }
 
     fn refresh_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -167,55 +265,6 @@ impl ExplorerWindow {
                 tracing::debug!(?err, "failed to update Mica Alt dark mode");
             }
             cx.notify();
-        }
-    }
-
-    fn attach_ipc_server(server: IpcServer, window: &mut Window, cx: &mut Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                match server.receiver().try_recv() {
-                    Ok(cmd) => {
-                        let should_continue = this
-                            .update_in(cx, |view, window, cx| {
-                                view.handle_ipc_command(cmd, window, cx);
-                            })
-                            .is_ok();
-                        if !should_continue {
-                            break;
-                        }
-                    }
-                    Err(TryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
-                    }
-                    Err(TryRecvError::Disconnected) => break,
-                }
-            }
-        })
-        .detach();
-    }
-
-    fn handle_ipc_command(&mut self, cmd: IpcCommand, window: &mut Window, cx: &mut Context<Self>) {
-        match cmd {
-            IpcCommand::OpenTab { path } => {
-                let loc = path.map_or(Location::ThisPc, Location::Fs);
-                let opened = {
-                    let mut state = self.app_state.borrow_mut();
-                    state.open_tab_in_window(self.window_id, loc).is_ok()
-                };
-                if opened {
-                    self.address_editing = false;
-                    self.start_directory_load(window, cx);
-                }
-                window.activate_window();
-            }
-            IpcCommand::OpenWindow { path } => {
-                let loc = path.map_or(Location::ThisPc, Location::Fs);
-                let new_win_id = self.app_state.borrow_mut().open_window(loc);
-                let app_state = Rc::clone(&self.app_state);
-                open_explorer_window(app_state, new_win_id, None, cx).detach_and_log_err(cx);
-            }
         }
     }
 
@@ -655,7 +704,8 @@ impl ExplorerWindow {
     fn on_new_window(&mut self, _: &NewWindow, _: &mut Window, cx: &mut Context<Self>) {
         let new_win_id = self.app_state.borrow_mut().open_window(Location::ThisPc);
         let app_state = Rc::clone(&self.app_state);
-        open_explorer_window(app_state, new_win_id, None, cx).detach_and_log_err(cx);
+        let registry = Rc::clone(&self.registry);
+        open_explorer_window(app_state, registry, new_win_id, cx).detach_and_log_err(cx);
     }
 
     fn on_focus_address_bar(

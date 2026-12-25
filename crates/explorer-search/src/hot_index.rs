@@ -28,7 +28,6 @@ pub const DEFAULT_HOT_INDEX_MAX_BYTES: usize = 8 * 1024 * 1024;
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(50);
 const SINK_SEND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const CANCEL_CHECK_STRIDE: usize = 1024;
-const WINDOWS_EPOCH_OFFSET_SECS: i64 = 11_644_473_600;
 
 #[derive(Debug, Clone, Copy)]
 struct CompactRecord {
@@ -50,6 +49,7 @@ struct SubtreeIndex {
     last_used: Instant,
     string_arena: String,
     records: Vec<CompactRecord>,
+    deleted_count: usize,
     approx_bytes: usize,
 }
 
@@ -71,6 +71,7 @@ impl SubtreeIndex {
             last_used: Instant::now(),
             string_arena: String::new(),
             records: Vec::new(),
+            deleted_count: 0,
             approx_bytes,
         }
     }
@@ -152,7 +153,56 @@ impl SubtreeIndex {
         }
         if let Some(idx) = target_idx {
             self.records[idx].deleted = true;
+            self.deleted_count += 1;
         }
+    }
+
+    fn compact_if_needed(&mut self) {
+        if self.deleted_count == 0 || self.deleted_count.saturating_mul(4) < self.records.len() {
+            return;
+        }
+
+        let mut new_arena = String::with_capacity(self.string_arena.len());
+        let mut new_records =
+            Vec::with_capacity(self.records.len().saturating_sub(self.deleted_count));
+
+        for rec in &self.records {
+            if rec.deleted {
+                continue;
+            }
+            let rel_path = self.record_rel_path(rec);
+            let folded = self.record_folded_name(rec);
+
+            let Ok(rel_path_off) = u32::try_from(new_arena.len()) else {
+                continue;
+            };
+            new_arena.push_str(rel_path);
+
+            let Ok(folded_off) = u32::try_from(new_arena.len()) else {
+                continue;
+            };
+            new_arena.push_str(folded);
+
+            new_records.push(CompactRecord {
+                rel_path_off,
+                rel_path_len: rec.rel_path_len,
+                folded_off,
+                folded_len: rec.folded_len,
+                name_offset_in_rel: rec.name_offset_in_rel,
+                ext_id: rec.ext_id,
+                flags: rec.flags,
+                deleted: false,
+                size: rec.size,
+                modified_ns: rec.modified_ns,
+            });
+        }
+
+        new_arena.shrink_to_fit();
+        new_records.shrink_to_fit();
+        self.string_arena = new_arena;
+        self.records = new_records;
+        self.deleted_count = 0;
+        let _ = self.recalculate_bytes();
     }
 
     fn active_count(&self) -> usize {
@@ -170,7 +220,7 @@ pub struct HotMemoryIndexBackend {
     interner: Arc<ExtInterner>,
     max_bytes: usize,
     subtrees: Arc<RwLock<Vec<SubtreeIndex>>>,
-    watchers: Mutex<HashMap<PathBuf, DirWatcher>>,
+    watchers: Arc<Mutex<HashMap<PathBuf, DirWatcher>>>,
     watch_tx: Mutex<Option<Sender<WatchEvent>>>,
     watch_thread: Mutex<Option<JoinHandle<()>>>,
 }
@@ -186,7 +236,7 @@ impl HotMemoryIndexBackend {
             interner,
             max_bytes,
             subtrees: Arc::new(RwLock::new(Vec::new())),
-            watchers: Mutex::new(HashMap::new()),
+            watchers: Arc::new(Mutex::new(HashMap::new())),
             watch_tx: Mutex::new(None),
             watch_thread: Mutex::new(None),
         }
@@ -328,19 +378,39 @@ impl HotMemoryIndexBackend {
     fn insert_subtree(&self, mut subtree: SubtreeIndex) {
         subtree.last_used = Instant::now();
         let needed = subtree.approx_bytes;
+        let mut evicted_roots = Vec::new();
 
         {
             let mut guard = self.subtrees.write();
             guard.retain(|s| s.root != subtree.root);
-        }
 
-        while self.estimated_bytes().saturating_add(needed) > self.max_bytes {
-            if !self.evict_lru_subtree() {
-                return;
+            if needed > self.max_bytes {
+                evicted_roots.push(subtree.root);
+            } else {
+                let mut total: usize = guard.iter().map(|s| s.approx_bytes).sum();
+                while total.saturating_add(needed) > self.max_bytes {
+                    let Some((oldest_idx, _)) =
+                        guard.iter().enumerate().min_by_key(|(_, s)| s.last_used)
+                    else {
+                        break;
+                    };
+                    let removed = guard.swap_remove(oldest_idx);
+                    total = total.saturating_sub(removed.approx_bytes);
+                    evicted_roots.push(removed.root);
+                }
+
+                if total.saturating_add(needed) <= self.max_bytes {
+                    guard.push(subtree);
+                }
             }
         }
 
-        self.subtrees.write().push(subtree);
+        if !evicted_roots.is_empty() {
+            let mut watchers = self.watchers.lock();
+            for evicted in evicted_roots {
+                let _ = watchers.remove(&evicted);
+            }
+        }
     }
 
     fn start_watcher_for(&self, root: &Path) {
@@ -349,7 +419,9 @@ impl HotMemoryIndexBackend {
         if watchers.contains_key(root) {
             return;
         }
-        if let Ok(watcher) = DirWatcher::start(root.to_path_buf(), WATCH_DEBOUNCE, watch_tx) {
+        if let Ok(watcher) =
+            DirWatcher::start_recursive(root.to_path_buf(), WATCH_DEBOUNCE, watch_tx)
+        {
             watchers.insert(root.to_path_buf(), watcher);
         }
     }
@@ -364,6 +436,7 @@ impl HotMemoryIndexBackend {
         *tx_guard = Some(tx.clone());
 
         let subtrees = Arc::clone(&self.subtrees);
+        let watchers = Arc::clone(&self.watchers);
         let interner = Arc::clone(&self.interner);
         let max_bytes = self.max_bytes;
 
@@ -371,7 +444,7 @@ impl HotMemoryIndexBackend {
             .name("explorer-hot-index-watcher".to_owned())
             .spawn(move || {
                 while let Ok(event) = rx.recv() {
-                    apply_watch_event(&subtrees, &interner, max_bytes, event);
+                    apply_watch_event(&subtrees, &watchers, &interner, max_bytes, event);
                 }
             })
         {
@@ -762,11 +835,12 @@ fn join_rel_path(prefix: &str, name: &str) -> String {
 
 fn apply_watch_event(
     subtrees: &Arc<RwLock<Vec<SubtreeIndex>>>,
+    watchers: &Mutex<HashMap<PathBuf, DirWatcher>>,
     interner: &ExtInterner,
     max_bytes: usize,
     event: WatchEvent,
 ) {
-    match event {
+    let evicted_roots = match event {
         WatchEvent::Changed { root, rel_paths } => {
             let mut guard = subtrees.write();
             let Some(subtree) = guard.iter_mut().find(|s| s.root == root) else {
@@ -802,16 +876,31 @@ fn apply_watch_event(
                 }
             }
 
+            subtree.compact_if_needed();
             let _ = subtree.recalculate_bytes();
-            enforce_budget_evicting_lru_except(&mut guard, max_bytes, &root);
+            enforce_budget_evicting_lru_except(&mut guard, max_bytes, &root)
         }
         WatchEvent::RescanRequired { root } => {
-            if let Ok(Some(fresh)) = build_subtree_index(&root, interner, max_bytes) {
-                let mut guard = subtrees.write();
-                guard.retain(|s| s.root != root);
-                guard.push(fresh);
-                enforce_budget_evicting_lru_except(&mut guard, max_bytes, &root);
+            match build_subtree_index(&root, interner, max_bytes) {
+                Ok(Some(fresh)) => {
+                    let mut guard = subtrees.write();
+                    guard.retain(|s| s.root != root);
+                    guard.push(fresh);
+                    enforce_budget_evicting_lru_except(&mut guard, max_bytes, &root)
+                }
+                Ok(None) => {
+                    subtrees.write().retain(|s| s.root != root);
+                    vec![root]
+                }
+                Err(_) => Vec::new(),
             }
+        }
+    };
+
+    if !evicted_roots.is_empty() {
+        let mut watchers_guard = watchers.lock();
+        for evicted in evicted_roots {
+            let _ = watchers_guard.remove(&evicted);
         }
     }
 }
@@ -820,7 +909,8 @@ fn enforce_budget_evicting_lru_except(
     subtrees: &mut Vec<SubtreeIndex>,
     max_bytes: usize,
     keep_root: &Path,
-) {
+) -> Vec<PathBuf> {
+    let mut evicted = Vec::new();
     let mut total: usize = subtrees.iter().map(|s| s.approx_bytes).sum();
     while total > max_bytes {
         let Some((oldest_idx, _)) = subtrees
@@ -830,12 +920,17 @@ fn enforce_budget_evicting_lru_except(
             .min_by_key(|(_, s)| s.last_used)
         else {
             // No other subtrees left to evict; the active root itself exceeds `max_bytes`.
-            subtrees.retain(|s| s.root != keep_root);
+            if subtrees.iter().any(|s| s.root == keep_root) {
+                evicted.push(keep_root.to_path_buf());
+                subtrees.retain(|s| s.root != keep_root);
+            }
             break;
         };
         let removed = subtrees.swap_remove(oldest_idx);
         total = total.saturating_sub(removed.approx_bytes);
+        evicted.push(removed.root);
     }
+    evicted
 }
 
 fn file_entry_from_metadata(
@@ -848,6 +943,12 @@ fn file_entry_from_metadata(
     let name_fold = fold_search_text(&name);
 
     let is_dir = meta.is_dir();
+    #[cfg(windows)]
+    let flags = {
+        use std::os::windows::fs::MetadataExt;
+        EntryFlags::from_win32_attrs(meta.file_attributes())
+    };
+    #[cfg(not(windows))]
     let flags = if is_dir {
         EntryFlags::DIR
     } else {
@@ -867,7 +968,7 @@ fn file_entry_from_metadata(
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .unwrap_or(WINDOWS_EPOCH_OFFSET_SECS);
+        .unwrap_or(0);
 
     Some(FileEntry {
         name,
@@ -955,6 +1056,7 @@ mod tests {
 
         apply_watch_event(
             &index.subtrees,
+            &index.watchers,
             &interner,
             16 * 1024,
             WatchEvent::RescanRequired {
@@ -964,6 +1066,7 @@ mod tests {
 
         assert!(index.estimated_bytes() <= 16 * 1024);
         assert!(!index.supports_scope(dir_old.path()));
+        assert!(!index.watchers.lock().contains_key(dir_old.path()));
         assert!(index.supports_scope(dir_active.path()));
     }
 }

@@ -182,6 +182,8 @@ fn enforces_byte_budget_by_evicting_oldest_subtree() {
 #[test]
 fn reflects_live_file_creation_via_dir_watcher() {
     let dir = tempdir().expect("tempdir");
+    let nested = dir.path().join("nested").join("deep");
+    fs::create_dir_all(&nested).expect("create nested dir");
     fs::write(dir.path().join("existing.txt"), b"init").expect("write existing");
 
     let interner = Arc::new(ExtInterner::new());
@@ -189,10 +191,11 @@ fn reflects_live_file_creation_via_dir_watcher() {
     index.index_root(dir.path()).expect("index root");
 
     fs::write(dir.path().join("yeni_rapor.pdf"), b"pdf").expect("write yeni_rapor.pdf");
+    fs::write(nested.join("nested_rapor.pdf"), b"pdf").expect("write nested_rapor.pdf");
 
-    let query = parse_query("yeni_rapor", 0);
+    let query = parse_query("rapor", 0);
     let cancel = AtomicBool::new(false);
-    let deadline = std::time::Instant::now() + Duration::from_millis(500);
+    let deadline = std::time::Instant::now() + Duration::from_millis(1000);
 
     loop {
         let (tx, rx) = unbounded();
@@ -201,15 +204,47 @@ fn reflects_live_file_creation_via_dir_watcher() {
             .expect("search hot index");
         drop(tx);
         let hits: Vec<SearchHit> = rx.iter().collect();
-        if hits.iter().any(|h| h.name.as_str() == "yeni_rapor.pdf") {
+        let has_root = hits.iter().any(|h| h.name.as_str() == "yeni_rapor.pdf");
+        let has_nested = hits.iter().any(|h| h.name.as_str() == "nested_rapor.pdf");
+        if has_root && has_nested {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "live file creation `yeni_rapor.pdf` was not reflected within 500 ms"
+            "live file creations (`yeni_rapor.pdf`={has_root}, `nested_rapor.pdf`={has_nested}) were not reflected within 1000 ms"
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn cancels_mid_flight_after_first_hit_on_bounded_channel() {
+    let dir = tempdir().expect("tempdir");
+    for i in 0..100 {
+        fs::write(dir.path().join(format!("bounded_item_{i:03}.txt")), b"data").expect("write");
+    }
+
+    let interner = Arc::new(ExtInterner::new());
+    let coordinator =
+        SearchCoordinator::new(interner, 8 * 1024 * 1024).expect("create coordinator");
+
+    let (tx, rx) = crossbeam_channel::bounded::<SearchHit>(1);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle =
+        coordinator.start_search_with_cancel("bounded_item", dir.path(), tx, Arc::clone(&cancel));
+
+    let first_hit = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("receive first hit");
+    assert!(first_hit.name.as_str().starts_with("bounded_item_"));
+
+    cancel.store(true, Ordering::Release);
+    drop(rx);
+
+    let stats = handle
+        .wait()
+        .expect("search returns cleanly on mid-flight cancel");
+    assert!(stats.cancelled);
 }
 
 #[test]

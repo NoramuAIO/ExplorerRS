@@ -116,6 +116,33 @@ impl DirWatcher {
         debounce: Duration,
         sink: Sender<WatchEvent>,
     ) -> Result<Self, FsError> {
+        Self::start_with_mode(root, debounce, sink, false)
+    }
+
+    /// Starts watching `root` and all nested subdirectories recursively using overlapped
+    /// `ReadDirectoryChangesW` (`bWatchSubtree = true`), coalescing modified relative paths over
+    /// `debounce` intervals.
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`FsError::InvalidPath`] if `root` is empty or contains an interior NUL.
+    /// - Returns [`FsError::Win32`] if opening `root`, creating Win32 event handles, or arming the
+    ///   initial `ReadDirectoryChangesW` request fails.
+    /// - Returns [`FsError::Io`] if spawning the watcher worker thread fails.
+    pub fn start_recursive(
+        root: PathBuf,
+        debounce: Duration,
+        sink: Sender<WatchEvent>,
+    ) -> Result<Self, FsError> {
+        Self::start_with_mode(root, debounce, sink, true)
+    }
+
+    fn start_with_mode(
+        root: PathBuf,
+        debounce: Duration,
+        sink: Sender<WatchEvent>,
+        recursive: bool,
+    ) -> Result<Self, FsError> {
         if root.as_os_str().is_empty() || root.as_os_str().encode_wide().any(|unit| unit == 0) {
             return Err(FsError::InvalidPath(root));
         }
@@ -128,7 +155,7 @@ impl DirWatcher {
         let worker = thread::Builder::new()
             .name("explorer-fs-watcher".to_owned())
             .spawn(move || {
-                let state = match OverlappedWatchState::init(&worker_root) {
+                let state = match OverlappedWatchState::init(&worker_root, recursive) {
                     Ok(state) => state,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
@@ -285,10 +312,11 @@ struct OverlappedWatchState {
     // Heap-allocated `OVERLAPPED` stored as a raw pointer for the same aliasing reason.
     overlapped: *mut OVERLAPPED,
     io_in_flight: bool,
+    recursive: bool,
 }
 
 impl OverlappedWatchState {
-    fn init(root: &Path) -> Result<Self, FsError> {
+    fn init(root: &Path, recursive: bool) -> Result<Self, FsError> {
         let dir_handle = open_watched_directory(root)?;
         let io_event = LocalHandle(create_manual_reset_event(Some(root))?);
         let buffer_box = vec![0_u32; WATCH_BUFFER_WORDS].into_boxed_slice();
@@ -300,6 +328,7 @@ impl OverlappedWatchState {
             buffer: Box::into_raw(buffer_box),
             overlapped: Box::into_raw(overlapped_box),
             io_in_flight: false,
+            recursive,
         };
         state.arm_read(root)?;
         Ok(state)
@@ -353,7 +382,7 @@ impl OverlappedWatchState {
                 self.dir_handle.raw(),
                 self.buffer.cast(),
                 WATCH_BUFFER_BYTES_U32,
-                false,
+                self.recursive,
                 NOTIFY_FILTER,
                 None,
                 Some(self.overlapped),
@@ -1054,7 +1083,7 @@ mod tests {
 
         // Moving `OverlappedWatchState` by value while `io_in_flight == true` and then dropping it
         // must cancel the overlapped I/O and reclaim both raw allocations cleanly.
-        let state = OverlappedWatchState::init(tmp.path()).unwrap();
+        let state = OverlappedWatchState::init(tmp.path(), false).unwrap();
         assert!(state.io_in_flight);
         let moved_state = state;
         assert!(moved_state.io_in_flight);
@@ -1064,7 +1093,7 @@ mod tests {
         // with `io_in_flight == false` and reclaim both raw allocations without leaking.
         let file_path = tmp.path().join("not_a_dir.txt");
         fs::write(&file_path, b"data").unwrap();
-        let err = OverlappedWatchState::init(&file_path);
+        let err = OverlappedWatchState::init(&file_path, false);
         assert!(matches!(
             err,
             Err(FsError::Win32 {

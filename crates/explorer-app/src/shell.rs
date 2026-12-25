@@ -79,41 +79,41 @@ pub struct SharedServices {
 /// Generation-gated accumulator for streaming [`SearchHit`] results.
 pub(crate) struct SearchResultsBuffer {
     active_generation: u64,
-    hits: Vec<SearchHit>,
+    hits: Arc<Vec<SearchHit>>,
 }
 
 impl SearchResultsBuffer {
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             active_generation: 0,
-            hits: Vec::new(),
+            hits: Arc::new(Vec::new()),
         }
     }
 
     pub(crate) fn begin_generation(&mut self, generation: u64) {
         self.active_generation = generation;
-        self.hits.clear();
+        Arc::make_mut(&mut self.hits).clear();
     }
 
     pub(crate) fn clear(&mut self) {
         self.active_generation = 0;
-        self.hits.clear();
+        Arc::make_mut(&mut self.hits).clear();
     }
 
     pub(crate) fn push_if_current(&mut self, generation: u64, hit: SearchHit) -> bool {
         if generation != self.active_generation {
             return false;
         }
-        self.hits.push(hit);
+        Arc::make_mut(&mut self.hits).push(hit);
         true
     }
 
     pub(crate) fn sort_by_score_desc(&mut self) {
-        self.hits
+        Arc::make_mut(&mut self.hits)
             .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
     }
 
-    pub(crate) fn hits(&self) -> &[SearchHit] {
+    pub(crate) fn hits(&self) -> &Arc<Vec<SearchHit>> {
         &self.hits
     }
 }
@@ -582,6 +582,20 @@ impl ExplorerWindow {
     }
 
     fn refresh_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_active_tab_inner(false, window, cx);
+    }
+
+    fn refresh_active_tab_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let preserve_search = self.search_active;
+        self.refresh_active_tab_inner(preserve_search, window, cx);
+    }
+
+    fn refresh_active_tab_inner(
+        &mut self,
+        preserve_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         {
             let mut state = self.app_state.borrow_mut();
             if let Some(tab) = state
@@ -591,7 +605,7 @@ impl ExplorerWindow {
                 tab.next_generation();
             }
         }
-        self.start_directory_load(window, cx);
+        self.start_directory_load_inner(preserve_search, window, cx);
     }
 
     fn activate_tab(
@@ -754,6 +768,39 @@ impl ExplorerWindow {
             return;
         }
 
+        if self.search_active {
+            let Some(hit) =
+                first_selected.and_then(|idx| self.search_results.hits().get(idx).cloned())
+            else {
+                self.preview.clear();
+                return;
+            };
+            let ext_id = if hit.flags.is_dir() {
+                explorer_fs::ExtId::NONE
+            } else {
+                hit.path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map_or(explorer_fs::ExtId::NONE, |e| self.interner.intern(e))
+            };
+            let entry = explorer_fs::FileEntry {
+                name: hit.name,
+                name_fold: compact_str::CompactString::default(),
+                ext_id,
+                size: hit.size,
+                modified_ns: hit.modified_ns,
+                created_ns: hit.modified_ns,
+                flags: hit.flags,
+            };
+            self.preview.request_preview(
+                hit.path,
+                entry,
+                Arc::clone(&self.services.thumbnail_cache),
+                cx,
+            );
+            return;
+        }
+
         let Some(entry) = first_selected.and_then(|idx| self.entries.get(idx).cloned()) else {
             self.preview.clear();
             return;
@@ -789,6 +836,15 @@ impl ExplorerWindow {
     }
 
     fn start_directory_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_directory_load_inner(false, window, cx);
+    }
+
+    fn start_directory_load_inner(
+        &mut self,
+        preserve_search: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (location, generation, sort_col, sort_dir, include_hidden) = {
             let mut state = self.app_state.borrow_mut();
             let include_hidden = state.settings().show_hidden;
@@ -798,7 +854,9 @@ impl ExplorerWindow {
             else {
                 return;
             };
-            tab.clear_selection();
+            if !preserve_search {
+                tab.clear_selection();
+            }
             (
                 tab.location().clone(),
                 tab.generation(),
@@ -809,17 +867,24 @@ impl ExplorerWindow {
         };
 
         self.scan_gen.store(generation, Ordering::Release);
-        self.clear_search_state();
+        if !preserve_search {
+            self.clear_search_state();
+            self.search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.file_list.selection_anchor = None;
+            self.file_list.renaming_index = None;
+            self.file_list.rename_error = None;
+            self.file_list.context_menu = None;
+        }
         self.entries = Arc::new(Vec::new());
         self.watcher = None;
         self.load_error = None;
         self.pending_refresh = false;
-        self.file_list.selection_anchor = None;
-        self.file_list.renaming_index = None;
-        self.file_list.rename_error = None;
-        self.file_list.context_menu = None;
         self.file_list.clear_failed_caches();
-        self.sync_preview(cx);
+        if !preserve_search {
+            self.sync_preview(cx);
+        }
 
         match location {
             Location::ThisPc => {
@@ -892,7 +957,7 @@ impl ExplorerWindow {
                                         if view.file_list.renaming_index.is_some() {
                                             view.pending_refresh = true;
                                         } else {
-                                            view.refresh_active_tab(window, cx);
+                                            view.refresh_active_tab_background(window, cx);
                                         }
                                     })
                                     .is_ok();
@@ -1117,7 +1182,11 @@ impl ExplorerWindow {
     }
 
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
-        let count = self.entries.len();
+        let count = if self.search_active {
+            self.search_results.hits().len()
+        } else {
+            self.entries.len()
+        };
         {
             let mut state = self.app_state.borrow_mut();
             if let Some(tab) = state
@@ -1427,6 +1496,9 @@ impl ExplorerWindow {
     }
 
     fn begin_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_active {
+            return;
+        }
         let Some(Location::Fs(_)) = self.active_location() else {
             return;
         };
@@ -1461,6 +1533,10 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.search_active {
+            self.cancel_inline_rename(window, cx);
+            return;
+        }
         let Some(idx) = self.file_list.renaming_index else {
             return;
         };
@@ -2543,7 +2619,6 @@ impl ExplorerWindow {
         if let Some(cancel) = self.search_cancel.take() {
             cancel.store(true, Ordering::Release);
         }
-        self.services.search_coordinator.cancel_active();
         self.search_active = false;
         self.search_loading = false;
         self.search_results.clear();
@@ -2626,7 +2701,6 @@ impl ExplorerWindow {
         if let Some(prev) = self.search_cancel.take() {
             prev.store(true, Ordering::Release);
         }
-        self.services.search_coordinator.cancel_active();
 
         if let Some(tab) = self
             .app_state
@@ -2654,23 +2728,25 @@ impl ExplorerWindow {
         let coordinator = Arc::clone(&self.services.search_coordinator);
         let driver_cancel = Arc::clone(&cancel);
 
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name(format!("explorer-search-driver-{generation}"))
             .spawn(move || {
                 for root in roots {
                     if driver_cancel.load(Ordering::Acquire) {
                         break;
                     }
-                    let handle = coordinator.start_search(&query, &root, hit_tx.clone());
-                    if driver_cancel.load(Ordering::Acquire) {
-                        handle.cancel();
-                        let _ = handle.wait();
-                        break;
-                    }
+                    let handle = coordinator.start_search_with_cancel(
+                        &query,
+                        &root,
+                        hit_tx.clone(),
+                        Arc::clone(&driver_cancel),
+                    );
                     let _ = handle.wait();
                 }
             })
-            .ok();
+        {
+            tracing::warn!(?err, generation, "failed to spawn search driver thread");
+        }
 
         cx.spawn_in(window, async move |this, cx| {
             loop {
@@ -2695,10 +2771,8 @@ impl ExplorerWindow {
                                 changed = true;
                             }
                         }
-                        if changed {
-                            view.search_results.sort_by_score_desc();
-                        }
                         if disconnected {
+                            view.search_results.sort_by_score_desc();
                             view.search_loading = false;
                         }
                         if changed || disconnected {
@@ -2753,6 +2827,6 @@ mod shell_search {
         };
 
         assert!(!buffer.push_if_current(1, stale_hit));
-        assert_eq!(buffer.hits(), []);
+        assert!(buffer.hits().is_empty());
     }
 }

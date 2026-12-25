@@ -585,7 +585,7 @@ pub struct FileListRenderProps<'a> {
     pub is_loading: bool,
     pub load_error: Option<&'a str>,
     pub search_active: bool,
-    pub search_hits: &'a [SearchHit],
+    pub search_hits: &'a Arc<Vec<SearchHit>>,
     pub search_root: Option<&'a Path>,
     pub theme: FluentTheme,
     pub locale: Locale,
@@ -1134,7 +1134,7 @@ fn render_search_rows(
     selected_set: &HashSet<usize>,
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
-    let hits = props.search_hits.to_vec();
+    let hits = Arc::clone(props.search_hits);
     let search_root = props.search_root.map(Path::to_path_buf);
     let theme = props.theme;
     let locale = props.locale;
@@ -1611,7 +1611,7 @@ pub fn render_context_menu_overlay(
             "ctx-rename",
             TextKey::Rename,
             ContextMenuAction::Rename,
-            has_selection,
+            has_selection && !search_active,
         ))
         .child(item(
             "ctx-delete",

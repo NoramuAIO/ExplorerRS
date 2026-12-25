@@ -137,16 +137,39 @@ impl SearchCoordinator {
         root: &Path,
         sink: Sender<SearchHit>,
     ) -> SearchHandle {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
-
         {
             let mut prev_guard = self.active_cancel.lock();
             if let Some(prev) = prev_guard.replace(Arc::clone(&cancel)) {
                 prev.store(true, Ordering::Release);
             }
         }
+        self.spawn_search(query_str, root, sink, cancel)
+    }
 
+    /// Starts a search for `query_str` under `root` using a caller-owned cancellation token
+    /// `cancel`, streaming [`SearchHit`] items into `sink`.
+    ///
+    /// Unlike [`Self::start_search`], this does not cancel other callers' searches, making it
+    /// safe for independent windows sharing one [`SearchCoordinator`].
+    pub fn start_search_with_cancel(
+        &self,
+        query_str: &str,
+        root: &Path,
+        sink: Sender<SearchHit>,
+        cancel: Arc<AtomicBool>,
+    ) -> SearchHandle {
+        self.spawn_search(query_str, root, sink, cancel)
+    }
+
+    fn spawn_search(
+        &self,
+        query_str: &str,
+        root: &Path,
+        sink: Sender<SearchHit>,
+        cancel: Arc<AtomicBool>,
+    ) -> SearchHandle {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .ok()
@@ -157,10 +180,16 @@ impl SearchCoordinator {
         let root_buf = root.to_path_buf();
         let worker_cancel = Arc::clone(&cancel);
 
-        let worker = thread::Builder::new()
+        let worker = match thread::Builder::new()
             .name(format!("explorer-search-gen-{generation}"))
             .spawn(move || backend.search(&parsed, &root_buf, &worker_cancel, &sink))
-            .ok();
+        {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                tracing::warn!(?err, generation, "failed to spawn search worker thread");
+                None
+            }
+        };
 
         SearchHandle {
             generation,

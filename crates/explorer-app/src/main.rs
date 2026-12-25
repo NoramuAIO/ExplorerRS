@@ -24,6 +24,7 @@ use explorer_fs::{
     DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, ExtInterner, IconCache, Location,
     ShellOpWorker, ThumbnailCache,
 };
+use explorer_search::{DEFAULT_HOT_INDEX_MAX_BYTES, SearchCoordinator};
 use gpui_kit::{App, TaskExt};
 
 use crate::file_list::register_file_list_keybindings;
@@ -106,6 +107,11 @@ fn main() -> Result<()> {
     };
 
     let measure_idle_ram = cli.measure_idle_ram;
+    let interner = Arc::new(ExtInterner::new());
+    let search_coordinator = Arc::new(SearchCoordinator::new(
+        Arc::clone(&interner),
+        DEFAULT_HOT_INDEX_MAX_BYTES,
+    )?);
 
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
@@ -118,8 +124,9 @@ fn main() -> Result<()> {
         let services = SharedServices {
             icon_cache: Arc::new(IconCache::new(DEFAULT_ICON_CACHE_BYTES)),
             thumbnail_cache: Arc::new(ThumbnailCache::new(DEFAULT_THUMBNAIL_CACHE_BYTES)),
-            interner: Arc::new(ExtInterner::new()),
+            interner,
             shell_op_worker: ShellOpWorker::spawn().ok().map(Arc::new),
+            search_coordinator,
         };
         let window_id = app_state.borrow_mut().open_window(initial_location);
 

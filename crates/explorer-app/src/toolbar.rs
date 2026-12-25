@@ -181,6 +181,27 @@ pub fn location_display_string(loc: &Location, locale: Locale) -> String {
     }
 }
 
+/// Scope selector for instant hybrid search.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum SearchScope {
+    /// Search only within the currently active folder.
+    #[default]
+    ActiveFolder,
+    /// Search across Quick Access and pinned folders.
+    PinnedFolders,
+}
+
+impl SearchScope {
+    /// Toggles between [`Self::ActiveFolder`] and [`Self::PinnedFolders`].
+    #[must_use]
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::ActiveFolder => Self::PinnedFolders,
+            Self::PinnedFolders => Self::ActiveFolder,
+        }
+    }
+}
+
 /// Callback invoked by parameterless toolbar buttons.
 pub type ActionCallback = Box<dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App)>;
 /// Callback invoked when a breadcrumb segment is clicked.
@@ -200,6 +221,7 @@ pub struct ToolbarProps<'a> {
     pub address_editing: bool,
     pub address_input: &'a Entity<InputState>,
     pub search_input: &'a Entity<InputState>,
+    pub search_scope: SearchScope,
     pub has_selection: bool,
     pub has_clipboard: bool,
     pub view_mode: ViewMode,
@@ -214,6 +236,7 @@ pub struct ToolbarCallbacks {
     pub refresh: ActionCallback,
     pub navigate: NavigateCallback,
     pub begin_address_edit: ActionCallback,
+    pub toggle_search_scope: ActionCallback,
     pub new_folder: ActionCallback,
     pub cut: ActionCallback,
     pub copy: ActionCallback,
@@ -239,6 +262,7 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
             cb.refresh,
             cb.navigate,
             cb.begin_address_edit,
+            cb.toggle_search_scope,
         ))
         .child(render_command_row(
             props,
@@ -255,6 +279,10 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Toolbar nav row callback parameters"
+)]
 fn render_nav_row(
     props: &ToolbarProps<'_>,
     back: ActionCallback,
@@ -263,13 +291,19 @@ fn render_nav_row(
     refresh: ActionCallback,
     navigate: NavigateCallback,
     begin_address_edit: ActionCallback,
+    toggle_search_scope: ActionCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
     let locale = props.locale;
     let segments = breadcrumb_segments(props.location, locale);
     let search_placeholder = tr(locale, TextKey::SearchPlaceholder);
+    let scope_label = match props.search_scope {
+        SearchScope::ActiveFolder => tr(locale, TextKey::SearchScopeActiveFolder),
+        SearchScope::PinnedFolders => tr(locale, TextKey::SearchScopePinnedFolders),
+    };
     let on_navigate = std::rc::Rc::new(navigate);
     let on_begin_edit = std::rc::Rc::new(begin_address_edit);
+    let on_toggle_scope = std::rc::Rc::new(toggle_search_scope);
 
     div()
         .h(px(40.0))
@@ -322,9 +356,15 @@ fn render_nav_row(
             &on_navigate,
             on_begin_edit,
         ))
+        .child(render_search_scope_pill(
+            props.search_scope,
+            theme,
+            scope_label,
+            on_toggle_scope,
+        ))
         .child(
             div()
-                .w(px(220.0))
+                .w(px(200.0))
                 .h(px(28.0))
                 .px(px(8.0))
                 .flex()
@@ -345,6 +385,47 @@ fn render_nav_row(
                 .hidden()
                 .child(search_placeholder),
         )
+}
+
+fn render_search_scope_pill(
+    scope: SearchScope,
+    theme: FluentTheme,
+    scope_label: &'static str,
+    on_toggle_scope: std::rc::Rc<ActionCallback>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let is_pinned = scope == SearchScope::PinnedFolders;
+    div()
+        .id("search-scope-pill")
+        .h(px(28.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .rounded(px(4.0))
+        .bg(rgb(if is_pinned {
+            theme.accent
+        } else {
+            theme.surface
+        }))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .text_xs()
+        .text_color(rgb(if is_pinned {
+            0x00FF_FFFF
+        } else {
+            theme.text_primary
+        }))
+        .cursor_pointer()
+        .hover(move |s| {
+            if is_pinned {
+                s
+            } else {
+                s.bg(rgb(theme.border))
+            }
+        })
+        .on_click(move |_, window, cx| {
+            on_toggle_scope(window, cx);
+        })
+        .child(scope_label)
 }
 
 fn render_address_box(

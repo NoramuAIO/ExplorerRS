@@ -129,6 +129,20 @@ define_text_keys! {
     AddressBarPlaceholder => ("Yol girin...", "Enter path..."),
     /// Placeholder text shown in the search bar.
     SearchPlaceholder => ("Ara...", "Search..."),
+    /// Search scope pill label when searching only the active folder.
+    SearchScopeActiveFolder => ("Bu Klasör", "This Folder"),
+    /// Search scope pill label when searching across pinned folders.
+    SearchScopePinnedFolders => ("Sabitlenen Klasörler", "Pinned Folders"),
+    /// Search results parent location column header.
+    ColumnLocation => ("Konum", "Location"),
+    /// Empty-state message when a search yields no matches.
+    SearchNoResults => ("Sonuç bulunamadı", "No results found"),
+    /// Context menu action to open the parent folder of a search result.
+    OpenFileLocation => ("Dosya konumunu aç", "Open file location"),
+    /// Status bar badge when the current folder's hot search index is warm.
+    IndexStatusReady => ("İndeks: Güncel", "Index: Ready"),
+    /// Status bar badge when the current folder's hot search index is warming up.
+    IndexStatusIndexing => ("İndeks: Hazırlanıyor", "Index: Indexing"),
 
     /// Sidebar section header for Quick Access folders.
     QuickAccess => ("Hızlı Erişim", "Quick Access"),

@@ -7,11 +7,11 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
-use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError};
+use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError, unbounded};
 use explorer_core::{
     AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, Locale, RightDrawer, SortColumn,
     SortDirection, TextKey, ViewMode, WindowId, detect_system_locale, format_bytes, sort_entries,
@@ -23,6 +23,7 @@ use explorer_fs::{
     ThumbnailCache, WatchEvent, list_zip_dir, open_path_default, open_properties_dialog,
     stream_directory,
 };
+use explorer_search::{SearchBackend, SearchCoordinator, SearchHit};
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
@@ -50,11 +51,13 @@ use crate::sidebar::{SidebarState, render_sidebar};
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
 use crate::titlebar::{
-    CloseTab, FocusAddressBar, NavigateBack, NavigateForward, NavigateUp, NewTab, NewWindow,
-    NextTab, Refresh, TitlebarCallbacks, ToggleAiOrganizer, TogglePreview, render_titlebar,
+    CloseTab, FocusAddressBar, FocusSearch, NavigateBack, NavigateForward, NavigateUp, NewTab,
+    NewWindow, NextTab, Refresh, TitlebarCallbacks, ToggleAiOrganizer, TogglePreview,
+    render_titlebar,
 };
 use crate::toolbar::{
-    ToolbarCallbacks, ToolbarProps, location_display_string, parse_address_input, render_toolbar,
+    SearchScope, ToolbarCallbacks, ToolbarProps, location_display_string, parse_address_input,
+    render_toolbar,
 };
 use crate::win32_chrome::apply_mica_alt_to_window;
 
@@ -69,6 +72,50 @@ pub struct SharedServices {
     pub interner: Arc<ExtInterner>,
     /// Dedicated STA `IFileOperation` worker thread.
     pub shell_op_worker: Option<Arc<ShellOpWorker>>,
+    /// Shared hybrid search coordinator and 8 MB hot memory index.
+    pub search_coordinator: Arc<SearchCoordinator>,
+}
+
+/// Generation-gated accumulator for streaming [`SearchHit`] results.
+pub(crate) struct SearchResultsBuffer {
+    active_generation: u64,
+    hits: Vec<SearchHit>,
+}
+
+impl SearchResultsBuffer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            active_generation: 0,
+            hits: Vec::new(),
+        }
+    }
+
+    pub(crate) fn begin_generation(&mut self, generation: u64) {
+        self.active_generation = generation;
+        self.hits.clear();
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.active_generation = 0;
+        self.hits.clear();
+    }
+
+    pub(crate) fn push_if_current(&mut self, generation: u64, hit: SearchHit) -> bool {
+        if generation != self.active_generation {
+            return false;
+        }
+        self.hits.push(hit);
+        true
+    }
+
+    pub(crate) fn sort_by_score_desc(&mut self) {
+        self.hits
+            .sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.name.cmp(&b.name)));
+    }
+
+    pub(crate) fn hits(&self) -> &[SearchHit] {
+        &self.hits
+    }
 }
 
 /// Registry mapping open [`WindowId`]s to their GPUI window handle and weak view entity.
@@ -239,6 +286,13 @@ pub struct ExplorerWindow {
     address_editing: bool,
     address_input: Entity<InputState>,
     search_input: Entity<InputState>,
+    search_scope: SearchScope,
+    search_active: bool,
+    search_loading: bool,
+    search_debounce_seq: u64,
+    search_gen: Arc<AtomicU64>,
+    search_results: SearchResultsBuffer,
+    search_cancel: Option<Arc<AtomicBool>>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -315,6 +369,26 @@ impl ExplorerWindow {
                 }
                 InputEvent::Blur => {
                     this.cancel_inline_rename(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &search_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let query = input.read(cx).value().to_string();
+                    this.schedule_search(query, window, cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    let query = input.read(cx).value().to_string();
+                    if query.trim().is_empty() {
+                        this.clear_search(cx);
+                    } else {
+                        this.search_debounce_seq = this.search_debounce_seq.wrapping_add(1);
+                        this.start_search(query, window, cx);
+                    }
                 }
                 _ => {}
             },
@@ -398,6 +472,13 @@ impl ExplorerWindow {
             address_editing: false,
             address_input,
             search_input,
+            search_scope: SearchScope::ActiveFolder,
+            search_active: false,
+            search_loading: false,
+            search_debounce_seq: 0,
+            search_gen: Arc::new(AtomicU64::new(0)),
+            search_results: SearchResultsBuffer::new(),
+            search_cancel: None,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -728,6 +809,7 @@ impl ExplorerWindow {
         };
 
         self.scan_gen.store(generation, Ordering::Release);
+        self.clear_search_state();
         self.entries = Arc::new(Vec::new());
         self.watcher = None;
         self.load_error = None;
@@ -746,6 +828,7 @@ impl ExplorerWindow {
                 cx.notify();
             }
             Location::Fs(path) => {
+                self.services.search_coordinator.notify_visited(&path);
                 self.is_loading = true;
                 self.arm_watcher(&path, window, cx);
                 self.spawn_fs_stream(
@@ -993,6 +1076,12 @@ impl ExplorerWindow {
         self.begin_address_edit(window, cx);
     }
 
+    fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_input.update(cx, |input, cx| {
+            input.focus(window, cx);
+        });
+    }
+
     fn on_navigate_back(&mut self, _: &NavigateBack, window: &mut Window, cx: &mut Context<Self>) {
         self.go_back(window, cx);
     }
@@ -1130,7 +1219,17 @@ impl ExplorerWindow {
             cx.notify();
             return;
         }
-        self.cancel_inline_rename(window, cx);
+        if self.file_list.renaming_index.is_some() {
+            self.cancel_inline_rename(window, cx);
+            window.focus(&self.file_list.focus_handle, cx);
+            return;
+        }
+        if self.search_active {
+            self.search_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.clear_search(cx);
+        }
         window.focus(&self.file_list.focus_handle, cx);
     }
 }
@@ -1145,11 +1244,19 @@ impl ExplorerWindow {
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
-        let Some(Location::Fs(dir)) = self.active_location() else {
-            return Vec::new();
-        };
         let state = self.app_state.borrow();
         let Some(tab) = state.window(self.window_id).and_then(|w| w.active_tab()) else {
+            return Vec::new();
+        };
+        if self.search_active {
+            return tab
+                .selection()
+                .iter()
+                .filter_map(|&idx| self.search_results.hits().get(idx))
+                .map(|hit| hit.path.clone())
+                .collect();
+        }
+        let Some(Location::Fs(dir)) = self.active_location() else {
             return Vec::new();
         };
         tab.selection()
@@ -1236,6 +1343,34 @@ impl ExplorerWindow {
     }
 
     fn handle_open_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_active {
+            let Some(hit) = self.search_results.hits().get(idx).cloned() else {
+                return;
+            };
+            if hit.flags.is_dir() {
+                self.navigate_active_tab(Location::Fs(hit.path), window, cx);
+            } else if hit
+                .path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+            {
+                self.navigate_active_tab(
+                    Location::ZipArchive {
+                        archive_path: hit.path,
+                        inner_dir: compact_str::CompactString::default(),
+                    },
+                    window,
+                    cx,
+                );
+            } else {
+                let hwnd = window_hwnd(window);
+                if let Err(err) = open_path_default(&hit.path, hwnd) {
+                    tracing::warn!(?err, path = %hit.path.display(), "failed to open search result");
+                }
+            }
+            return;
+        }
         let Some(entry) = self.entries.get(idx).cloned() else {
             return;
         };
@@ -1727,6 +1862,14 @@ impl ExplorerWindow {
                     self.handle_open_index(idx, window, cx);
                 }
             }
+            ContextMenuAction::OpenFileLocation => {
+                if let Some(idx) = menu.and_then(|m| m.target_index)
+                    && let Some(hit) = self.search_results.hits().get(idx).cloned()
+                    && let Some(parent) = hit.path.parent()
+                {
+                    self.navigate_active_tab(Location::Fs(parent.to_path_buf()), window, cx);
+                }
+            }
             ContextMenuAction::Cut => self.copy_or_cut_selected(ClipboardOp::Cut, cx),
             ContextMenuAction::Copy => self.copy_or_cut_selected(ClipboardOp::Copy, cx),
             ContextMenuAction::Paste => self.paste_clipboard(window, cx),
@@ -1933,11 +2076,25 @@ impl Render for ExplorerWindow {
             sort_direction,
             right_drawer,
         );
+        let total_items = if self.search_active {
+            self.search_results.hits().len()
+        } else {
+            self.entries.len()
+        };
+        let index_ready = match &location {
+            Location::Fs(path) => self
+                .services
+                .search_coordinator
+                .hot_index()
+                .supports_scope(path),
+            Location::ThisPc | Location::ZipArchive { .. } => true,
+        };
         let status_bar = render_status_bar(
-            self.entries.len(),
+            total_items,
             selected_count,
-            self.is_loading,
+            self.is_loading || self.search_loading,
             view_mode,
+            index_ready,
             self.theme,
             self.locale,
         );
@@ -1952,6 +2109,7 @@ impl Render for ExplorerWindow {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_new_window))
             .on_action(cx.listener(Self::on_focus_address_bar))
+            .on_action(cx.listener(Self::on_focus_search))
             .on_action(cx.listener(Self::on_navigate_back))
             .on_action(cx.listener(Self::on_navigate_forward))
             .on_action(cx.listener(Self::on_navigate_up))
@@ -1987,6 +2145,7 @@ impl Render for ExplorerWindow {
                 selected_count > 0,
                 has_clipboard,
                 self.has_vscode,
+                self.search_active,
                 self.theme,
                 self.locale,
                 move |action, window, cx| {
@@ -2057,6 +2216,7 @@ impl ExplorerWindow {
         let e_ref = entity.clone();
         let e_nav = entity.clone();
         let e_edit = entity.clone();
+        let e_scope = entity.clone();
         let e_new_folder = entity.clone();
         let e_cut = entity.clone();
         let e_copy = entity.clone();
@@ -2077,6 +2237,7 @@ impl ExplorerWindow {
                 address_editing: self.address_editing,
                 address_input: &self.address_input,
                 search_input: &self.search_input,
+                search_scope: self.search_scope,
                 has_selection,
                 has_clipboard,
                 view_mode,
@@ -2100,6 +2261,9 @@ impl ExplorerWindow {
                 }),
                 begin_address_edit: Box::new(move |window, cx| {
                     e_edit.update(cx, |this, cx| this.begin_address_edit(window, cx));
+                }),
+                toggle_search_scope: Box::new(move |window, cx| {
+                    e_scope.update(cx, |this, cx| this.toggle_search_scope(window, cx));
                 }),
                 new_folder: Box::new(move |window, cx| {
                     e_new_folder.update(cx, |this, cx| this.create_new_folder(window, cx));
@@ -2163,6 +2327,15 @@ impl ExplorerWindow {
             let e_drag = entity.clone();
             let generation = self.active_generation();
 
+            let search_root = if self.search_scope == SearchScope::ActiveFolder {
+                match location {
+                    Location::Fs(path) => Some(path.as_path()),
+                    Location::ThisPc | Location::ZipArchive { .. } => None,
+                }
+            } else {
+                None
+            };
+
             render_file_list(
                 &self.file_list,
                 &FileListRenderProps {
@@ -2173,8 +2346,11 @@ impl ExplorerWindow {
                     view_mode,
                     sort_column,
                     sort_direction,
-                    is_loading: self.is_loading,
+                    is_loading: self.is_loading || self.search_loading,
                     load_error: self.load_error.as_deref(),
+                    search_active: self.search_active,
+                    search_hits: self.search_results.hits(),
+                    search_root,
                     theme: self.theme,
                     locale: self.locale,
                 },
@@ -2359,5 +2535,209 @@ impl ExplorerWindow {
             )
             .child(grid)
             .into_any_element()
+    }
+
+    fn clear_search_state(&mut self) {
+        self.search_debounce_seq = self.search_debounce_seq.wrapping_add(1);
+        self.search_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(cancel) = self.search_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.search_active = false;
+        self.search_loading = false;
+        self.search_results.clear();
+    }
+
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.clear_search_state();
+        if let Some(tab) = self
+            .app_state
+            .borrow_mut()
+            .window_mut(self.window_id)
+            .and_then(|w| w.active_tab_mut())
+        {
+            tab.clear_selection();
+        }
+        self.sync_preview(cx);
+        cx.notify();
+    }
+
+    fn toggle_search_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search_scope = self.search_scope.toggle();
+        if self.search_active {
+            let query = self.search_input.read(cx).value().to_string();
+            if query.trim().is_empty() {
+                self.clear_search(cx);
+            } else {
+                self.start_search(query, window, cx);
+            }
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn schedule_search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        if query.trim().is_empty() {
+            self.clear_search(cx);
+            return;
+        }
+        self.search_debounce_seq = self.search_debounce_seq.wrapping_add(1);
+        let seq = self.search_debounce_seq;
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.search_debounce_seq == seq {
+                    view.start_search(query, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn search_roots_for_scope(&self) -> Vec<PathBuf> {
+        match self.search_scope {
+            SearchScope::ActiveFolder => match self.active_location() {
+                Some(Location::Fs(path)) => vec![path],
+                _ => Vec::new(),
+            },
+            SearchScope::PinnedFolders => {
+                let mut roots = Vec::new();
+                for (_, path) in &self.sidebar.quick_access {
+                    if !roots.contains(path) {
+                        roots.push(path.clone());
+                    }
+                }
+                for path in &self.sidebar.pinned_unc_shares {
+                    if !roots.contains(path) {
+                        roots.push(path.clone());
+                    }
+                }
+                roots
+            }
+        }
+    }
+
+    fn start_search(&mut self, query: String, window: &mut Window, cx: &mut Context<Self>) {
+        let roots = self.search_roots_for_scope();
+        let generation = self.search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(prev) = self.search_cancel.take() {
+            prev.store(true, Ordering::Release);
+        }
+
+        if let Some(tab) = self
+            .app_state
+            .borrow_mut()
+            .window_mut(self.window_id)
+            .and_then(|w| w.active_tab_mut())
+        {
+            tab.clear_selection();
+        }
+        self.file_list.selection_anchor = None;
+        self.file_list.context_menu = None;
+        self.search_active = true;
+        self.search_results.begin_generation(generation);
+
+        if roots.is_empty() {
+            self.search_loading = false;
+            cx.notify();
+            return;
+        }
+
+        self.search_loading = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel = Some(Arc::clone(&cancel));
+        let (hit_tx, hit_rx) = unbounded::<SearchHit>();
+        let coordinator = Arc::clone(&self.services.search_coordinator);
+        let driver_cancel = Arc::clone(&cancel);
+
+        std::thread::Builder::new()
+            .name(format!("explorer-search-driver-{generation}"))
+            .spawn(move || {
+                for root in roots {
+                    if driver_cancel.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let handle = coordinator.start_search(&query, &root, hit_tx.clone());
+                    let _ = handle.wait();
+                }
+            })
+            .ok();
+
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let mut batch = Vec::new();
+                while let Ok(hit) = hit_rx.try_recv() {
+                    batch.push(hit);
+                    if batch.len() >= 128 {
+                        break;
+                    }
+                }
+                let disconnected = batch.is_empty()
+                    && matches!(hit_rx.try_recv(), Err(CrossbeamTryRecvError::Disconnected));
+
+                if !batch.is_empty() || disconnected {
+                    let alive = this
+                        .update(cx, |view, cx| {
+                            if view.search_gen.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            let mut changed = false;
+                            for hit in batch {
+                                if view.search_results.push_if_current(generation, hit) {
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                view.search_results.sort_by_score_desc();
+                            }
+                            if disconnected {
+                                view.search_loading = false;
+                            }
+                            if changed || disconnected {
+                                cx.notify();
+                            }
+                        })
+                        .is_ok();
+                    if !alive || disconnected {
+                        break;
+                    }
+                } else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod shell_search {
+    use super::*;
+    use compact_str::CompactString;
+    use explorer_fs::EntryFlags;
+    use explorer_search::SearchHit;
+
+    #[test]
+    fn ignores_hits_from_superseded_search_generation() {
+        let mut buffer = SearchResultsBuffer::new();
+        buffer.begin_generation(1);
+        buffer.begin_generation(2);
+
+        let stale_hit = SearchHit {
+            path: PathBuf::from(r"C:\stale\report.txt"),
+            name: CompactString::new("report.txt"),
+            size: 128,
+            modified_ns: 0,
+            flags: EntryFlags::from_win32_attrs(0),
+            score: 100,
+        };
+
+        assert!(!buffer.push_if_current(1, stale_hit));
+        assert_eq!(buffer.hits(), []);
     }
 }

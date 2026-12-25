@@ -1638,6 +1638,7 @@ dependencies = [
  "crossbeam-channel",
  "explorer-core",
  "explorer-fs",
+ "explorer-search",
  "gpui-kit",
  "image",
  "lru",

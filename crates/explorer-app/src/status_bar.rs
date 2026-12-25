@@ -13,6 +13,7 @@ pub fn render_status_bar(
     selected_items: usize,
     is_loading: bool,
     view_mode: ViewMode,
+    index_ready: bool,
     theme: FluentTheme,
     locale: Locale,
 ) -> AnyElement {
@@ -33,6 +34,11 @@ pub fn render_status_bar(
         ViewMode::List => tr(locale, TextKey::ViewList),
         ViewMode::LargeIcons => tr(locale, TextKey::ViewLargeIcons),
     };
+    let index_label = if index_ready {
+        tr(locale, TextKey::IndexStatusReady)
+    } else {
+        tr(locale, TextKey::IndexStatusIndexing)
+    };
 
     div()
         .h(px(26.0))
@@ -48,6 +54,28 @@ pub fn render_status_bar(
         .text_xs()
         .text_color(rgb(theme.text_muted))
         .child(div().child(summary))
-        .child(div().child(view_label))
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .text_color(rgb(if index_ready {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        }))
+                        .child(index_label),
+                )
+                .child(div().child(view_label)),
+        )
         .into_any_element()
 }

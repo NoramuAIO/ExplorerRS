@@ -15,6 +15,7 @@ use explorer_core::{Locale, SortColumn, SortDirection, TextKey, ViewMode, format
 use explorer_fs::{
     EntryFlags, ExtId, ExtInterner, FileEntry, IconCache, Location, RgbaImage, ThumbnailCache,
 };
+use explorer_search::SearchHit;
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
@@ -388,6 +389,7 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Option<Arc<RenderImage>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuAction {
     Open,
+    OpenFileLocation,
     Cut,
     Copy,
     Paste,
@@ -582,6 +584,9 @@ pub struct FileListRenderProps<'a> {
     pub sort_direction: SortDirection,
     pub is_loading: bool,
     pub load_error: Option<&'a str>,
+    pub search_active: bool,
+    pub search_hits: &'a [SearchHit],
+    pub search_root: Option<&'a Path>,
     pub theme: FluentTheme,
     pub locale: Locale,
 }
@@ -647,7 +652,26 @@ pub fn render_file_list(
         container = container.border_2().border_color(rgb(props.theme.accent));
     }
 
-    if props.entries.is_empty() && !props.is_loading {
+    if props.search_active {
+        if props.search_hits.is_empty() && !props.is_loading {
+            container = container.child(
+                div()
+                    .id("file-list-search-empty")
+                    .flex_1()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_sm()
+                    .text_color(rgb(props.theme.text_muted))
+                    .child(tr(props.locale, TextKey::SearchNoResults)),
+            );
+        } else {
+            container = container
+                .child(render_search_header(props.theme, props.locale))
+                .child(render_search_rows(state, props, &selected_set, &cb));
+        }
+    } else if props.entries.is_empty() && !props.is_loading {
         let empty_or_err = if let Some(err) = props.load_error {
             div()
                 .id("file-list-error")
@@ -1050,6 +1074,219 @@ fn render_row_item(
     row
 }
 
+fn relative_parent_display(path: &Path, search_root: Option<&Path>) -> String {
+    let Some(parent) = path.parent() else {
+        return String::new();
+    };
+    if let Some(root) = search_root
+        && let Ok(rel) = parent.strip_prefix(root)
+    {
+        let s = rel.to_string_lossy();
+        return if s.is_empty() {
+            ".".to_owned()
+        } else {
+            s.into_owned()
+        };
+    }
+    parent.to_string_lossy().into_owned()
+}
+
+fn render_search_header(theme: FluentTheme, locale: Locale) -> gpui_kit::Div {
+    let header_cell = |key: TextKey, width: Option<f32>, align_right: bool| {
+        let mut cell = div()
+            .h_full()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .text_xs()
+            .font_semibold()
+            .text_color(rgb(theme.text_muted));
+        if let Some(w) = width {
+            cell = cell.w(px(w)).flex_shrink_0();
+        } else {
+            cell = cell.flex_1().min_w(px(140.0));
+        }
+        if align_right {
+            cell = cell.justify_end();
+        }
+        cell.child(tr(locale, key))
+    };
+
+    div()
+        .h(px(28.0))
+        .w_full()
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .border_b_1()
+        .border_color(rgb(theme.border))
+        .bg(theme.bg_chrome())
+        .child(header_cell(TextKey::ColumnName, None, false))
+        .child(header_cell(TextKey::ColumnLocation, Some(220.0), false))
+        .child(header_cell(TextKey::ColumnModified, Some(150.0), false))
+        .child(header_cell(TextKey::ColumnSize, Some(96.0), true))
+}
+
+fn render_search_rows(
+    state: &FileListState,
+    props: &FileListRenderProps<'_>,
+    selected_set: &HashSet<usize>,
+    cb: &Rc<FileListCallbacks>,
+) -> AnyElement {
+    let hits = props.search_hits.to_vec();
+    let search_root = props.search_root.map(Path::to_path_buf);
+    let theme = props.theme;
+    let locale = props.locale;
+    let selected_set = selected_set.clone();
+    let cb = Rc::clone(cb);
+
+    uniform_list(
+        "search-results-rows",
+        hits.len(),
+        move |range, _window, _cx| {
+            let mut items = Vec::with_capacity(range.len());
+            for idx in range {
+                let Some(hit) = hits.get(idx) else {
+                    continue;
+                };
+                items.push(render_search_hit_row(
+                    idx,
+                    hit,
+                    search_root.as_deref(),
+                    selected_set.contains(&idx),
+                    theme,
+                    locale,
+                    &cb,
+                ));
+            }
+            items
+        },
+    )
+    .flex_1()
+    .size_full()
+    .track_scroll(&state.scroll_handle)
+    .into_any_element()
+}
+
+fn render_search_hit_row(
+    idx: usize,
+    hit: &SearchHit,
+    search_root: Option<&Path>,
+    is_selected: bool,
+    theme: FluentTheme,
+    locale: Locale,
+    cb: &Rc<FileListCallbacks>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let parent_rel = relative_parent_display(&hit.path, search_root);
+    let modified_text = format_modified_ns(hit.modified_ns);
+    let size_text = if hit.flags.is_dir() {
+        String::new()
+    } else {
+        format_bytes(hit.size, locale).to_string()
+    };
+    let cb_left = Rc::clone(cb);
+    let cb_right = Rc::clone(cb);
+
+    div()
+        .id(("search-hit-row", idx))
+        .h(px(DETAILS_ROW_HEIGHT))
+        .w_full()
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .bg(if is_selected {
+            theme.selection_bg()
+        } else {
+            theme.surface_translucent()
+        })
+        .hover(|s| {
+            if is_selected {
+                s
+            } else {
+                s.bg(theme.hover_bg())
+            }
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                if event.click_count >= 2 {
+                    (cb_left.on_open_index)(idx, window, cx);
+                } else {
+                    (cb_left.on_select)(
+                        idx,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                (cb_right.on_open_context_menu)(
+                    Some(idx),
+                    event.position,
+                    event.modifiers.shift,
+                    window,
+                    cx,
+                );
+            },
+        )
+        .child(
+            div()
+                .w(px(16.0))
+                .h(px(16.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .child(if hit.flags.is_dir() { "📁" } else { "📄" }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(140.0))
+                .truncate()
+                .text_xs()
+                .text_color(rgb(if hit.flags.contains(EntryFlags::HIDDEN) {
+                    theme.text_muted
+                } else {
+                    theme.text_primary
+                }))
+                .child(hit.name.to_string()),
+        )
+        .child(search_meta_cell(parent_rel, 220.0, false, theme))
+        .child(search_meta_cell(modified_text, 150.0, false, theme))
+        .child(search_meta_cell(size_text, 96.0, true, theme))
+}
+
+fn search_meta_cell(
+    text: String,
+    width: f32,
+    align_right: bool,
+    theme: FluentTheme,
+) -> gpui_kit::Div {
+    let mut cell = div()
+        .w(px(width))
+        .flex_shrink_0()
+        .truncate()
+        .text_xs()
+        .text_color(rgb(theme.text_muted));
+    if align_right {
+        cell = cell.flex().justify_end();
+    }
+    cell.child(text)
+}
+
 fn render_uniform_grid(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
@@ -1277,6 +1514,7 @@ fn render_grid_tile(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
     reason = "GPUI context menu overlay builder"
 )]
 pub fn render_context_menu_overlay(
@@ -1284,6 +1522,7 @@ pub fn render_context_menu_overlay(
     has_selection: bool,
     has_clipboard: bool,
     has_vscode: bool,
+    search_active: bool,
     theme: FluentTheme,
     locale: Locale,
     on_action: impl Fn(ContextMenuAction, &mut Window, &mut App) + 'static,
@@ -1340,7 +1579,16 @@ pub fn render_context_menu_overlay(
             TextKey::Open,
             ContextMenuAction::Open,
             has_selection,
-        ))
+        ));
+    if search_active && menu.target_index.is_some() {
+        panel = panel.child(item(
+            "ctx-open-location",
+            TextKey::OpenFileLocation,
+            ContextMenuAction::OpenFileLocation,
+            has_selection,
+        ));
+    }
+    panel = panel
         .child(item(
             "ctx-cut",
             TextKey::Cut,

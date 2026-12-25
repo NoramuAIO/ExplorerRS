@@ -10,6 +10,7 @@ compact_str = { workspace = true }
 crossbeam-channel = { workspace = true }
 explorer-core = { path = "../explorer-core" }
 explorer-fs = { path = "../explorer-fs" }
+explorer-search = { path = "../explorer-search" }
 gpui-kit = { version = "1.1", default-features = false, features = ["gpui-pre", "component"] }
 image = { version = "0.25", default-features = false }
 lru = { workspace = true }

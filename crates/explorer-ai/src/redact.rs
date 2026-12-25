@@ -187,16 +187,9 @@ fn match_tckn(rest: &str) -> Option<usize> {
 }
 
 fn match_credential_assignment(rest: &str) -> Option<(usize, usize)> {
-    let lower_prefix: String = rest
-        .chars()
-        .take(24)
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-
     let key_len = CREDENTIAL_KEYS
         .iter()
-        .find(|k| lower_prefix.starts_with(*k))
-        .map(|k| k.len())?;
+        .find_map(|key| strip_turkish_ci_prefix(rest, key))?;
 
     let mut idx = key_len;
     let bytes = rest.as_bytes();
@@ -237,6 +230,35 @@ fn match_credential_assignment(rest: &str) -> Option<(usize, usize)> {
     }
 }
 
+fn strip_turkish_ci_prefix(input: &str, ascii_lower_key: &str) -> Option<usize> {
+    let mut input_chars = input.char_indices();
+    let mut matched_end = 0usize;
+
+    for expected in ascii_lower_key.bytes() {
+        let (idx, ch) = input_chars.next()?;
+        let folded = fold_turkish_char(ch)?;
+        if folded != expected {
+            return None;
+        }
+        matched_end = idx + ch.len_utf8();
+    }
+
+    Some(matched_end)
+}
+
+const fn fold_turkish_char(ch: char) -> Option<u8> {
+    match ch {
+        'Ş' | 'ş' => Some(b's'),
+        'Ğ' | 'ğ' => Some(b'g'),
+        'İ' | 'I' | 'ı' => Some(b'i'),
+        'Ö' | 'ö' => Some(b'o'),
+        'Ü' | 'ü' => Some(b'u'),
+        'Ç' | 'ç' => Some(b'c'),
+        c if c.is_ascii() => Some((c as u8).to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 fn is_word_boundary_before(input: &str, pos: usize) -> bool {
     if pos == 0 {
         return true;
@@ -263,6 +285,7 @@ mod tests {
             "aws=AKIAIOSFODNN7EXAMPLE\n",
             "-----BEGIN RSA PRIVATE KEY-----\n",
             "password=SuperSecret123\n",
+            "şifre=1234\n",
             "token: my-bearer-token\n",
             "secret = \"top-secret\"\n",
             "IBAN: TR330006100519786457841326\n",

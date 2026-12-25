@@ -48,10 +48,6 @@ const SECRET_EXTENSIONS: &[&str] = &[
 
 const SECRET_EXACT_NAMES: &[&str] = &[
     ".env",
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    "id_dsa",
     "authorized_keys",
     "known_hosts",
     ".netrc",
@@ -67,13 +63,20 @@ const SECRET_EXACT_NAMES: &[&str] = &[
     "secrets.yaml",
     "secrets.yml",
     "secrets.json",
+    "login data",
+    "cookies",
+    "key4.db",
+    "logins.json",
 ];
+
+const SECRET_PREFIXES: &[&str] = &[".env", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"];
 
 const SECRET_KEYWORDS: &[&str] = &[
     "sifre",
     "parola",
     "password",
     "passwd",
+    "token",
     "secret",
     "apikey",
     "api_key",
@@ -111,9 +114,9 @@ pub fn detect_atomic_unit(entries: &[FileEntry]) -> Option<AtomicUnitKind> {
     let mut has_obsidian = false;
     let mut has_cargo = false;
     let mut has_package_json = false;
+    let mut has_node_modules = false;
     let mut has_go_mod = false;
     let mut has_python_marker = false;
-    let mut has_requirements_txt = false;
     let mut has_venv = false;
     let mut has_dotnet = false;
     let mut has_exe = false;
@@ -128,6 +131,7 @@ pub fn detect_atomic_unit(entries: &[FileEntry]) -> Option<AtomicUnitKind> {
             match name {
                 ".git" => has_git = true,
                 ".obsidian" => has_obsidian = true,
+                "node_modules" => has_node_modules = true,
                 ".venv" | "venv" => has_venv = true,
                 _ => {}
             }
@@ -139,7 +143,6 @@ pub fn detect_atomic_unit(entries: &[FileEntry]) -> Option<AtomicUnitKind> {
             "package.json" => has_package_json = true,
             "go.mod" => has_go_mod = true,
             "pyproject.toml" | "setup.py" => has_python_marker = true,
-            "requirements.txt" => has_requirements_txt = true,
             "unins000.exe" => has_unins = true,
             _ => {}
         }
@@ -165,11 +168,11 @@ pub fn detect_atomic_unit(entries: &[FileEntry]) -> Option<AtomicUnitKind> {
         Some(AtomicUnitKind::ObsidianVault)
     } else if has_cargo {
         Some(AtomicUnitKind::RustCrate)
-    } else if has_package_json {
+    } else if has_package_json || has_node_modules {
         Some(AtomicUnitKind::NodeProject)
     } else if has_go_mod {
         Some(AtomicUnitKind::GoModule)
-    } else if has_python_marker || (has_requirements_txt && has_venv) {
+    } else if has_python_marker || has_venv {
         Some(AtomicUnitKind::PythonProject)
     } else if has_dotnet {
         Some(AtomicUnitKind::DotNetSolution)
@@ -180,16 +183,24 @@ pub fn detect_atomic_unit(entries: &[FileEntry]) -> Option<AtomicUnitKind> {
     }
 }
 
-/// Returns `true` if `path` looks like a secret, key, credential, or password file.
+/// Returns `true` if `path` looks like a secret, key, credential, browser profile, or password file.
 #[must_use]
 pub fn is_secret_file(path: &Path) -> bool {
+    if is_browser_profile_path(path) {
+        return true;
+    }
+
     let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
 
     let lower = fold_turkish_lower(file_name);
 
-    if SECRET_EXACT_NAMES.contains(&lower.as_str()) || lower.starts_with(".env.") {
+    if SECRET_EXACT_NAMES.contains(&lower.as_str())
+        || SECRET_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+    {
         return true;
     }
 
@@ -201,6 +212,25 @@ pub fn is_secret_file(path: &Path) -> bool {
 
     let stem = lower.rsplit_once('.').map_or(lower.as_str(), |(s, _)| s);
     SECRET_KEYWORDS.iter().any(|kw| stem.contains(kw))
+}
+
+fn is_browser_profile_path(path: &Path) -> bool {
+    let mut prev_user_data = false;
+    let mut prev_firefox = false;
+    for component in path.components() {
+        if let Component::Normal(seg) = component {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            if prev_user_data && (lower == "default" || lower.starts_with("profile")) {
+                return true;
+            }
+            if prev_firefox && lower == "profiles" {
+                return true;
+            }
+            prev_user_data = lower == "user data";
+            prev_firefox = lower == "firefox" || lower == "mozilla";
+        }
+    }
+    false
 }
 
 fn fold_turkish_lower(input: &str) -> String {
@@ -307,6 +337,14 @@ mod tests {
             Some(AtomicUnitKind::InstalledApp)
         );
         assert_eq!(
+            detect_atomic_unit(&[make_entry("node_modules", true)]),
+            Some(AtomicUnitKind::NodeProject)
+        );
+        assert_eq!(
+            detect_atomic_unit(&[make_entry(".venv", true)]),
+            Some(AtomicUnitKind::PythonProject)
+        );
+        assert_eq!(
             detect_atomic_unit(&[
                 make_entry("photo.jpg", false),
                 make_entry("invoice.pdf", false)
@@ -319,14 +357,28 @@ mod tests {
     fn flags_env_pem_key_id_rsa_kdbx_and_turkish_sifre_as_secret() {
         assert!(is_secret_file(Path::new(".env")));
         assert!(is_secret_file(Path::new(".env.production")));
+        assert!(is_secret_file(Path::new(".envrc")));
         assert!(is_secret_file(Path::new("server.pem")));
         assert!(is_secret_file(Path::new("private.key")));
         assert!(is_secret_file(Path::new("id_rsa")));
+        assert!(is_secret_file(Path::new("id_rsa_work")));
         assert!(is_secret_file(Path::new("id_ed25519")));
+        assert!(is_secret_file(Path::new("id_ed25519.bak")));
         assert!(is_secret_file(Path::new("vault.kdbx")));
         assert!(is_secret_file(Path::new("banka_sifre.txt")));
         assert!(is_secret_file(Path::new("şifreler.docx")));
         assert!(is_secret_file(Path::new("parola_yedek.txt")));
+        assert!(is_secret_file(Path::new("my_token.txt")));
+        assert!(is_secret_file(Path::new("Login Data")));
+        assert!(is_secret_file(Path::new("Cookies")));
+        assert!(is_secret_file(Path::new("key4.db")));
+        assert!(is_secret_file(Path::new("logins.json")));
+        assert!(is_secret_file(Path::new(
+            r"D:\Backup\Chrome\User Data\Default\Preferences"
+        )));
+        assert!(is_secret_file(Path::new(
+            r"D:\Backup\Firefox\Profiles\abc.default-release\prefs.js"
+        )));
         assert!(!is_secret_file(Path::new("2026_Mart_Kira_Faturasi.pdf")));
     }
 }

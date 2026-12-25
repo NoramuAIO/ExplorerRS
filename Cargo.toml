@@ -4,6 +4,7 @@ members = [
     "crates/explorer-fs",
     "crates/explorer-core",
     "crates/explorer-shell-helper",
+    "crates/explorer-app",
     "xtask",
 ]
 

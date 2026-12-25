@@ -5,7 +5,6 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -13,20 +12,24 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_WRITE,
-    GetLastError, HANDLE, HLOCAL, LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_IO_PENDING, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, LocalFree, WAIT_OBJECT_0,
 };
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING,
-    ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
+    FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
     PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+use windows::Win32::System::Threading::{
+    CreateEventW, CreateMutexW, GetCurrentProcess, INFINITE, OpenProcessToken, ResetEvent,
+    SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
@@ -58,8 +61,16 @@ pub enum InstanceRole {
 
 struct OwnedHandle(HANDLE);
 
-// SAFETY: Win32 kernel `HANDLE`s (mutexes) are safe to close from another thread on Drop.
+// SAFETY: Win32 kernel `HANDLE`s (mutexes, pipes, events) are safe to send across threads.
 unsafe impl Send for OwnedHandle {}
+// SAFETY: Shared event handles are only signaled/waited on concurrently and closed on final drop.
+unsafe impl Sync for OwnedHandle {}
+
+impl OwnedHandle {
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -74,8 +85,7 @@ impl Drop for OwnedHandle {
 pub struct IpcServer {
     #[allow(dead_code)]
     rx: Receiver<IpcCommand>,
-    pipe_name: String,
-    shutdown: Arc<AtomicBool>,
+    shutdown_event: Arc<OwnedHandle>,
     listener_thread: Option<JoinHandle<()>>,
     _mutex: Option<OwnedHandle>,
 }
@@ -94,21 +104,27 @@ impl IpcServer {
 
     fn bind_with_mutex(pipe_name: &str, mutex: Option<OwnedHandle>) -> Result<Self> {
         let (tx, rx) = mpsc::channel();
-        let shutdown = Arc::new(AtomicBool::new(false));
+        // SAFETY: Creating an unnamed manual-reset, initially non-signaled Win32 event.
+        let shutdown_event = Arc::new(OwnedHandle(
+            unsafe { CreateEventW(None, true, false, None) }.context("CreateEventW failed")?,
+        ));
         let pipe_owned = pipe_name.to_owned();
-        let shutdown_thread = Arc::clone(&shutdown);
+        let shutdown_event_thread = Arc::clone(&shutdown_event);
 
-        // Create the first pipe instance synchronously so `bind` guarantees the pipe exists
-        // before returning to callers/tests.
+        // Create the first pipe instance and I/O event synchronously so `bind` guarantees the
+        // pipe exists before returning to callers/tests.
         let initial_pipe = create_pipe_instance(&pipe_owned)?;
-        let initial_raw = initial_pipe.0.0 as usize;
-        std::mem::forget(initial_pipe);
+        // SAFETY: Creating an unnamed manual-reset, initially non-signaled Win32 event.
+        let io_event = OwnedHandle(
+            unsafe { CreateEventW(None, true, false, None) }
+                .context("CreateEventW for overlapped I/O failed")?,
+        );
 
         let listener_thread = thread::Builder::new()
             .name("explorer-ipc-pipe".to_owned())
             .spawn(move || {
-                let mut next_pipe = Some(OwnedHandle(HANDLE(initial_raw as *mut c_void)));
-                while !shutdown_thread.load(Ordering::Acquire) {
+                let mut next_pipe = Some(initial_pipe);
+                while !is_event_signaled(shutdown_event_thread.raw()) {
                     let pipe = match next_pipe.take() {
                         Some(handle) => handle,
                         None => match create_pipe_instance(&pipe_owned) {
@@ -120,22 +136,24 @@ impl IpcServer {
                         },
                     };
 
-                    // SAFETY: `pipe.0` is a valid Named Pipe handle created by `CreateNamedPipeW`.
-                    let connected = match unsafe { ConnectNamedPipe(pipe.0, None) } {
-                        Ok(()) => true,
-                        Err(err) => err.code() == ERROR_PIPE_CONNECTED.to_hresult(),
-                    };
+                    let connected = connect_pipe_overlapped(
+                        pipe.raw(),
+                        io_event.raw(),
+                        shutdown_event_thread.raw(),
+                    );
 
-                    if shutdown_thread.load(Ordering::Acquire) {
-                        // SAFETY: `pipe.0` is valid; ignore disconnect errors during shutdown.
-                        let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+                    if is_event_signaled(shutdown_event_thread.raw()) {
+                        // SAFETY: `pipe.raw()` is valid; ignore disconnect errors during shutdown.
+                        let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
                         break;
                     }
 
                     if connected {
-                        match read_frame(pipe.0) {
+                        match read_frame(pipe.raw(), io_event.raw(), shutdown_event_thread.raw()) {
                             Ok(cmd) => {
                                 if tx.send(cmd).is_err() {
+                                    // SAFETY: `pipe.raw()` is a connected server pipe handle.
+                                    let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
                                     break;
                                 }
                             }
@@ -143,8 +161,8 @@ impl IpcServer {
                                 tracing::debug!(?err, "failed to read IPC frame from named pipe");
                             }
                         }
-                        // SAFETY: `pipe.0` is a connected server pipe handle.
-                        let _ = unsafe { DisconnectNamedPipe(pipe.0) };
+                        // SAFETY: `pipe.raw()` is a connected server pipe handle.
+                        let _ = unsafe { DisconnectNamedPipe(pipe.raw()) };
                     }
                 }
             })
@@ -152,8 +170,7 @@ impl IpcServer {
 
         Ok(Self {
             rx,
-            pipe_name: pipe_name.to_owned(),
-            shutdown,
+            shutdown_event,
             listener_thread: Some(listener_thread),
             _mutex: mutex,
         })
@@ -169,24 +186,8 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        // Wake `ConnectNamedPipe` by opening a dummy client connection if the listener is waiting.
-        let wide = to_wide_null(&self.pipe_name);
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe path.
-        if let Ok(handle) = unsafe {
-            CreateFileW(
-                PCWSTR(wide.as_ptr()),
-                GENERIC_WRITE.0,
-                FILE_SHARE_NONE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                None,
-            )
-        } {
-            // SAFETY: `handle` was just returned by `CreateFileW`.
-            let _ = unsafe { CloseHandle(handle) };
-        }
+        // SAFETY: `self.shutdown_event.0` is a valid manual-reset Win32 event handle.
+        let _ = unsafe { SetEvent(self.shutdown_event.0) };
         if let Some(handle) = self.listener_thread.take() {
             let _ = handle.join();
         }
@@ -282,7 +283,7 @@ fn create_pipe_instance(pipe_name: &str) -> Result<OwnedHandle> {
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(wide.as_ptr()),
-            FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX),
+            FILE_FLAGS_AND_ATTRIBUTES(PIPE_ACCESS_DUPLEX) | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
             PIPE_UNLIMITED_INSTANCES,
             PIPE_BUFFER_BYTES,
@@ -295,6 +296,52 @@ fn create_pipe_instance(pipe_name: &str) -> Result<OwnedHandle> {
         return Err(windows::core::Error::from_thread()).context("CreateNamedPipeW failed");
     }
     Ok(OwnedHandle(handle))
+}
+
+fn is_event_signaled(event: HANDLE) -> bool {
+    // SAFETY: `event` is a valid Win32 event handle.
+    unsafe { WaitForSingleObject(event, 0) == WAIT_OBJECT_0 }
+}
+
+fn connect_pipe_overlapped(pipe: HANDLE, io_event: HANDLE, shutdown_event: HANDLE) -> bool {
+    // SAFETY: `io_event` is a valid manual-reset Win32 event handle.
+    let _ = unsafe { ResetEvent(io_event) };
+    let mut overlapped = OVERLAPPED {
+        hEvent: io_event,
+        ..Default::default()
+    };
+
+    // SAFETY: `pipe` is a valid overlapped Named Pipe handle and `overlapped` outlives any pending I/O.
+    match unsafe { ConnectNamedPipe(pipe, Some(&raw mut overlapped)) } {
+        Ok(()) => true,
+        Err(err) if err.code() == ERROR_PIPE_CONNECTED.to_hresult() => true,
+        Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
+            let handles = [io_event, shutdown_event];
+            // SAFETY: `handles` contains two valid Win32 event handles.
+            let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            if wait == WAIT_OBJECT_0 {
+                let mut transferred = 0u32;
+                // SAFETY: `pipe` and `overlapped` are valid and `io_event` is signaled.
+                unsafe {
+                    GetOverlappedResult(pipe, &raw const overlapped, &raw mut transferred, false)
+                }
+                .is_ok()
+            } else {
+                // SAFETY: Cancel pending overlapped connect before `overlapped` leaves scope.
+                let _ = unsafe { CancelIoEx(pipe, Some(&raw const overlapped)) };
+                let mut transferred = 0u32;
+                // SAFETY: Wait for cancellation completion so kernel no longer references `overlapped`.
+                let _ = unsafe {
+                    GetOverlappedResult(pipe, &raw const overlapped, &raw mut transferred, true)
+                };
+                false
+            }
+        }
+        Err(err) => {
+            tracing::debug!(?err, "ConnectNamedPipe failed");
+            false
+        }
+    }
 }
 
 fn open_pipe_client(wide_pipe: &[u16]) -> Result<HANDLE> {
@@ -336,13 +383,55 @@ fn write_all_pipe(handle: HANDLE, mut buf: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_exact_pipe(handle: HANDLE, buf: &mut [u8]) -> Result<()> {
+fn read_exact_pipe(
+    handle: HANDLE,
+    buf: &mut [u8],
+    io_event: HANDLE,
+    shutdown_event: HANDLE,
+) -> Result<()> {
     let mut offset = 0usize;
     while offset < buf.len() {
+        // SAFETY: `io_event` is a valid manual-reset Win32 event handle.
+        let _ = unsafe { ResetEvent(io_event) };
+        let mut overlapped = OVERLAPPED {
+            hEvent: io_event,
+            ..Default::default()
+        };
         let mut read = 0u32;
-        // SAFETY: `handle` is valid and `&mut buf[offset..]` is a valid mutable slice.
-        unsafe { ReadFile(handle, Some(&mut buf[offset..]), Some(&raw mut read), None) }
-            .context("ReadFile failed on named pipe")?;
+        // SAFETY: `handle` is valid, `&mut buf[offset..]` is valid, and `overlapped` outlives any pending I/O.
+        let res = unsafe {
+            ReadFile(
+                handle,
+                Some(&mut buf[offset..]),
+                Some(&raw mut read),
+                Some(&raw mut overlapped),
+            )
+        };
+        if let Err(err) = res {
+            if err.code() == ERROR_IO_PENDING.to_hresult() {
+                let handles = [io_event, shutdown_event];
+                // SAFETY: `handles` contains two valid Win32 event handles.
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+                if wait == WAIT_OBJECT_0 {
+                    // SAFETY: `handle` and `overlapped` are valid and `io_event` is signaled.
+                    unsafe {
+                        GetOverlappedResult(handle, &raw const overlapped, &raw mut read, false)
+                    }
+                    .context("GetOverlappedResult failed on named pipe read")?;
+                } else {
+                    // SAFETY: Cancel pending overlapped read before `overlapped` and `buf` leave scope.
+                    let _ = unsafe { CancelIoEx(handle, Some(&raw const overlapped)) };
+                    let mut ignored = 0u32;
+                    // SAFETY: Wait for cancellation completion so kernel no longer references `overlapped`.
+                    let _ = unsafe {
+                        GetOverlappedResult(handle, &raw const overlapped, &raw mut ignored, true)
+                    };
+                    bail!("named pipe read cancelled due to shutdown");
+                }
+            } else {
+                return Err(err).context("ReadFile failed on named pipe");
+            }
+        }
         if read == 0 {
             bail!("unexpected EOF reading from named pipe");
         }
@@ -351,15 +440,15 @@ fn read_exact_pipe(handle: HANDLE, buf: &mut [u8]) -> Result<()> {
     Ok(())
 }
 
-fn read_frame(handle: HANDLE) -> Result<IpcCommand> {
+fn read_frame(handle: HANDLE, io_event: HANDLE, shutdown_event: HANDLE) -> Result<IpcCommand> {
     let mut len_buf = [0u8; 4];
-    read_exact_pipe(handle, &mut len_buf)?;
+    read_exact_pipe(handle, &mut len_buf, io_event, shutdown_event)?;
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_FRAME_BYTES {
         bail!("invalid IPC frame length {len}");
     }
     let mut payload = vec![0u8; len];
-    read_exact_pipe(handle, &mut payload)?;
+    read_exact_pipe(handle, &mut payload, io_event, shutdown_event)?;
     serde_json::from_slice(&payload).context("failed to deserialize IPC command JSON")
 }
 
@@ -413,16 +502,23 @@ fn to_wide_null(s: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::*;
 
-    #[test]
-    fn secondary_forwards_turkish_unicode_path_to_primary_server() -> Result<()> {
+    fn unique_test_pipe_name(suffix: &str) -> String {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let pipe_name = format!(r"\\.\pipe\ExplorerRS-Test-{nanos}-{}", std::process::id());
+        format!(
+            r"\\.\pipe\ExplorerRS-Test-{suffix}-{nanos}-{}",
+            std::process::id()
+        )
+    }
+
+    #[test]
+    fn secondary_forwards_turkish_unicode_path_to_primary_server() -> Result<()> {
+        let pipe_name = unique_test_pipe_name("unicode");
         let server = IpcServer::bind(&pipe_name)?;
 
         let expected = IpcCommand::OpenTab {
@@ -435,6 +531,44 @@ mod tests {
             .recv_timeout(Duration::from_millis(250))
             .context("receive command within 250ms")?;
         assert_eq!(received, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn drop_shuts_down_idle_and_active_servers_without_blocking() -> Result<()> {
+        // Drop immediately while idle in `ConnectNamedPipe`.
+        let idle_pipe = unique_test_pipe_name("drop-idle");
+        let idle_server = IpcServer::bind(&idle_pipe)?;
+        let start = Instant::now();
+        drop(idle_server);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "idle IpcServer::drop took too long: {:?}",
+            start.elapsed()
+        );
+
+        // Repeatedly send a command and drop immediately to exercise the post-disconnect window.
+        for i in 0..10 {
+            let pipe_name = unique_test_pipe_name(&format!("drop-active-{i}"));
+            let server = IpcServer::bind(&pipe_name)?;
+            let cmd = IpcCommand::OpenWindow {
+                path: Some(PathBuf::from(r"C:\Windows")),
+            };
+            send_command(&pipe_name, &cmd)?;
+            let received = server
+                .receiver()
+                .recv_timeout(Duration::from_millis(250))
+                .context("receive command before drop")?;
+            assert_eq!(received, cmd);
+
+            let drop_start = Instant::now();
+            drop(server);
+            assert!(
+                drop_start.elapsed() < Duration::from_secs(1),
+                "active IpcServer::drop iteration {i} took too long: {:?}",
+                drop_start.elapsed()
+            );
+        }
         Ok(())
     }
 }

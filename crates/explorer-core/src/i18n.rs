@@ -399,6 +399,10 @@ define_text_keys! {
     AiEditFolderName => ("Klasör adını düzenle", "Edit folder name"),
     /// Button to dismiss a notification banner.
     AiDismiss => ("Kapat", "Dismiss"),
+    /// Unit label for committed/restored move counts in AI history and recovery banners.
+    AiMovesCount => ("taşıma", "moves"),
+    /// Unit label for removed/created directory counts in AI undo banners.
+    AiDirsCount => ("klasör", "dirs"),
 
     /// Settings section heading for AI provider profiles.
     SettingsProviderProfiles => ("AI Sağlayıcı Profilleri", "AI Provider Profiles"),

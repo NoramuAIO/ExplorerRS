@@ -1107,13 +1107,15 @@ mod tests {
         let en_payload = build_prompt_payload(&en_req, false);
         assert!(en_payload.system_instruction.contains("(en)"));
 
-        insta::assert_yaml_snapshot!(
-            "prompt_payload_cloud_vs_local",
-            json!({
-                "cloud": cloud_payload,
-                "local": local_payload,
-            })
-        );
+        insta::with_settings!({ sort_maps => true }, {
+            insta::assert_yaml_snapshot!(
+                "prompt_payload_cloud_vs_local",
+                json!({
+                    "cloud": cloud_payload,
+                    "local": local_payload,
+                })
+            );
+        });
     }
 
     #[test]

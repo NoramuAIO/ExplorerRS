@@ -2935,9 +2935,10 @@ impl ExplorerWindow {
                         .font_semibold()
                         .text_color(rgb(self.theme.text_primary))
                         .child(format!(
-                            "⚠ {} ({} moves)",
+                            "⚠ {} ({} {})",
                             tr(self.locale, TextKey::AiIncompleteRecoveryBanner),
-                            first_tx.committed_moves
+                            first_tx.committed_moves,
+                            tr(self.locale, TextKey::AiMovesCount),
                         )),
                 )
                 .child(
@@ -3247,7 +3248,10 @@ impl ExplorerWindow {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_check = Arc::clone(&cancel);
         self.ai_drawer.cancel_flag = Arc::clone(&cancel);
+        self.ai_drawer.op_gen = self.ai_drawer.op_gen.wrapping_add(1);
+        let op_gen = self.ai_drawer.op_gen;
         self.ai_drawer.stage = AiDrawerStage::Scanning;
         self.ai_drawer.last_undo_report = None;
         cx.notify();
@@ -3263,6 +3267,9 @@ impl ExplorerWindow {
                 .spawn(async move { scan_for_organization(&cfg, &interner, &cancel) })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
+                if cancel_check.load(Ordering::Acquire) || view.ai_drawer.op_gen != op_gen {
+                    return;
+                }
                 match res {
                     Ok(snapshot) => {
                         view.ai_drawer
@@ -3293,7 +3300,10 @@ impl ExplorerWindow {
         cx: &mut Context<Self>,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_check = Arc::clone(&cancel);
         self.ai_drawer.cancel_flag = Arc::clone(&cancel);
+        self.ai_drawer.op_gen = self.ai_drawer.op_gen.wrapping_add(1);
+        let op_gen = self.ai_drawer.op_gen;
         self.ai_drawer.payload_preview_open = false;
         self.ai_drawer.stage = AiDrawerStage::Planning;
         cx.notify();
@@ -3322,6 +3332,9 @@ impl ExplorerWindow {
                 })
                 .await;
             let _ = this.update_in(cx, |view, _, cx| {
+                if cancel_check.load(Ordering::Acquire) || view.ai_drawer.op_gen != op_gen {
+                    return;
+                }
                 match res {
                     Ok(validated) => view.ai_drawer.set_validated_plan(validated),
                     Err(err) => view.ai_drawer.stage = AiDrawerStage::Error(err.to_string()),
@@ -3348,7 +3361,10 @@ impl ExplorerWindow {
         };
 
         let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_check = Arc::clone(&cancel);
         self.ai_drawer.cancel_flag = Arc::clone(&cancel);
+        self.ai_drawer.op_gen = self.ai_drawer.op_gen.wrapping_add(1);
+        let op_gen = self.ai_drawer.op_gen;
         self.ai_drawer.exec_progress = None;
         let store = Arc::clone(&self.journal_store);
         let affected_dirs = self.ai_drawer.affected_directories();
@@ -3362,7 +3378,11 @@ impl ExplorerWindow {
         cx.spawn_in(window, async move |this, cx| {
             while !bg.is_ready() {
                 while let Ok(p) = prog_rx.try_recv() {
+                    let cc = Arc::clone(&cancel_check);
                     let _ = this.update_in(cx, |view, _, cx| {
+                        if cc.load(Ordering::Acquire) || view.ai_drawer.op_gen != op_gen {
+                            return;
+                        }
                         view.ai_drawer.exec_progress = Some(p);
                         cx.notify();
                     });
@@ -3373,6 +3393,9 @@ impl ExplorerWindow {
             }
             let res = bg.await;
             let _ = this.update_in(cx, |view, window, cx| {
+                if cancel_check.load(Ordering::Acquire) || view.ai_drawer.op_gen != op_gen {
+                    return;
+                }
                 view.ai_drawer.exec_progress = None;
                 match res {
                     Ok(report) => {

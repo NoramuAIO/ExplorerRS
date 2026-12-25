@@ -94,6 +94,8 @@ pub struct AiDrawerState {
     pub last_undo_report: Option<UndoReport>,
     /// Cooperative cancellation flag shared with background scan/plan/exec workers.
     pub cancel_flag: Arc<AtomicBool>,
+    /// Monotonic generation counter incremented on each new operation or cancellation.
+    pub op_gen: u64,
     /// Snapshot held temporarily when a local provider auto-proceeds directly to `Planning`.
     pub pending_local_snapshot: Option<ScanSnapshot>,
 }
@@ -118,6 +120,7 @@ impl Default for AiDrawerState {
             recent_transactions: Vec::new(),
             last_undo_report: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            op_gen: 0,
             pending_local_snapshot: None,
         }
     }
@@ -280,7 +283,8 @@ impl AiDrawerState {
 
     /// Resets the workflow stage back to [`AiDrawerStage::Idle`].
     pub fn reset_to_idle(&mut self) {
-        self.cancel_flag.store(true, Ordering::Relaxed);
+        self.cancel_flag.store(true, Ordering::Release);
+        self.op_gen = self.op_gen.wrapping_add(1);
         self.stage = AiDrawerStage::Idle;
         self.payload_preview_open = false;
         self.editing_category = None;
@@ -693,10 +697,11 @@ fn render_idle_stage(
                 .text_xs()
                 .text_color(rgb(theme.text_primary))
                 .child(format!(
-                    "{}: {} ({} dirs)",
+                    "{}: {} ({} {})",
                     tr(locale, TextKey::AiUndo),
                     undo.restored_moves,
-                    undo.removed_dirs
+                    undo.removed_dirs,
+                    tr(locale, TextKey::AiDirsCount),
                 )),
         );
     }
@@ -1099,7 +1104,11 @@ fn render_idle_stage(
                         div()
                             .text_xs()
                             .text_color(rgb(theme.text_primary))
-                            .child(format!("{} moves", tx.committed_moves)),
+                            .child(format!(
+                                "{} {}",
+                                tx.committed_moves,
+                                tr(locale, TextKey::AiMovesCount)
+                            )),
                     )
                     .child(
                         pill_btn(
@@ -1844,5 +1853,24 @@ mod tests {
         state.toggle_category_ops(&[0, 1]);
         assert!(state.approval.enabled_op_ids.contains(&0));
         assert!(state.approval.enabled_op_ids.contains(&1));
+    }
+
+    #[test]
+    fn reset_to_idle_sets_cancel_and_bumps_op_gen() {
+        use std::sync::atomic::Ordering;
+
+        let mut state = AiDrawerState {
+            stage: AiDrawerStage::Scanning,
+            ..AiDrawerState::default()
+        };
+        let prev_gen = state.op_gen;
+        let flag = std::sync::Arc::clone(&state.cancel_flag);
+        assert!(!flag.load(Ordering::Acquire));
+
+        state.reset_to_idle();
+
+        assert!(matches!(state.stage, AiDrawerStage::Idle));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(state.op_gen, prev_gen.wrapping_add(1));
     }
 }

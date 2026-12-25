@@ -510,6 +510,38 @@ pub fn open_properties_dialog(path: &Path, owner_hwnd: Option<isize>) -> Result<
     })
 }
 
+/// Opens `path` using its default Windows Shell association (`ShellExecuteExW` with `"open"`).
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+pub fn open_path_default(path: &Path, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    let path_wide = to_shell_wide_path(path)?;
+    let cb_size = shell_execute_info_size()?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: cb_size,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Launching a file or folder with its default Windows Shell association via ShellExecuteExW"
+    )]
+    // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` points to a static UTF-16
+    // literal and `lpFile` points to `path_wide`, which stays alive for the call.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+        api: "ShellExecuteExW",
+        code: win32_code_from_error(&err),
+        path: Some(path.to_path_buf()),
+    })
+}
+
 /// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on
 /// `"shell:RecycleBinFolder"`).
 ///

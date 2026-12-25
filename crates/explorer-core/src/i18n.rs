@@ -202,6 +202,23 @@ define_text_keys! {
     KindFile => ("Dosya", "File"),
     /// Empty directory placeholder message.
     EmptyFolder => ("Bu klasör boş", "This folder is empty"),
+    /// Filename validation error when the name is empty or whitespace-only.
+    InvalidFilenameEmpty => ("Dosya adı boş olamaz", "Filename cannot be empty"),
+    /// Filename validation error when the name contains illegal Win32 characters.
+    InvalidFilenameChars => (
+        "Dosya adı şu karakterleri içeremez: < > : \" / \\ | ? *",
+        "Filename cannot contain: < > : \" / \\ | ? *"
+    ),
+    /// Filename validation error when the name ends with a space or dot.
+    InvalidFilenameTrailing => (
+        "Dosya adı boşluk veya nokta ile bitemez",
+        "Filename cannot end with a space or dot"
+    ),
+    /// Filename validation error when the name matches a reserved Windows device name.
+    InvalidFilenameReserved => (
+        "Bu ad Windows tarafından ayrılmıştır",
+        "This name is reserved by Windows"
+    ),
 
     /// Preview drawer toggle label.
     Preview => ("Önizleme", "Preview"),

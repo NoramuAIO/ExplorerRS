@@ -3,29 +3,41 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
-use crossbeam_channel::TryRecvError as CrossbeamTryRecvError;
+use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError};
 use explorer_core::{
-    AppState, CloseTabOutcome, Locale, RightDrawer, SortColumn, SortDirection, TextKey, ViewMode,
-    WindowId, detect_system_locale, sort_entries, tr,
+    AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, Locale, RightDrawer, SortColumn,
+    SortDirection, TextKey, ViewMode, WindowId, detect_system_locale, sort_entries, tr,
 };
 use explorer_fs::{
-    DirChunk, DirWatcher, ExtInterner, FileEntry, Location, ReadOptions, WatchEvent, list_zip_dir,
+    DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
+    IconCache, Location, OleDragDropBridge, ReadOptions, ShellOpKind, ShellOpWorker,
+    ThumbnailCache, WatchEvent, list_zip_dir, open_path_default, open_properties_dialog,
     stream_directory,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Render, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowBackgroundAppearance, div, px, rgb,
+    IntoElement, ParentElement, Pixels, Point, Render, Styled, Subscription, Task, TaskExt,
+    WeakEntity, Window, WindowBackgroundAppearance, div, px, rgb,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use crate::file_list::{
+    CancelInlineEdit, ContextMenuAction, ContextMenuState, CopySelected, CutSelected,
+    DeletePermanentSelected, DeleteSelected, FileListCallbacks, FileListRenderProps, FileListState,
+    NewFolder, OpenProperties, OpenSelected, PasteClipboard, RenameSelected, SelectAll,
+    ShellMenuRequestPayload, UndoAction, UndoFileOp, find_vscode_executable, open_in_terminal,
+    open_in_vscode, render_context_menu_overlay, render_file_list, spawn_shell_menu_helper,
+    validate_windows_filename,
+};
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::sidebar::{SidebarState, render_sidebar};
 use crate::status_bar::render_status_bar;
@@ -39,6 +51,17 @@ use crate::toolbar::{
 };
 use crate::win32_chrome::apply_mica_alt_to_window;
 
+/// Shared application-wide caches and background shell operation worker.
+#[derive(Clone)]
+pub struct SharedServices {
+    /// Byte-bounded Win32 extension icon cache.
+    pub icon_cache: Arc<IconCache>,
+    /// Byte-bounded cloud-safe Win32 thumbnail cache.
+    pub thumbnail_cache: Arc<ThumbnailCache>,
+    /// Dedicated STA `IFileOperation` worker thread.
+    pub shell_op_worker: Option<Arc<ShellOpWorker>>,
+}
+
 /// Registry mapping open [`WindowId`]s to their GPUI window handle and weak view entity.
 pub type WindowRegistry =
     Rc<RefCell<HashMap<WindowId, (AnyWindowHandle, WeakEntity<ExplorerWindow>)>>>;
@@ -47,6 +70,7 @@ pub type WindowRegistry =
 pub fn open_explorer_window(
     app_state: Rc<RefCell<AppState>>,
     registry: WindowRegistry,
+    services: SharedServices,
     window_id: WindowId,
     cx: &mut App,
 ) -> Task<anyhow::Result<(AnyWindowHandle, Entity<ExplorerWindow>)>> {
@@ -61,11 +85,13 @@ pub fn open_explorer_window(
         }
 
         let reg_for_view = Rc::clone(&registry);
-        let entity =
-            cx.new(|cx| ExplorerWindow::new(window_id, app_state, reg_for_view, window, cx));
-        registry
-            .borrow_mut()
-            .insert(window_id, (window.window_handle(), entity.downgrade()));
+        let entity = cx.new(|cx| {
+            ExplorerWindow::new(window_id, app_state, reg_for_view, services, window, cx)
+        });
+        registry.borrow_mut().insert(
+            window_id,
+            (Window::window_handle(window), entity.downgrade()),
+        );
         entity
     })
 }
@@ -75,6 +101,7 @@ pub fn spawn_ipc_listener(
     server: IpcServer,
     app_state: Rc<RefCell<AppState>>,
     registry: WindowRegistry,
+    services: SharedServices,
     cx: &mut App,
 ) {
     cx.spawn(async move |cx| {
@@ -82,7 +109,7 @@ pub fn spawn_ipc_listener(
             match server.receiver().try_recv() {
                 Ok(cmd) => {
                     cx.update(|cx| {
-                        dispatch_ipc_command(cmd, &app_state, &registry, cx);
+                        dispatch_ipc_command(cmd, &app_state, &registry, &services, cx);
                     });
                 }
                 Err(TryRecvError::Empty) => {
@@ -101,6 +128,7 @@ fn dispatch_ipc_command(
     cmd: IpcCommand,
     app_state: &Rc<RefCell<AppState>>,
     registry: &WindowRegistry,
+    services: &SharedServices,
     cx: &mut App,
 ) {
     match cmd {
@@ -123,16 +151,55 @@ fn dispatch_ipc_command(
                 });
             } else {
                 let new_win_id = app_state.borrow_mut().open_window(loc);
-                open_explorer_window(Rc::clone(app_state), Rc::clone(registry), new_win_id, cx)
-                    .detach_and_log_err(cx);
+                open_explorer_window(
+                    Rc::clone(app_state),
+                    Rc::clone(registry),
+                    services.clone(),
+                    new_win_id,
+                    cx,
+                )
+                .detach_and_log_err(cx);
             }
         }
         IpcCommand::OpenWindow { path } => {
             let loc = path.map_or(Location::ThisPc, Location::Fs);
             let new_win_id = app_state.borrow_mut().open_window(loc);
-            open_explorer_window(Rc::clone(app_state), Rc::clone(registry), new_win_id, cx)
-                .detach_and_log_err(cx);
+            open_explorer_window(
+                Rc::clone(app_state),
+                Rc::clone(registry),
+                services.clone(),
+                new_win_id,
+                cx,
+            )
+            .detach_and_log_err(cx);
         }
+    }
+}
+
+enum OleDropEvent {
+    DragOver(bool),
+    Drop(Vec<PathBuf>, DropEffect),
+}
+
+struct WindowDropSink {
+    tx: Sender<OleDropEvent>,
+}
+
+impl DropSink for WindowDropSink {
+    fn on_drag_over(&self, active: bool) {
+        let _ = self.tx.send(OleDropEvent::DragOver(active));
+    }
+
+    fn on_drop(&self, paths: Vec<PathBuf>, effect: DropEffect) {
+        let _ = self.tx.send(OleDropEvent::Drop(paths, effect));
+    }
+}
+
+fn window_hwnd(window: &Window) -> Option<isize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(win32.hwnd.get()),
+        _ => None,
     }
 }
 
@@ -141,12 +208,16 @@ pub struct ExplorerWindow {
     window_id: WindowId,
     app_state: Rc<RefCell<AppState>>,
     registry: WindowRegistry,
+    services: SharedServices,
     entries: Arc<Vec<FileEntry>>,
     interner: Arc<ExtInterner>,
     watcher: Option<DirWatcher>,
     scan_gen: Arc<AtomicU64>,
     is_loading: bool,
     sidebar: SidebarState,
+    pub(crate) file_list: FileListState,
+    _drop_target: Option<DropTargetRegistration>,
+    has_vscode: bool,
     theme: FluentTheme,
     locale: Locale,
     address_editing: bool,
@@ -169,10 +240,15 @@ impl Drop for ExplorerWindow {
 
 impl ExplorerWindow {
     /// Constructs a new [`ExplorerWindow`] and starts loading its initial active tab.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Initializes window state, inputs, OLE drop target, and action listeners"
+    )]
     pub fn new(
         window_id: WindowId,
         app_state: Rc<RefCell<AppState>>,
         registry: WindowRegistry,
+        services: SharedServices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -193,6 +269,7 @@ impl ExplorerWindow {
                 .placeholder(tr(locale, TextKey::SearchPlaceholder))
                 .clean_on_escape()
         });
+        let rename_input = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -212,6 +289,20 @@ impl ExplorerWindow {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &rename_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    let new_name = input.read(cx).value().to_string();
+                    this.commit_inline_rename(&new_name, window, cx);
+                }
+                InputEvent::Blur => {
+                    this.cancel_inline_rename(cx);
+                }
+                _ => {}
+            },
+        ));
 
         let entity_weak = cx.entity().downgrade();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
@@ -220,16 +311,60 @@ impl ExplorerWindow {
             });
         }));
 
+        let (drop_tx, drop_rx) = crossbeam_channel::bounded::<OleDropEvent>(16);
+        let drop_target = window_hwnd(window).and_then(|hwnd| {
+            OleDragDropBridge::register_drop_target(hwnd, Arc::new(WindowDropSink { tx: drop_tx }))
+                .ok()
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                match drop_rx.try_recv() {
+                    Ok(ev) => {
+                        let _ = this.update(cx, |view, cx| match ev {
+                            OleDropEvent::DragOver(active) => {
+                                if view.file_list.drop_highlight != active {
+                                    view.file_list.drop_highlight = active;
+                                    cx.notify();
+                                }
+                            }
+                            OleDropEvent::Drop(paths, effect) => {
+                                view.file_list.drop_highlight = false;
+                                view.handle_ole_drop(paths, effect, cx);
+                            }
+                        });
+                    }
+                    Err(CrossbeamTryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(32))
+                            .await;
+                    }
+                    Err(CrossbeamTryRecvError::Disconnected) => break,
+                }
+            }
+        })
+        .detach();
+
+        let file_list = FileListState::new(
+            Arc::clone(&services.icon_cache),
+            Arc::clone(&services.thumbnail_cache),
+            rename_input,
+            cx.focus_handle(),
+        );
+
         let mut shell = Self {
             window_id,
             app_state,
             registry,
+            services,
             entries: Arc::new(Vec::new()),
             interner: Arc::new(ExtInterner::new()),
             watcher: None,
             scan_gen: Arc::new(AtomicU64::new(0)),
             is_loading: false,
             sidebar: SidebarState::load(pinned_unc_shares),
+            file_list,
+            _drop_target: drop_target,
+            has_vscode: find_vscode_executable().is_some(),
             theme: FluentTheme::for_preference(theme_pref),
             locale,
             address_editing: false,
@@ -243,6 +378,12 @@ impl ExplorerWindow {
         shell.start_directory_load(window, cx);
 
         shell
+    }
+
+    /// Returns the active directory scan generation counter for stale-task cancellation.
+    #[must_use]
+    pub fn active_generation(&self) -> u64 {
+        self.scan_gen.load(Ordering::Acquire)
     }
 
     fn open_tab_at(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
@@ -705,7 +846,8 @@ impl ExplorerWindow {
         let new_win_id = self.app_state.borrow_mut().open_window(Location::ThisPc);
         let app_state = Rc::clone(&self.app_state);
         let registry = Rc::clone(&self.registry);
-        open_explorer_window(app_state, registry, new_win_id, cx).detach_and_log_err(cx);
+        let services = self.services.clone();
+        open_explorer_window(app_state, registry, services, new_win_id, cx).detach_and_log_err(cx);
     }
 
     fn on_focus_address_bar(
@@ -750,9 +892,692 @@ impl ExplorerWindow {
     ) {
         self.toggle_drawer(RightDrawer::AiOrganizer, cx);
     }
+
+    fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let count = self.entries.len();
+        let mut state = self.app_state.borrow_mut();
+        if let Some(tab) = state
+            .window_mut(self.window_id)
+            .and_then(|w| w.active_tab_mut())
+        {
+            tab.set_selection(0..count);
+        }
+        cx.notify();
+    }
+
+    fn on_rename_selected(
+        &mut self,
+        _: &RenameSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_inline_rename(window, cx);
+    }
+
+    fn on_new_folder(&mut self, _: &NewFolder, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_new_folder(window, cx);
+    }
+
+    fn on_undo_file_op(&mut self, _: &UndoFileOp, window: &mut Window, cx: &mut Context<Self>) {
+        self.undo_last_op(window, cx);
+    }
+
+    fn on_copy_selected(&mut self, _: &CopySelected, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_or_cut_selected(ClipboardOp::Copy, cx);
+    }
+
+    fn on_cut_selected(&mut self, _: &CutSelected, _: &mut Window, cx: &mut Context<Self>) {
+        self.copy_or_cut_selected(ClipboardOp::Cut, cx);
+    }
+
+    fn on_paste_clipboard(
+        &mut self,
+        _: &PasteClipboard,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_clipboard(window, cx);
+    }
+
+    fn on_delete_selected(
+        &mut self,
+        _: &DeleteSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_selected(false, window, cx);
+    }
+
+    fn on_delete_permanent_selected(
+        &mut self,
+        _: &DeletePermanentSelected,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_selected(true, window, cx);
+    }
+
+    fn on_open_properties(
+        &mut self,
+        _: &OpenProperties,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.open_properties_selected(window);
+    }
+
+    fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_list.renaming_index.is_some() {
+            return;
+        }
+        let primary = {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .and_then(|t| t.selection().first().copied())
+        };
+        if let Some(idx) = primary {
+            self.handle_open_index(idx, window, cx);
+        }
+    }
+
+    fn on_cancel_inline_edit(
+        &mut self,
+        _: &CancelInlineEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_list.context_menu.is_some() {
+            self.file_list.context_menu = None;
+            cx.notify();
+            return;
+        }
+        self.cancel_inline_rename(cx);
+        window.focus(&self.file_list.focus_handle, cx);
+    }
+}
+
+impl ExplorerWindow {
+    fn active_location(&self) -> Option<Location> {
+        let state = self.app_state.borrow();
+        state
+            .window(self.window_id)
+            .and_then(|w| w.active_tab())
+            .map(|t| t.location().clone())
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        let Some(Location::Fs(dir)) = self.active_location() else {
+            return Vec::new();
+        };
+        let state = self.app_state.borrow();
+        let Some(tab) = state.window(self.window_id).and_then(|w| w.active_tab()) else {
+            return Vec::new();
+        };
+        tab.selection()
+            .iter()
+            .filter_map(|&idx| self.entries.get(idx))
+            .map(|e| dir.join(e.name.as_str()))
+            .collect()
+    }
+
+    fn sort_by_column(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        let (col, dir) = {
+            let mut state = self.app_state.borrow_mut();
+            let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            else {
+                return;
+            };
+            if tab.sort_column == col {
+                tab.sort_direction = match tab.sort_direction {
+                    SortDirection::Ascending => SortDirection::Descending,
+                    SortDirection::Descending => SortDirection::Ascending,
+                };
+            } else {
+                tab.sort_column = col;
+                tab.sort_direction = SortDirection::Ascending;
+            }
+            (tab.sort_column, tab.sort_direction)
+        };
+        let entries = Arc::make_mut(&mut self.entries);
+        sort_entries(entries, col, dir, true, &self.interner);
+        cx.notify();
+    }
+
+    fn handle_select_entry(
+        &mut self,
+        idx: usize,
+        ctrl: bool,
+        shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_list.context_menu = None;
+        window.focus(&self.file_list.focus_handle, cx);
+        let mut state = self.app_state.borrow_mut();
+        let Some(tab) = state
+            .window_mut(self.window_id)
+            .and_then(|w| w.active_tab_mut())
+        else {
+            return;
+        };
+
+        if shift {
+            let anchor = self.file_list.selection_anchor.unwrap_or(idx);
+            let (start, end) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
+            tab.set_selection(start..=end);
+        } else if ctrl {
+            let mut current = tab.selection().to_vec();
+            if let Some(pos) = current.iter().position(|&v| v == idx) {
+                current.remove(pos);
+            } else {
+                current.push(idx);
+            }
+            tab.set_selection(current);
+            self.file_list.selection_anchor = Some(idx);
+        } else {
+            tab.set_selection(std::iter::once(idx));
+            self.file_list.selection_anchor = Some(idx);
+        }
+        cx.notify();
+    }
+
+    fn handle_open_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(entry) = self.entries.get(idx).cloned() else {
+            return;
+        };
+        let Some(loc) = self.active_location() else {
+            return;
+        };
+        match loc {
+            Location::ThisPc => {}
+            Location::Fs(dir) => {
+                let target = dir.join(entry.name.as_str());
+                if entry.flags.is_dir() {
+                    self.navigate_active_tab(Location::Fs(target), window, cx);
+                } else if self
+                    .interner
+                    .resolve(entry.ext_id)
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+                {
+                    self.navigate_active_tab(
+                        Location::ZipArchive {
+                            archive_path: target,
+                            inner_dir: compact_str::CompactString::default(),
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    let hwnd = window_hwnd(window);
+                    if let Err(err) = open_path_default(&target, hwnd) {
+                        tracing::warn!(?err, path = %target.display(), "failed to open file");
+                    }
+                }
+            }
+            Location::ZipArchive {
+                archive_path,
+                inner_dir,
+            } => {
+                if entry.flags.is_dir() {
+                    let next_inner = if inner_dir.is_empty() {
+                        entry.name
+                    } else {
+                        compact_str::format_compact!("{inner_dir}/{}", entry.name)
+                    };
+                    self.navigate_active_tab(
+                        Location::ZipArchive {
+                            archive_path,
+                            inner_dir: next_inner,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    fn begin_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Location::Fs(_)) = self.active_location() else {
+            return;
+        };
+        let primary = {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .and_then(|t| t.selection().first().copied())
+        };
+        let Some(idx) = primary else {
+            return;
+        };
+        let Some(entry) = self.entries.get(idx) else {
+            return;
+        };
+        let current_name = entry.name.to_string();
+        self.file_list.renaming_index = Some(idx);
+        self.file_list.rename_error = None;
+        self.file_list.rename_input.update(cx, |input, cx| {
+            input.set_value(current_name, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_inline_rename(
+        &mut self,
+        new_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.file_list.renaming_index else {
+            return;
+        };
+        if let Err(err) = validate_windows_filename(new_name) {
+            self.file_list.rename_error = Some(err.to_text_key());
+            cx.notify();
+            return;
+        }
+        let Some(Location::Fs(dir)) = self.active_location() else {
+            self.cancel_inline_rename(cx);
+            return;
+        };
+        let Some(entry) = self.entries.get(idx) else {
+            self.cancel_inline_rename(cx);
+            return;
+        };
+        if entry.name.as_str() == new_name {
+            self.cancel_inline_rename(cx);
+            window.focus(&self.file_list.focus_handle, cx);
+            return;
+        }
+
+        let src = dir.join(entry.name.as_str());
+        let dst = dir.join(new_name);
+        let new_name_owned = new_name.to_owned();
+        let hwnd = window_hwnd(window);
+        let Some(worker) = self.services.shell_op_worker.clone() else {
+            self.cancel_inline_rename(cx);
+            return;
+        };
+
+        self.file_list.renaming_index = None;
+        self.file_list.rename_error = None;
+        window.focus(&self.file_list.focus_handle, cx);
+
+        cx.spawn_in(window, async move |this, cx| {
+            let src_bg = src.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    worker.submit(
+                        ShellOpKind::Rename {
+                            src: src_bg,
+                            new_name: new_name_owned,
+                        },
+                        hwnd,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = res {
+                    tracing::warn!(?err, "inline rename failed");
+                } else {
+                    view.file_list
+                        .undo_stack
+                        .push(UndoAction::Rename { from: src, to: dst });
+                    view.refresh_active_tab(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn cancel_inline_rename(&mut self, cx: &mut Context<Self>) {
+        if self.file_list.renaming_index.is_some() || self.file_list.rename_error.is_some() {
+            self.file_list.renaming_index = None;
+            self.file_list.rename_error = None;
+            cx.notify();
+        }
+    }
+
+    fn create_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Location::Fs(dir)) = self.active_location() else {
+            return;
+        };
+        let base_name = tr(self.locale, TextKey::NewFolder);
+        let mut candidate = base_name.to_owned();
+        let mut suffix = 2u32;
+        while dir.join(&candidate).exists() {
+            candidate = format!("{base_name} ({suffix})");
+            suffix += 1;
+        }
+        let target = dir.join(&candidate);
+        if let Err(err) = std::fs::create_dir(&target) {
+            tracing::warn!(?err, path = %target.display(), "failed to create new folder");
+            return;
+        }
+
+        let mut new_entries = (*self.entries).clone();
+        new_entries.push(FileEntry {
+            name: compact_str::CompactString::from(candidate.as_str()),
+            name_fold: compact_str::CompactString::from(candidate.to_lowercase()),
+            ext_id: explorer_fs::ExtId::NONE,
+            size: 0,
+            modified_ns: 0,
+            created_ns: 0,
+            flags: explorer_fs::EntryFlags::DIR,
+        });
+        let (col, dir_sort) = {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .map_or((SortColumn::Name, SortDirection::Ascending), |t| {
+                    (t.sort_column, t.sort_direction)
+                })
+        };
+        sort_entries(&mut new_entries, col, dir_sort, true, &self.interner);
+        let created_idx = new_entries
+            .iter()
+            .position(|e| e.name.as_str() == candidate)
+            .unwrap_or(0);
+        self.entries = Arc::new(new_entries);
+        {
+            let mut state = self.app_state.borrow_mut();
+            if let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            {
+                tab.set_selection(std::iter::once(created_idx));
+            }
+        }
+        self.begin_inline_rename(window, cx);
+    }
+
+    fn undo_last_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(UndoAction::Rename { from, to }) = self.file_list.undo_stack.pop() else {
+            return;
+        };
+        let Some(orig_name) = from.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return;
+        };
+        let Some(worker) = self.services.shell_op_worker.clone() else {
+            return;
+        };
+        let hwnd = window_hwnd(window);
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    worker.submit(
+                        ShellOpKind::Rename {
+                            src: to,
+                            new_name: orig_name,
+                        },
+                        hwnd,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = res {
+                    tracing::warn!(?err, "undo rename failed");
+                } else {
+                    view.refresh_active_tab(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn copy_or_cut_selected(&mut self, op: ClipboardOp, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        self.app_state
+            .borrow_mut()
+            .set_clipboard(Some(ClipboardIntent { op, paths }));
+        cx.notify();
+    }
+
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Location::Fs(dst_dir)) = self.active_location() else {
+            return;
+        };
+        let Some(intent) = self.app_state.borrow().clipboard().cloned() else {
+            return;
+        };
+        if intent.paths.is_empty() {
+            return;
+        }
+        let Some(worker) = self.services.shell_op_worker.clone() else {
+            return;
+        };
+        let hwnd = window_hwnd(window);
+        let is_cut = intent.op == ClipboardOp::Cut;
+        let op = match intent.op {
+            ClipboardOp::Copy => ShellOpKind::Copy {
+                srcs: intent.paths,
+                dst_dir,
+            },
+            ClipboardOp::Cut => ShellOpKind::Move {
+                srcs: intent.paths,
+                dst_dir,
+            },
+        };
+        if is_cut {
+            self.app_state.borrow_mut().set_clipboard(None);
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { worker.submit(op, hwnd) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = res {
+                    tracing::warn!(?err, "paste failed");
+                } else {
+                    view.refresh_active_tab(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn delete_selected(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let Some(worker) = self.services.shell_op_worker.clone() else {
+            return;
+        };
+        let hwnd = window_hwnd(window);
+        let op = if permanent {
+            ShellOpKind::DeletePermanent { paths }
+        } else {
+            ShellOpKind::Recycle { paths }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { worker.submit(op, hwnd) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if let Err(err) = res {
+                    tracing::warn!(?err, "delete failed");
+                } else {
+                    view.refresh_active_tab(window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_properties_selected(&self, window: &Window) {
+        let paths = self.selected_paths();
+        let Some(first) = paths.first() else {
+            return;
+        };
+        let hwnd = window_hwnd(window);
+        if let Err(err) = open_properties_dialog(first, hwnd) {
+            tracing::warn!(?err, path = %first.display(), "failed to open properties dialog");
+        }
+    }
+
+    fn open_context_menu(
+        &mut self,
+        target_index: Option<usize>,
+        pos: Point<Pixels>,
+        shift_held: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(idx) = target_index {
+            let already_selected = {
+                let state = self.app_state.borrow();
+                state
+                    .window(self.window_id)
+                    .and_then(|w| w.active_tab())
+                    .is_some_and(|t| t.selection().contains(&idx))
+            };
+            if !already_selected {
+                self.handle_select_entry(idx, false, false, window, cx);
+            }
+        }
+
+        if shift_held {
+            self.invoke_windows_shell_menu(pos, window);
+            return;
+        }
+
+        self.file_list.context_menu = Some(ContextMenuState {
+            position: pos,
+            target_index,
+        });
+        cx.notify();
+    }
+
+    fn invoke_windows_shell_menu(&self, pos: Point<Pixels>, window: &Window) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let hwnd = window_hwnd(window).unwrap_or(0);
+        #[allow(clippy::cast_possible_truncation)]
+        let screen_x = f32::from(pos.x).round() as i32;
+        #[allow(clippy::cast_possible_truncation)]
+        let screen_y = f32::from(pos.y).round() as i32;
+        spawn_shell_menu_helper(ShellMenuRequestPayload {
+            owner_hwnd: hwnd,
+            screen_x,
+            screen_y,
+            paths,
+        });
+    }
+
+    fn handle_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let menu = self.file_list.context_menu.take();
+        cx.notify();
+
+        match action {
+            ContextMenuAction::Open => {
+                if let Some(idx) = menu.and_then(|m| m.target_index) {
+                    self.handle_open_index(idx, window, cx);
+                }
+            }
+            ContextMenuAction::Cut => self.copy_or_cut_selected(ClipboardOp::Cut, cx),
+            ContextMenuAction::Copy => self.copy_or_cut_selected(ClipboardOp::Copy, cx),
+            ContextMenuAction::Paste => self.paste_clipboard(window, cx),
+            ContextMenuAction::Rename => self.begin_inline_rename(window, cx),
+            ContextMenuAction::Delete => self.delete_selected(false, window, cx),
+            ContextMenuAction::OpenInTerminal => {
+                if let Some(Location::Fs(dir)) = self.active_location() {
+                    open_in_terminal(&dir);
+                }
+            }
+            ContextMenuAction::OpenInVsCode => {
+                if let Some(Location::Fs(dir)) = self.active_location() {
+                    let target = self.selected_paths().into_iter().next().unwrap_or(dir);
+                    open_in_vscode(&target);
+                }
+            }
+            ContextMenuAction::AiOrganize => {
+                self.toggle_drawer(RightDrawer::AiOrganizer, cx);
+            }
+            ContextMenuAction::Properties => self.open_properties_selected(window),
+            ContextMenuAction::WindowsShellMenu => {
+                if let Some(m) = menu {
+                    self.invoke_windows_shell_menu(m.position, window);
+                }
+            }
+        }
+    }
+
+    fn start_outbound_drag(&self, _idx: usize) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        std::thread::Builder::new()
+            .name("explorer-ole-drag".to_owned())
+            .spawn(move || {
+                if let Err(err) = OleDragDropBridge::start_file_drag(&paths) {
+                    tracing::debug!(?err, "DoDragDrop ended with error");
+                }
+            })
+            .ok();
+    }
+
+    fn handle_ole_drop(&mut self, paths: Vec<PathBuf>, effect: DropEffect, cx: &mut Context<Self>) {
+        let Some(Location::Fs(dst_dir)) = self.active_location() else {
+            return;
+        };
+        if paths.is_empty() || effect == DropEffect::None {
+            return;
+        }
+        let Some(worker) = self.services.shell_op_worker.clone() else {
+            return;
+        };
+        let op = match effect {
+            DropEffect::Move => ShellOpKind::Move {
+                srcs: paths,
+                dst_dir,
+            },
+            DropEffect::Copy | DropEffect::Link | DropEffect::None => ShellOpKind::Copy {
+                srcs: paths,
+                dst_dir,
+            },
+        };
+        cx.spawn(async move |this, cx| {
+            let _ = cx
+                .background_executor()
+                .spawn(async move { worker.submit(op, None) })
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                cx.notify();
+            });
+        })
+        .detach();
+    }
 }
 
 impl Render for ExplorerWindow {
+    #[expect(clippy::too_many_lines, reason = "Root GPUI window layout composition")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (
             tabs,
@@ -762,7 +1587,9 @@ impl Render for ExplorerWindow {
             can_fwd,
             can_up,
             view_mode,
-            selected_count,
+            sort_column,
+            sort_direction,
+            selection,
             right_drawer,
             has_clipboard,
         ) = {
@@ -788,12 +1615,15 @@ impl Render for ExplorerWindow {
                 tab.can_go_forward(),
                 *tab.location() != Location::ThisPc,
                 tab.view_mode,
-                tab.selection().len(),
+                tab.sort_column,
+                tab.sort_direction,
+                tab.selection().to_vec(),
                 win.right_drawer(),
                 has_clipboard,
             )
         };
 
+        let selected_count = selection.len();
         let entity = cx.entity();
         let titlebar = self.build_titlebar(&entity, &tabs, active_tab_index, window);
         let toolbar = self.build_toolbar(
@@ -808,7 +1638,7 @@ impl Render for ExplorerWindow {
             right_drawer,
         );
 
-        let e_sidebar = entity;
+        let e_sidebar = entity.clone();
         let sidebar = render_sidebar(
             &self.sidebar,
             &location,
@@ -819,7 +1649,16 @@ impl Render for ExplorerWindow {
             },
         );
 
-        let body = self.render_body(&location, sidebar, right_drawer);
+        let body = self.render_body(
+            &entity,
+            &location,
+            sidebar,
+            &selection,
+            view_mode,
+            sort_column,
+            sort_direction,
+            right_drawer,
+        );
         let status_bar = render_status_bar(
             self.entries.len(),
             selected_count,
@@ -829,8 +1668,9 @@ impl Render for ExplorerWindow {
             self.locale,
         );
 
-        div()
+        let mut root = div()
             .size_full()
+            .relative()
             .key_context("ExplorerWindow")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(Self::on_new_tab))
@@ -844,6 +1684,18 @@ impl Render for ExplorerWindow {
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_toggle_ai_organizer))
+            .on_action(cx.listener(Self::on_select_all))
+            .on_action(cx.listener(Self::on_rename_selected))
+            .on_action(cx.listener(Self::on_new_folder))
+            .on_action(cx.listener(Self::on_undo_file_op))
+            .on_action(cx.listener(Self::on_copy_selected))
+            .on_action(cx.listener(Self::on_cut_selected))
+            .on_action(cx.listener(Self::on_paste_clipboard))
+            .on_action(cx.listener(Self::on_delete_selected))
+            .on_action(cx.listener(Self::on_delete_permanent_selected))
+            .on_action(cx.listener(Self::on_open_properties))
+            .on_action(cx.listener(Self::on_open_selected))
+            .on_action(cx.listener(Self::on_cancel_inline_edit))
             .flex()
             .flex_col()
             .bg(rgb(self.theme.background))
@@ -851,8 +1703,33 @@ impl Render for ExplorerWindow {
             .child(titlebar)
             .child(toolbar)
             .child(body)
-            .child(status_bar)
-            .into_any_element()
+            .child(status_bar);
+
+        if let Some(menu) = &self.file_list.context_menu {
+            let e_act = entity.clone();
+            let e_dismiss = entity;
+            root = root.child(render_context_menu_overlay(
+                menu,
+                selected_count > 0,
+                has_clipboard,
+                self.has_vscode,
+                self.theme,
+                self.locale,
+                move |action, window, cx| {
+                    e_act.update(cx, |this, cx| {
+                        this.handle_context_menu_action(action, window, cx);
+                    });
+                },
+                move |_, cx| {
+                    e_dismiss.update(cx, |this, cx| {
+                        this.file_list.context_menu = None;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
+
+        root.into_any_element()
     }
 }
 
@@ -956,25 +1833,99 @@ impl ExplorerWindow {
             },
         )
     }
+    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Body layout with sidebar, virtualized file list, and drawers"
+    )]
     fn render_body(
         &self,
+        entity: &Entity<Self>,
         location: &Location,
         sidebar: gpui_kit::AnyElement,
+        selection: &[usize],
+        view_mode: ViewMode,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
         right_drawer: RightDrawer,
     ) -> gpui_kit::Div {
-        let content_summary = if *location == Location::ThisPc {
-            format!(
-                "{}: {}",
-                tr(self.locale, TextKey::ThisPc),
-                self.sidebar.drives.len()
-            )
-        } else if self.entries.is_empty() && !self.is_loading {
-            tr(self.locale, TextKey::EmptyFolder).to_owned()
+        let main_pane = if *location == Location::ThisPc {
+            div()
+                .flex_1()
+                .h_full()
+                .p(px(16.0))
+                .bg(rgb(self.theme.surface))
+                .text_sm()
+                .text_color(rgb(self.theme.text_muted))
+                .child(format!(
+                    "{}: {}",
+                    tr(self.locale, TextKey::ThisPc),
+                    self.sidebar.drives.len()
+                ))
+                .into_any_element()
         } else {
-            format!(
-                "{} {}",
-                self.entries.len(),
-                tr(self.locale, TextKey::StatusItems)
+            let e_sel = entity.clone();
+            let e_open = entity.clone();
+            let e_ctx = entity.clone();
+            let e_sort = entity.clone();
+            let e_icon = entity.clone();
+            let e_thumb = entity.clone();
+            let e_drag = entity.clone();
+            let generation = self.active_generation();
+
+            render_file_list(
+                &self.file_list,
+                &FileListRenderProps {
+                    location,
+                    entries: &self.entries,
+                    interner: &self.interner,
+                    selection,
+                    view_mode,
+                    sort_column,
+                    sort_direction,
+                    is_loading: self.is_loading,
+                    theme: self.theme,
+                    locale: self.locale,
+                },
+                FileListCallbacks {
+                    on_select: Box::new(move |idx, ctrl, shift, window, cx| {
+                        e_sel.update(cx, |this, cx| {
+                            this.handle_select_entry(idx, ctrl, shift, window, cx);
+                        });
+                    }),
+                    on_open_index: Box::new(move |idx, window, cx| {
+                        e_open.update(cx, |this, cx| {
+                            this.handle_open_index(idx, window, cx);
+                        });
+                    }),
+                    on_open_context_menu: Box::new(move |idx, pos, shift, window, cx| {
+                        e_ctx.update(cx, |this, cx| {
+                            this.open_context_menu(idx, pos, shift, window, cx);
+                        });
+                    }),
+                    on_sort_column: Box::new(move |col, _, cx| {
+                        e_sort.update(cx, |this, cx| {
+                            this.sort_by_column(col, cx);
+                        });
+                    }),
+                    on_request_icon: Box::new(move |ext_id, ext, is_dir, cx| {
+                        e_icon.update(cx, |this, cx| {
+                            this.file_list
+                                .ensure_icon_requested(ext_id, ext, is_dir, generation, cx);
+                        });
+                    }),
+                    on_request_thumbnail: Box::new(move |path, flags, cx| {
+                        e_thumb.update(cx, |this, cx| {
+                            this.file_list
+                                .ensure_thumbnail_requested(path, flags, generation, cx);
+                        });
+                    }),
+                    on_drag_start: Box::new(move |idx, _, cx| {
+                        e_drag.update(cx, |this, _| {
+                            this.start_outbound_drag(idx);
+                        });
+                    }),
+                },
             )
         };
 
@@ -985,16 +1936,7 @@ impl ExplorerWindow {
             .flex_row()
             .overflow_hidden()
             .child(sidebar)
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .p(px(16.0))
-                    .bg(rgb(self.theme.surface))
-                    .text_sm()
-                    .text_color(rgb(self.theme.text_muted))
-                    .child(content_summary),
-            );
+            .child(main_pane);
 
         if right_drawer != RightDrawer::Closed {
             let drawer_title = match right_drawer {

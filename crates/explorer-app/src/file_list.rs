@@ -1,0 +1,1397 @@
+//! Virtualized file list views (`Details`, `List`, `LargeIcons`), inline `F2` rename,
+//! context menus, and keyboard/mouse file operations.
+
+use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use explorer_core::{Locale, SortColumn, SortDirection, TextKey, ViewMode, format_bytes, tr};
+use explorer_fs::{
+    EntryFlags, ExtId, ExtInterner, FileEntry, IconCache, Location, RgbaImage, ThumbnailCache,
+};
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
+    KeyBinding, MouseButton, MouseDownEvent, ParentElement, Pixels, Point, RenderImage,
+    StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions, deferred, div,
+    img, px, rgb, uniform_list,
+};
+use image::{Frame, ImageBuffer, Rgba};
+use serde::Serialize;
+
+use crate::theme::FluentTheme;
+
+const DETAILS_ROW_HEIGHT: f32 = 28.0;
+const LIST_ROW_HEIGHT: f32 = 26.0;
+const LARGE_ICON_ROW_HEIGHT: f32 = 128.0;
+const LARGE_ICON_COLUMNS: usize = 5;
+const THUMBNAIL_EDGE_PX: u32 = 96;
+
+const RESERVED_DEVICE_NAMES: [&str; 22] = [
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+actions!(
+    file_list,
+    [
+        SelectAll,
+        RenameSelected,
+        NewFolder,
+        UndoFileOp,
+        CopySelected,
+        CutSelected,
+        PasteClipboard,
+        DeleteSelected,
+        DeletePermanentSelected,
+        OpenProperties,
+        OpenSelected,
+        CancelInlineEdit,
+    ]
+);
+
+/// Registers keyboard shortcuts scoped to the `"FileList"` key context.
+pub fn register_file_list_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-a", SelectAll, Some("FileList")),
+        KeyBinding::new("f2", RenameSelected, Some("FileList")),
+        KeyBinding::new("ctrl-shift-n", NewFolder, Some("FileList")),
+        KeyBinding::new("ctrl-z", UndoFileOp, Some("FileList")),
+        KeyBinding::new("ctrl-c", CopySelected, Some("FileList")),
+        KeyBinding::new("ctrl-x", CutSelected, Some("FileList")),
+        KeyBinding::new("ctrl-v", PasteClipboard, Some("FileList")),
+        KeyBinding::new("delete", DeleteSelected, Some("FileList")),
+        KeyBinding::new("shift-delete", DeletePermanentSelected, Some("FileList")),
+        KeyBinding::new("alt-enter", OpenProperties, Some("FileList")),
+        KeyBinding::new("enter", OpenSelected, Some("FileList")),
+        KeyBinding::new("escape", CancelInlineEdit, Some("FileList")),
+    ]);
+}
+
+/// Validation failure reasons for Windows filenames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilenameValidationError {
+    /// Name is empty or whitespace-only.
+    Empty,
+    /// Name contains illegal Win32 characters (`<>:"/\|?*` or ASCII control chars).
+    InvalidChars,
+    /// Name ends with a trailing space or dot.
+    TrailingSpaceOrDot,
+    /// Name matches a reserved Win32 device name (`CON`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, etc.).
+    ReservedDeviceName,
+}
+
+impl FilenameValidationError {
+    /// Maps this validation error to its localized [`TextKey`].
+    #[must_use]
+    pub const fn to_text_key(self) -> TextKey {
+        match self {
+            Self::Empty => TextKey::InvalidFilenameEmpty,
+            Self::InvalidChars => TextKey::InvalidFilenameChars,
+            Self::TrailingSpaceOrDot => TextKey::InvalidFilenameTrailing,
+            Self::ReservedDeviceName => TextKey::InvalidFilenameReserved,
+        }
+    }
+}
+
+/// Validates `name` against Windows filesystem naming rules.
+///
+/// Rejects empty/whitespace-only names, Win32 illegal characters (`<>:"/\|?*` and control chars),
+/// trailing spaces or dots, and reserved Win32 device names (`CON`, `PRN`, `AUX`, `NUL`,
+/// `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension).
+///
+/// # Errors
+///
+/// Returns [`FilenameValidationError`] describing why `name` is invalid on Windows.
+pub fn validate_windows_filename(name: &str) -> Result<(), FilenameValidationError> {
+    if name.trim().is_empty() {
+        return Err(FilenameValidationError::Empty);
+    }
+
+    if name.chars().any(|ch| {
+        matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || (ch as u32) < 0x20
+    }) {
+        return Err(FilenameValidationError::InvalidChars);
+    }
+
+    if name.ends_with(' ') || name.ends_with('.') {
+        return Err(FilenameValidationError::TrailingSpaceOrDot);
+    }
+
+    let stem = name.split('.').next().unwrap_or(name);
+    if RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
+    {
+        return Err(FilenameValidationError::ReservedDeviceName);
+    }
+
+    Ok(())
+}
+
+/// Computes the byte range to pre-select when initiating inline `F2` rename.
+///
+/// Directories select the entire name (`0..name.len()`). Files select the stem before the final
+/// `.` when a non-leading extension exists (for example `"archive.tar.gz"` -> `0..11`), and select
+/// the full name for dotfiles without a secondary extension (for example `".gitignore"` -> `0..10`).
+#[allow(dead_code)]
+#[must_use]
+pub fn filename_stem_selection_range(name: &str, is_dir: bool) -> Range<usize> {
+    if is_dir {
+        return 0..name.len();
+    }
+    match name.rfind('.') {
+        Some(dot_idx) if dot_idx > 0 => 0..dot_idx,
+        _ => 0..name.len(),
+    }
+}
+
+/// JSON request payload sent to `explorer-shell-helper.exe` on standard input.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ShellMenuRequestPayload {
+    /// Owner window handle (`HWND` as `isize`).
+    pub owner_hwnd: isize,
+    /// Horizontal screen coordinate in physical pixels.
+    pub screen_x: i32,
+    /// Vertical screen coordinate in physical pixels.
+    pub screen_y: i32,
+    /// Target filesystem paths for the classic Windows Shell context menu.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Executes a prepared `explorer-shell-helper` [`Command`] with `payload` piped to stdin.
+///
+/// Maps spawn failures, I/O errors, or non-zero child exit codes to a non-fatal `Err(String)`
+/// and logs a warning without panicking.
+///
+/// # Errors
+///
+/// Returns an `Err(String)` if spawning fails, writing stdin fails, or the child exits non-zero.
+pub fn run_shell_menu_command(
+    cmd: &mut Command,
+    payload: &ShellMenuRequestPayload,
+) -> Result<(), String> {
+    let json = serde_json::to_string(payload)
+        .map_err(|err| format!("failed to serialize shell menu request: {err}"))?;
+
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("failed to spawn explorer-shell-helper: {err}"))?;
+
+    if let Some(mut stdin) = child.stdin.take()
+        && let Err(err) = stdin.write_all(json.as_bytes())
+    {
+        tracing::warn!(
+            ?err,
+            "failed to write request JSON to explorer-shell-helper"
+        );
+        return Err(format!("failed to write request JSON: {err}"));
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("failed waiting for explorer-shell-helper: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        tracing::warn!(
+            code = output.status.code(),
+            stderr = %stderr.trim(),
+            "explorer-shell-helper exited with non-zero status"
+        );
+        return Err(format!(
+            "explorer-shell-helper exited with status {:?}",
+            output.status.code()
+        ));
+    }
+
+    Ok(())
+}
+
+/// Spawns `explorer-shell-helper.exe` in a background thread so the GPUI UI thread stays 120 FPS.
+pub fn spawn_shell_menu_helper(payload: ShellMenuRequestPayload) {
+    if payload.paths.is_empty() {
+        return;
+    }
+    let helper_exe = resolve_shell_helper_path();
+    std::thread::Builder::new()
+        .name("explorer-shell-menu-helper".to_owned())
+        .spawn(move || {
+            let mut cmd = Command::new(&helper_exe);
+            if let Err(err) = run_shell_menu_command(&mut cmd, &payload) {
+                tracing::warn!(%err, helper = %helper_exe.display(), "shell context menu helper failed");
+            }
+        })
+        .ok();
+}
+
+fn resolve_shell_helper_path() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("explorer-shell-helper.exe");
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from("explorer-shell-helper.exe")
+}
+
+/// Opens `dir` in Windows Terminal (`wt.exe`), falling back to `powershell.exe`.
+pub fn open_in_terminal(dir: &Path) {
+    let wt_res = Command::new("wt.exe").arg("-d").arg(dir).spawn();
+    if wt_res.is_ok() {
+        return;
+    }
+    let ps_cmd = format!(
+        "Set-Location -LiteralPath '{}'",
+        dir.to_string_lossy().replace('\'', "''")
+    );
+    if let Err(err) = Command::new("powershell.exe")
+        .args(["-NoExit", "-Command", &ps_cmd])
+        .spawn()
+    {
+        tracing::warn!(?err, path = %dir.display(), "failed to launch terminal");
+    }
+}
+
+/// Returns the path to Visual Studio Code if present on `PATH` or in `%LOCALAPPDATA%`.
+#[must_use]
+pub fn find_vscode_executable() -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for candidate in ["Code.exe", "code.cmd"] {
+                let full = dir.join(candidate);
+                if full.is_file() {
+                    return Some(full);
+                }
+            }
+        }
+    }
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let user_install = PathBuf::from(local_app_data)
+            .join("Programs")
+            .join("Microsoft VS Code")
+            .join("Code.exe");
+        if user_install.is_file() {
+            return Some(user_install);
+        }
+    }
+    None
+}
+
+/// Opens `target` in Visual Studio Code if installed.
+pub fn open_in_vscode(target: &Path) {
+    let Some(exe) = find_vscode_executable() else {
+        return;
+    };
+    if let Err(err) = Command::new(&exe).arg(target).spawn() {
+        tracing::warn!(?err, exe = %exe.display(), target = %target.display(), "failed to launch VS Code");
+    }
+}
+
+/// Reversible file operation stored on the per-window `Ctrl+Z` undo stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UndoAction {
+    /// Reverts an inline rename (`from` -> `to`) by renaming `to` back to `from`.
+    Rename {
+        /// Original path before the rename.
+        from: PathBuf,
+        /// New path after the rename.
+        to: PathBuf,
+    },
+}
+
+/// Floating GPUI context menu state.
+#[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    /// Window-relative anchor position where the menu was opened.
+    pub position: Point<Pixels>,
+    /// Index of the right-clicked entry, or `None` when right-clicking background space.
+    pub target_index: Option<usize>,
+}
+
+/// Shared icon and thumbnail caches paired with converted GPU-ready `RenderImage` maps.
+pub struct FileListRenderCaches {
+    icon_cache: Arc<IconCache>,
+    thumbnail_cache: Arc<ThumbnailCache>,
+    render_icons: HashMap<(ExtId, bool), Arc<RenderImage>>,
+    render_thumbs: HashMap<(PathBuf, u32), Arc<RenderImage>>,
+    pending_icons: HashSet<(ExtId, bool)>,
+    pending_thumbs: HashSet<(PathBuf, u32)>,
+}
+
+impl FileListRenderCaches {
+    /// Creates a new render cache wrapper around shared [`IconCache`] and [`ThumbnailCache`].
+    #[must_use]
+    pub fn new(icon_cache: Arc<IconCache>, thumbnail_cache: Arc<ThumbnailCache>) -> Self {
+        Self {
+            icon_cache,
+            thumbnail_cache,
+            render_icons: HashMap::new(),
+            render_thumbs: HashMap::new(),
+            pending_icons: HashSet::new(),
+            pending_thumbs: HashSet::new(),
+        }
+    }
+}
+
+/// Converts an RGBA8 [`RgbaImage`] into a BGRA8 GPUI [`RenderImage`].
+#[must_use]
+pub fn rgba_to_render_image(src: &RgbaImage) -> Option<Arc<RenderImage>> {
+    if src.width == 0 || src.height == 0 {
+        return None;
+    }
+    let mut bgra = Vec::with_capacity(src.pixels.len());
+    for chunk in src.pixels.as_chunks::<4>().0 {
+        bgra.push(chunk[2]);
+        bgra.push(chunk[1]);
+        bgra.push(chunk[0]);
+        bgra.push(chunk[3]);
+    }
+    let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(src.width, src.height, bgra)?;
+    let frame = Frame::new(buf);
+    Some(Arc::new(RenderImage::new(vec![frame])))
+}
+
+/// Context menu action dispatched from the GPUI floating context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContextMenuAction {
+    Open,
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete,
+    OpenInTerminal,
+    OpenInVsCode,
+    AiOrganize,
+    Properties,
+    WindowsShellMenu,
+}
+
+/// Callback invoked when selecting a row/tile by index (`ctrl`, `shift`).
+pub type SelectEntryCallback = Box<dyn Fn(usize, bool, bool, &mut Window, &mut App)>;
+/// Callback invoked when opening a row/tile by index.
+pub type OpenIndexCallback = Box<dyn Fn(usize, &mut Window, &mut App)>;
+/// Callback invoked when opening a context menu (`index`, `position`, `shift`).
+pub type OpenContextMenuCallback =
+    Box<dyn Fn(Option<usize>, Point<Pixels>, bool, &mut Window, &mut App)>;
+/// Callback invoked when clicking a Details column header to sort.
+pub type SortColumnCallback = Box<dyn Fn(SortColumn, &mut Window, &mut App)>;
+/// Callback invoked to lazily fetch an extension icon.
+pub type RequestIconCallback = Box<dyn Fn(ExtId, Option<String>, bool, &mut App)>;
+/// Callback invoked to lazily fetch a thumbnail.
+pub type RequestThumbnailCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
+/// Callback invoked to initiate an OLE drag from an entry index.
+pub type DragStartCallback = Box<dyn Fn(usize, &mut Window, &mut App)>;
+
+/// Callbacks connecting [`FileListState`] rendering to [`crate::shell::ExplorerWindow`].
+#[expect(
+    clippy::struct_field_names,
+    reason = "Callback fields use standard on_* event naming"
+)]
+pub struct FileListCallbacks {
+    pub on_select: SelectEntryCallback,
+    pub on_open_index: OpenIndexCallback,
+    pub on_open_context_menu: OpenContextMenuCallback,
+    pub on_sort_column: SortColumnCallback,
+    pub on_request_icon: RequestIconCallback,
+    pub on_request_thumbnail: RequestThumbnailCallback,
+    pub on_drag_start: DragStartCallback,
+}
+
+/// View-local UI state for the virtualized file list (scroll handle, inline rename, context menu,
+/// selection anchor, undo stack, and render caches).
+pub struct FileListState {
+    pub scroll_handle: UniformListScrollHandle,
+    pub focus_handle: FocusHandle,
+    pub selection_anchor: Option<usize>,
+    pub renaming_index: Option<usize>,
+    pub rename_input: Entity<InputState>,
+    pub rename_error: Option<TextKey>,
+    pub context_menu: Option<ContextMenuState>,
+    pub drop_highlight: bool,
+    pub undo_stack: Vec<UndoAction>,
+    pub caches: FileListRenderCaches,
+}
+
+impl FileListState {
+    /// Initializes a new [`FileListState`] with shared [`IconCache`] and [`ThumbnailCache`].
+    pub fn new(
+        icon_cache: Arc<IconCache>,
+        thumbnail_cache: Arc<ThumbnailCache>,
+        rename_input: Entity<InputState>,
+        focus_handle: FocusHandle,
+    ) -> Self {
+        Self {
+            scroll_handle: UniformListScrollHandle::new(),
+            focus_handle,
+            selection_anchor: None,
+            renaming_index: None,
+            rename_input,
+            rename_error: None,
+            context_menu: None,
+            drop_highlight: false,
+            undo_stack: Vec::new(),
+            caches: FileListRenderCaches::new(icon_cache, thumbnail_cache),
+        }
+    }
+
+    /// Requests an icon in the background if not already cached or pending.
+    pub fn ensure_icon_requested(
+        &mut self,
+        ext_id: ExtId,
+        ext: Option<String>,
+        is_dir: bool,
+        generation: u64,
+        cx: &mut Context<crate::shell::ExplorerWindow>,
+    ) {
+        let key = (ext_id, is_dir);
+        if self.caches.render_icons.contains_key(&key) || !self.caches.pending_icons.insert(key) {
+            return;
+        }
+        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        cx.spawn(async move |weak, cx| {
+            let ext_owned = ext.unwrap_or_default();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { icon_cache.get_or_load_ext(ext_id, &ext_owned, is_dir) })
+                .await;
+            let _ = weak.update(cx, |win, cx| {
+                win.file_list.caches.pending_icons.remove(&key);
+                if win.active_generation() != generation {
+                    return;
+                }
+                if let Ok(rgba) = loaded
+                    && let Some(render_img) = rgba_to_render_image(&rgba)
+                {
+                    win.file_list.caches.render_icons.insert(key, render_img);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Requests a thumbnail in the background if not already cached or pending.
+    ///
+    /// Cloud-only placeholders (`EntryFlags::CLOUD_PLACEHOLDER`) are passed through to
+    /// [`ThumbnailCache::get_or_load`], which enforces `SIIGBF_INCACHEONLY` so offline files are
+    /// never hydrated.
+    pub fn ensure_thumbnail_requested(
+        &mut self,
+        path: PathBuf,
+        flags: EntryFlags,
+        generation: u64,
+        cx: &mut Context<crate::shell::ExplorerWindow>,
+    ) {
+        let key = (path.clone(), THUMBNAIL_EDGE_PX);
+        if self.caches.render_thumbs.contains_key(&key)
+            || !self.caches.pending_thumbs.insert(key.clone())
+        {
+            return;
+        }
+        let thumb_cache = Arc::clone(&self.caches.thumbnail_cache);
+        cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { thumb_cache.get_or_load(&path, flags, THUMBNAIL_EDGE_PX) })
+                .await;
+            let _ = weak.update(cx, |win, cx| {
+                win.file_list.caches.pending_thumbs.remove(&key);
+                if win.active_generation() != generation {
+                    return;
+                }
+                if let Ok(Some(rgba)) = loaded
+                    && let Some(render_img) = rgba_to_render_image(&rgba)
+                {
+                    win.file_list.caches.render_thumbs.insert(key, render_img);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+/// Snapshot of view properties needed to render the virtualized file list.
+pub struct FileListRenderProps<'a> {
+    pub location: &'a Location,
+    pub entries: &'a Arc<Vec<FileEntry>>,
+    pub interner: &'a Arc<ExtInterner>,
+    pub selection: &'a [usize],
+    pub view_mode: ViewMode,
+    pub sort_column: SortColumn,
+    pub sort_direction: SortDirection,
+    pub is_loading: bool,
+    pub theme: FluentTheme,
+    pub locale: Locale,
+}
+
+/// Renders the virtualized [`FileListState`] (`Details`, `List`, or `LargeIcons`) plus any
+/// floating GPUI context menu overlay.
+pub fn render_file_list(
+    state: &FileListState,
+    props: &FileListRenderProps<'_>,
+    cb: FileListCallbacks,
+) -> AnyElement {
+    let selected_set: HashSet<usize> = props.selection.iter().copied().collect();
+    let cb = Rc::new(cb);
+
+    let mut container = div()
+        .id("file-list-root")
+        .relative()
+        .flex_1()
+        .h_full()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .bg(rgb(props.theme.surface))
+        .key_context("FileList")
+        .track_focus(&state.focus_handle);
+
+    if state.drop_highlight {
+        container = container.border_2().border_color(rgb(props.theme.accent));
+    }
+
+    if props.entries.is_empty() && !props.is_loading {
+        let cb_bg = Rc::clone(&cb);
+        container = container.child(
+            div()
+                .id("file-list-empty")
+                .flex_1()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .text_color(rgb(props.theme.text_muted))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    move |event: &MouseDownEvent, window, cx| {
+                        (cb_bg.on_open_context_menu)(
+                            None,
+                            event.position,
+                            event.modifiers.shift,
+                            window,
+                            cx,
+                        );
+                    },
+                )
+                .child(tr(props.locale, TextKey::EmptyFolder)),
+        );
+    } else {
+        match props.view_mode {
+            ViewMode::Details => {
+                container = container.child(render_details_header(
+                    props.sort_column,
+                    props.sort_direction,
+                    props.theme,
+                    props.locale,
+                    &cb,
+                ));
+                container = container.child(render_uniform_rows(
+                    state,
+                    props,
+                    &selected_set,
+                    DETAILS_ROW_HEIGHT,
+                    false,
+                    &cb,
+                ));
+            }
+            ViewMode::List => {
+                container = container.child(render_uniform_rows(
+                    state,
+                    props,
+                    &selected_set,
+                    LIST_ROW_HEIGHT,
+                    true,
+                    &cb,
+                ));
+            }
+            ViewMode::LargeIcons => {
+                container = container.child(render_uniform_grid(state, props, &selected_set, &cb));
+            }
+        }
+    }
+
+    container.into_any_element()
+}
+
+fn render_details_header(
+    sort_col: SortColumn,
+    sort_dir: SortDirection,
+    theme: FluentTheme,
+    locale: Locale,
+    cb: &Rc<FileListCallbacks>,
+) -> gpui_kit::Div {
+    let arrow = match sort_dir {
+        SortDirection::Ascending => " ▲",
+        SortDirection::Descending => " ▼",
+    };
+    let header_cell = |col: SortColumn, key: TextKey, width: Option<f32>, align_right: bool| {
+        let label = if sort_col == col {
+            format!("{}{}", tr(locale, key), arrow)
+        } else {
+            tr(locale, key).to_owned()
+        };
+        let cb_col = Rc::clone(cb);
+        let mut cell = div()
+            .id(("col-hdr", col as usize))
+            .h_full()
+            .px(px(8.0))
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_xs()
+            .font_semibold()
+            .text_color(rgb(theme.text_muted))
+            .hover(|s| s.text_color(rgb(theme.text_primary)))
+            .on_click(move |_, window, cx| {
+                (cb_col.on_sort_column)(col, window, cx);
+            });
+        if let Some(w) = width {
+            cell = cell.w(px(w)).flex_shrink_0();
+        } else {
+            cell = cell.flex_1().min_w(px(160.0));
+        }
+        if align_right {
+            cell = cell.justify_end();
+        }
+        cell.child(label)
+    };
+
+    div()
+        .h(px(28.0))
+        .w_full()
+        .px(px(8.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .border_b_1()
+        .border_color(rgb(theme.border))
+        .bg(rgb(theme.background))
+        .child(header_cell(
+            SortColumn::Name,
+            TextKey::ColumnName,
+            None,
+            false,
+        ))
+        .child(header_cell(
+            SortColumn::Modified,
+            TextKey::ColumnModified,
+            Some(150.0),
+            false,
+        ))
+        .child(header_cell(
+            SortColumn::Kind,
+            TextKey::ColumnKind,
+            Some(110.0),
+            false,
+        ))
+        .child(header_cell(
+            SortColumn::Size,
+            TextKey::ColumnSize,
+            Some(96.0),
+            true,
+        ))
+}
+
+fn render_uniform_rows(
+    state: &FileListState,
+    props: &FileListRenderProps<'_>,
+    selected_set: &HashSet<usize>,
+    row_height: f32,
+    compact_list: bool,
+    cb: &Rc<FileListCallbacks>,
+) -> AnyElement {
+    let entries = Arc::clone(props.entries);
+    let interner = Arc::clone(props.interner);
+    let theme = props.theme;
+    let locale = props.locale;
+    let renaming_index = state.renaming_index;
+    let rename_input = state.rename_input.clone();
+    let rename_error = state.rename_error;
+    let selected_set = selected_set.clone();
+    let cb = Rc::clone(cb);
+
+    // Snapshot already-decoded icons so the uniform_list closure only clones cheap Arcs.
+    let mut icon_snapshot: HashMap<(ExtId, bool), Arc<RenderImage>> = HashMap::new();
+    for (&k, v) in &state.caches.render_icons {
+        icon_snapshot.insert(k, Arc::clone(v));
+    }
+
+    uniform_list(
+        "file-list-rows",
+        entries.len(),
+        move |range, _window, cx| {
+            let mut items = Vec::with_capacity(range.len());
+            for idx in range {
+                let Some(entry) = entries.get(idx) else {
+                    continue;
+                };
+                let is_selected = selected_set.contains(&idx);
+                let is_renaming = renaming_index == Some(idx);
+                let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+                let icon = icon_snapshot
+                    .get(&(entry.ext_id, entry.flags.is_dir()))
+                    .cloned();
+                if icon.is_none() {
+                    (cb.on_request_icon)(entry.ext_id, ext_str.clone(), entry.flags.is_dir(), cx);
+                }
+
+                items.push(render_row_item(
+                    idx,
+                    entry,
+                    ext_str.as_deref(),
+                    icon,
+                    is_selected,
+                    is_renaming,
+                    &rename_input,
+                    rename_error,
+                    row_height,
+                    compact_list,
+                    theme,
+                    locale,
+                    &cb,
+                ));
+            }
+            items
+        },
+    )
+    .flex_1()
+    .size_full()
+    .track_scroll(&state.scroll_handle)
+    .into_any_element()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Details/List row rendering with inline rename and metadata columns"
+)]
+fn render_row_item(
+    idx: usize,
+    entry: &FileEntry,
+    ext: Option<&str>,
+    icon: Option<Arc<RenderImage>>,
+    is_selected: bool,
+    is_renaming: bool,
+    rename_input: &Entity<InputState>,
+    rename_error: Option<TextKey>,
+    row_height: f32,
+    compact_list: bool,
+    theme: FluentTheme,
+    locale: Locale,
+    cb: &Rc<FileListCallbacks>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let cb_left = Rc::clone(cb);
+    let cb_right = Rc::clone(cb);
+    let cb_drag = Rc::clone(cb);
+
+    let icon_el = if let Some(render_img) = icon {
+        img(ImageSource::Render(render_img))
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .into_any_element()
+    } else {
+        div()
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_xs()
+            .text_color(rgb(theme.text_muted))
+            .child(if entry.flags.is_dir() { "📁" } else { "📄" })
+            .into_any_element()
+    };
+
+    let name_el = if is_renaming {
+        let mut edit_box = div()
+            .flex_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(260.0))
+                    .child(Input::new(rename_input).cleanable(false)),
+            );
+        if let Some(err_key) = rename_error {
+            edit_box = edit_box.child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x00E8_5D5D))
+                    .child(tr(locale, err_key)),
+            );
+        }
+        edit_box.into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w(px(140.0))
+            .truncate()
+            .text_xs()
+            .text_color(rgb(if entry.flags.contains(EntryFlags::HIDDEN) {
+                theme.text_muted
+            } else {
+                theme.text_primary
+            }))
+            .child(entry.name.to_string())
+            .into_any_element()
+    };
+
+    let mut row = div()
+        .id(("file-row", idx))
+        .h(px(row_height))
+        .w_full()
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .bg(rgb(if is_selected {
+            theme.accent
+        } else {
+            theme.surface
+        }))
+        .hover(|s| {
+            if is_selected {
+                s
+            } else {
+                s.bg(rgb(theme.background))
+            }
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                if event.click_count >= 2 {
+                    (cb_left.on_open_index)(idx, window, cx);
+                } else {
+                    (cb_left.on_select)(
+                        idx,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, window, cx| {
+                (cb_right.on_open_context_menu)(
+                    Some(idx),
+                    event.position,
+                    event.modifiers.shift,
+                    window,
+                    cx,
+                );
+            },
+        )
+        .on_mouse_down(MouseButton::Middle, move |_, window, cx| {
+            (cb_drag.on_drag_start)(idx, window, cx);
+        })
+        .child(icon_el)
+        .child(name_el);
+
+    if !compact_list {
+        let modified_text = format_modified_ns(entry.modified_ns);
+        let kind_text = if entry.flags.is_dir() {
+            tr(locale, TextKey::KindFolder).to_owned()
+        } else if let Some(ext_val) = ext {
+            format!(
+                "{} {}",
+                ext_val.to_ascii_uppercase(),
+                tr(locale, TextKey::KindFile)
+            )
+        } else {
+            tr(locale, TextKey::KindFile).to_owned()
+        };
+        let size_text = if entry.flags.is_dir() {
+            String::new()
+        } else {
+            format_bytes(entry.size, locale).to_string()
+        };
+
+        row = row
+            .child(
+                div()
+                    .w(px(150.0))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(modified_text),
+            )
+            .child(
+                div()
+                    .w(px(110.0))
+                    .flex_shrink_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(kind_text),
+            )
+            .child(
+                div()
+                    .w(px(96.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_end()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(size_text),
+            );
+    }
+
+    row
+}
+
+fn render_uniform_grid(
+    state: &FileListState,
+    props: &FileListRenderProps<'_>,
+    selected_set: &HashSet<usize>,
+    cb: &Rc<FileListCallbacks>,
+) -> AnyElement {
+    let entries = Arc::clone(props.entries);
+    let interner = Arc::clone(props.interner);
+    let location = props.location.clone();
+    let theme = props.theme;
+    let locale = props.locale;
+    let renaming_index = state.renaming_index;
+    let rename_input = state.rename_input.clone();
+    let selected_set = selected_set.clone();
+    let cb = Rc::clone(cb);
+    let row_count = entries.len().div_ceil(LARGE_ICON_COLUMNS);
+
+    let mut icon_snapshot: HashMap<(ExtId, bool), Arc<RenderImage>> = HashMap::new();
+    for (&k, v) in &state.caches.render_icons {
+        icon_snapshot.insert(k, Arc::clone(v));
+    }
+    let mut thumb_snapshot: HashMap<(PathBuf, u32), Arc<RenderImage>> = HashMap::new();
+    for (k, v) in &state.caches.render_thumbs {
+        thumb_snapshot.insert(k.clone(), Arc::clone(v));
+    }
+
+    uniform_list("file-list-grid", row_count, move |range, _window, cx| {
+        let mut grid_rows = Vec::with_capacity(range.len());
+        for grid_row in range {
+            let start = grid_row * LARGE_ICON_COLUMNS;
+            let end = (start + LARGE_ICON_COLUMNS).min(entries.len());
+            let mut row_div = div()
+                .h(px(LARGE_ICON_ROW_HEIGHT))
+                .w_full()
+                .px(px(12.0))
+                .py(px(6.0))
+                .flex()
+                .flex_row()
+                .gap(px(12.0));
+
+            for idx in start..end {
+                let Some(entry) = entries.get(idx) else {
+                    continue;
+                };
+                let is_selected = selected_set.contains(&idx);
+                let is_renaming = renaming_index == Some(idx);
+                let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+
+                let mut visual = None;
+                if !entry.flags.is_dir()
+                    && let Location::Fs(dir) = &location
+                {
+                    let full_path = dir.join(entry.name.as_str());
+                    if let Some(thumb) = thumb_snapshot.get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
+                    {
+                        visual = Some(Arc::clone(thumb));
+                    } else {
+                        (cb.on_request_thumbnail)(full_path, entry.flags, cx);
+                    }
+                }
+                if visual.is_none() {
+                    visual = icon_snapshot
+                        .get(&(entry.ext_id, entry.flags.is_dir()))
+                        .cloned();
+                    if visual.is_none() {
+                        (cb.on_request_icon)(entry.ext_id, ext_str, entry.flags.is_dir(), cx);
+                    }
+                }
+
+                row_div = row_div.child(render_grid_tile(
+                    idx,
+                    entry,
+                    visual,
+                    is_selected,
+                    is_renaming,
+                    &rename_input,
+                    theme,
+                    locale,
+                    &cb,
+                ));
+            }
+            grid_rows.push(row_div);
+        }
+        grid_rows
+    })
+    .flex_1()
+    .size_full()
+    .track_scroll(&state.scroll_handle)
+    .into_any_element()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Grid tile rendering takes item metadata and callbacks"
+)]
+fn render_grid_tile(
+    idx: usize,
+    entry: &FileEntry,
+    visual: Option<Arc<RenderImage>>,
+    is_selected: bool,
+    is_renaming: bool,
+    rename_input: &Entity<InputState>,
+    theme: FluentTheme,
+    _locale: Locale,
+    cb: &Rc<FileListCallbacks>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let cb_left = Rc::clone(cb);
+    let cb_right = Rc::clone(cb);
+
+    let preview_el = if let Some(render_img) = visual {
+        img(ImageSource::Render(render_img))
+            .w(px(64.0))
+            .h(px(64.0))
+            .into_any_element()
+    } else {
+        div()
+            .w(px(64.0))
+            .h(px(64.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_lg()
+            .text_color(rgb(theme.text_muted))
+            .child(if entry.flags.is_dir() { "📁" } else { "📄" })
+            .into_any_element()
+    };
+
+    let label_el = if is_renaming {
+        div()
+            .w_full()
+            .child(Input::new(rename_input).cleanable(false))
+            .into_any_element()
+    } else {
+        div()
+            .w_full()
+            .truncate()
+            .text_center()
+            .text_xs()
+            .text_color(rgb(theme.text_primary))
+            .child(entry.name.to_string())
+            .into_any_element()
+    };
+
+    div()
+        .id(("file-tile", idx))
+        .w(px(116.0))
+        .h(px(112.0))
+        .p(px(6.0))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_start()
+        .gap(px(6.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .bg(rgb(if is_selected {
+            theme.accent
+        } else {
+            theme.surface
+        }))
+        .hover(|s| {
+            if is_selected {
+                s
+            } else {
+                s.bg(rgb(theme.background))
+            }
+        })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                if event.click_count >= 2 {
+                    (cb_left.on_open_index)(idx, window, cx);
+                } else {
+                    (cb_left.on_select)(
+                        idx,
+                        event.modifiers.control,
+                        event.modifiers.shift,
+                        window,
+                        cx,
+                    );
+                }
+            },
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            move |event: &MouseDownEvent, window, cx| {
+                (cb_right.on_open_context_menu)(
+                    Some(idx),
+                    event.position,
+                    event.modifiers.shift,
+                    window,
+                    cx,
+                );
+            },
+        )
+        .child(preview_el)
+        .child(label_el)
+}
+
+/// Renders the floating GPUI context menu overlay when [`FileListState::context_menu`] is open.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "GPUI context menu overlay builder"
+)]
+pub fn render_context_menu_overlay(
+    menu: &ContextMenuState,
+    has_selection: bool,
+    has_clipboard: bool,
+    has_vscode: bool,
+    theme: FluentTheme,
+    locale: Locale,
+    on_action: impl Fn(ContextMenuAction, &mut Window, &mut App) + 'static,
+    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_action = Rc::new(on_action);
+    let on_dismiss = Rc::new(on_dismiss);
+    let on_dismiss_bg = Rc::clone(&on_dismiss);
+
+    let item = |id: &'static str, key: TextKey, action: ContextMenuAction, enabled: bool| {
+        let on_act = Rc::clone(&on_action);
+        let mut row = div()
+            .id(id)
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .rounded(px(4.0))
+            .text_xs()
+            .text_color(rgb(if enabled {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            }))
+            .child(tr(locale, key));
+
+        if enabled {
+            row = row
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(theme.accent)))
+                .on_click(move |_, window, cx| {
+                    on_act(action, window, cx);
+                });
+        }
+        row
+    };
+
+    let mut panel = div()
+        .id("context-menu-panel")
+        .absolute()
+        .left(menu.position.x)
+        .top(menu.position.y)
+        .w(px(230.0))
+        .p(px(4.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .rounded(px(8.0))
+        .bg(rgb(theme.background))
+        .border_1()
+        .border_color(rgb(theme.border))
+        .shadow_lg()
+        .child(item(
+            "ctx-open",
+            TextKey::Open,
+            ContextMenuAction::Open,
+            has_selection,
+        ))
+        .child(item(
+            "ctx-cut",
+            TextKey::Cut,
+            ContextMenuAction::Cut,
+            has_selection,
+        ))
+        .child(item(
+            "ctx-copy",
+            TextKey::Copy,
+            ContextMenuAction::Copy,
+            has_selection,
+        ))
+        .child(item(
+            "ctx-paste",
+            TextKey::Paste,
+            ContextMenuAction::Paste,
+            has_clipboard,
+        ))
+        .child(item(
+            "ctx-rename",
+            TextKey::Rename,
+            ContextMenuAction::Rename,
+            has_selection,
+        ))
+        .child(item(
+            "ctx-delete",
+            TextKey::Delete,
+            ContextMenuAction::Delete,
+            has_selection,
+        ))
+        .child(div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(theme.border)))
+        .child(item(
+            "ctx-term",
+            TextKey::OpenInTerminal,
+            ContextMenuAction::OpenInTerminal,
+            true,
+        ));
+
+    if has_vscode {
+        panel = panel.child(item(
+            "ctx-vscode",
+            TextKey::OpenInVsCode,
+            ContextMenuAction::OpenInVsCode,
+            true,
+        ));
+    }
+
+    panel = panel
+        .child(item(
+            "ctx-ai",
+            TextKey::AiOrganizeWithAi,
+            ContextMenuAction::AiOrganize,
+            true,
+        ))
+        .child(div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(theme.border)))
+        .child(item(
+            "ctx-props",
+            TextKey::Properties,
+            ContextMenuAction::Properties,
+            has_selection,
+        ))
+        .child(item(
+            "ctx-win-menu",
+            TextKey::WindowsShellMenu,
+            ContextMenuAction::WindowsShellMenu,
+            has_selection,
+        ));
+
+    deferred(
+        div()
+            .id("context-menu-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                on_dismiss_bg(window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                on_dismiss(window, cx);
+            })
+            .child(panel),
+    )
+    .into_any_element()
+}
+
+fn format_modified_ns(ns: i64) -> String {
+    if ns <= 0 {
+        return String::new();
+    }
+    let secs = ns / 1_000_000_000;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097).cast_unsigned();
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe.cast_signed() + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (
+        year,
+        u32::try_from(m).unwrap_or(1),
+        u32::try_from(d).unwrap_or(1),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    mod rename {
+        use super::super::{filename_stem_selection_range, validate_windows_filename};
+
+        #[test]
+        fn rejects_invalid_win32_chars_and_reserved_device_names() {
+            for invalid in ["a:b.txt", "CON.txt", "nul", "file.", "   "] {
+                assert!(
+                    validate_windows_filename(invalid).is_err(),
+                    "expected `{invalid}` to be rejected"
+                );
+            }
+        }
+
+        #[test]
+        fn selects_stem_before_last_dot_for_files_and_full_name_for_dirs() {
+            assert_eq!(
+                filename_stem_selection_range("archive.tar.gz", false),
+                0..11
+            );
+            assert_eq!(filename_stem_selection_range(".gitignore", false), 0..10);
+            assert_eq!(filename_stem_selection_range("v1.0", true), 0..4);
+        }
+    }
+
+    mod shell_menu {
+        use std::path::PathBuf;
+        use std::process::Command;
+
+        use super::super::{ShellMenuRequestPayload, run_shell_menu_command};
+
+        #[test]
+        fn handles_helper_nonzero_exit_without_panicking() {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "exit", "1"]);
+            let payload = ShellMenuRequestPayload {
+                owner_hwnd: 0,
+                screen_x: 100,
+                screen_y: 200,
+                paths: vec![PathBuf::from(r"C:\test.txt")],
+            };
+
+            let result = run_shell_menu_command(&mut cmd, &payload);
+            assert!(
+                result.is_err(),
+                "non-zero helper exit code must return a non-fatal error"
+            );
+        }
+    }
+}

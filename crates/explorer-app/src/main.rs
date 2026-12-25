@@ -1,5 +1,6 @@
 //! `ExplorerRS` GPUI desktop application entry point.
 
+mod file_list;
 mod ipc;
 mod shell;
 mod sidebar;
@@ -13,15 +14,20 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
 use explorer_core::{AppSettings, AppState};
-use explorer_fs::Location;
+use explorer_fs::{
+    DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, Location, ShellOpWorker,
+    ThumbnailCache,
+};
 use gpui_kit::{App, TaskExt};
 
+use crate::file_list::register_file_list_keybindings;
 use crate::ipc::{InstanceRole, IpcCommand, acquire_or_forward, default_pipe_name};
-use crate::shell::{WindowRegistry, open_explorer_window, spawn_ipc_listener};
+use crate::shell::{SharedServices, WindowRegistry, open_explorer_window, spawn_ipc_listener};
 use crate::titlebar::register_keybindings;
 use crate::win32_chrome::query_process_memory_stats;
 
@@ -86,14 +92,26 @@ fn main() -> Result<()> {
     gpui_kit::application().run(move |cx: &mut App| {
         gpui_kit::init(cx);
         register_keybindings(cx);
+        register_file_list_keybindings(cx);
 
         let initial_location = initial_path.map_or(Location::ThisPc, Location::Fs);
         let app_state = Rc::new(RefCell::new(AppState::new(settings)));
         let registry: WindowRegistry = Rc::new(RefCell::new(HashMap::new()));
+        let services = SharedServices {
+            icon_cache: Arc::new(IconCache::new(DEFAULT_ICON_CACHE_BYTES)),
+            thumbnail_cache: Arc::new(ThumbnailCache::new(DEFAULT_THUMBNAIL_CACHE_BYTES)),
+            shell_op_worker: ShellOpWorker::spawn().ok().map(Arc::new),
+        };
         let window_id = app_state.borrow_mut().open_window(initial_location);
 
         if let Some(server) = ipc_server {
-            spawn_ipc_listener(server, Rc::clone(&app_state), Rc::clone(&registry), cx);
+            spawn_ipc_listener(
+                server,
+                Rc::clone(&app_state),
+                Rc::clone(&registry),
+                services.clone(),
+                cx,
+            );
         }
 
         if measure_idle_ram {
@@ -122,7 +140,7 @@ fn main() -> Result<()> {
             .detach();
         }
 
-        open_explorer_window(app_state, registry, window_id, cx).detach_and_log_err(cx);
+        open_explorer_window(app_state, registry, services, window_id, cx).detach_and_log_err(cx);
     });
 
     Ok(())

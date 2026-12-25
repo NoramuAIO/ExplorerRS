@@ -1,8 +1,10 @@
 //! `ExplorerRS` GPUI desktop application entry point.
 
+mod ai_drawer;
 mod file_list;
 mod ipc;
 mod preview_drawer;
+mod settings_modal;
 mod shell;
 mod sidebar;
 mod status_bar;

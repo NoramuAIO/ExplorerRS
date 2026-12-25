@@ -12,10 +12,15 @@ use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
 use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError, unbounded};
+use directories::ProjectDirs;
+use explorer_ai::{
+    JournalStore, OrganizationPreset, ProviderConfig, ProviderKind, ScanDepth, ScanSnapshot,
+    TransactionSummary, scan_for_organization,
+};
 use explorer_core::{
-    AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, Locale, RightDrawer, SortColumn,
-    SortDirection, TextKey, ViewMode, WindowId, detect_system_locale, format_bytes, sort_entries,
-    tr,
+    AiLanguageMode, AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, Locale, RightDrawer,
+    SortColumn, SortDirection, TextKey, ThemePreference, ViewMode, WindowId, default_settings_path,
+    detect_system_locale, format_bytes, save_settings_atomic, sort_entries, tr,
 };
 use explorer_fs::{
     DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
@@ -33,10 +38,15 @@ use gpui_kit::{
     rgb,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use uuid::Uuid;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
+use crate::ai_drawer::{
+    AiDrawerCallbacks, AiDrawerStage, AiDrawerState, build_provider, plan_and_validate,
+    render_ai_drawer, render_payload_preview_modal,
+};
 use crate::file_list::{
     CancelInlineEdit, ContextMenuAction, ContextMenuState, CopySelected, CutSelected,
     DeletePermanentSelected, DeleteSelected, FileListCallbacks, FileListRenderProps, FileListState,
@@ -47,6 +57,11 @@ use crate::file_list::{
 };
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::preview_drawer::{PreviewState, render_preview_drawer};
+use crate::settings_modal::{
+    ProviderProfileStore, SettingsModalCallbacks, SettingsModalState, default_providers_path,
+    load_provider_profiles, read_provider_api_key, render_settings_modal,
+    save_provider_profiles_atomic,
+};
 use crate::sidebar::{SidebarState, render_sidebar};
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
@@ -279,6 +294,17 @@ pub struct ExplorerWindow {
     sidebar: SidebarState,
     pub(crate) file_list: FileListState,
     pub(crate) preview: PreviewState,
+    ai_drawer: AiDrawerState,
+    ai_instruction_input: Entity<InputState>,
+    ai_category_rename_input: Entity<InputState>,
+    settings_modal: SettingsModalState,
+    settings_base_url_input: Entity<InputState>,
+    settings_model_input: Entity<InputState>,
+    settings_api_key_input: Entity<InputState>,
+    provider_store: ProviderProfileStore,
+    journal_store: Arc<JournalStore>,
+    incomplete_txs: Vec<TransactionSummary>,
+    dismissed_recovery_banner: bool,
     _drop_target: Option<DropTargetRegistration>,
     has_vscode: bool,
     theme: FluentTheme,
@@ -322,11 +348,16 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (locale, theme_pref, pinned_unc_shares) = {
+        let (locale, theme_pref, pinned_unc_shares, journal_retention) = {
             let state = app_state.borrow();
             let settings = state.settings();
             let locale = settings.locale.unwrap_or_else(detect_system_locale);
-            (locale, settings.theme, settings.pinned_unc_shares.clone())
+            (
+                locale,
+                settings.theme,
+                settings.pinned_unc_shares.clone(),
+                settings.journal_retention,
+            )
         };
 
         let address_input = cx.new(|cx| {
@@ -340,6 +371,30 @@ impl ExplorerWindow {
                 .clean_on_escape()
         });
         let rename_input = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
+        let ai_instruction_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(locale, TextKey::AiInstructionPlaceholder))
+                .clean_on_escape()
+        });
+        let ai_category_rename_input = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
+        let settings_base_url_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_model_input = cx.new(|cx| InputState::new(window, cx));
+        let settings_api_key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(locale, TextKey::SettingsApiKeyPlaceholder))
+        });
+
+        let provider_store = default_providers_path()
+            .map_or_else(ProviderProfileStore::default, |p| {
+                load_provider_profiles(&p)
+            });
+        let journal_dir = ProjectDirs::from("", "", "ExplorerRS").map_or_else(
+            || std::env::temp_dir().join("ExplorerRS_ai_journals"),
+            |d| d.data_local_dir().join("ai_journals"),
+        );
+        let journal_store = Arc::new(JournalStore::new(journal_dir, journal_retention));
+        let incomplete_txs = journal_store
+            .find_incomplete_transactions()
+            .unwrap_or_default();
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe_in(
@@ -465,6 +520,17 @@ impl ExplorerWindow {
             sidebar: SidebarState::load(pinned_unc_shares),
             file_list,
             preview: PreviewState::new(),
+            ai_drawer: AiDrawerState::default(),
+            ai_instruction_input,
+            ai_category_rename_input,
+            settings_modal: SettingsModalState::default(),
+            settings_base_url_input,
+            settings_model_input,
+            settings_api_key_input,
+            provider_store,
+            journal_store,
+            incomplete_txs,
+            dismissed_recovery_banner: false,
             _drop_target: drop_target,
             has_vscode: find_vscode_executable().is_some(),
             theme: FluentTheme::for_preference(theme_pref),
@@ -736,10 +802,30 @@ impl ExplorerWindow {
     }
 
     fn toggle_drawer(&mut self, drawer: RightDrawer, cx: &mut Context<Self>) {
-        {
+        let now_open = {
             let mut state = self.app_state.borrow_mut();
-            if let Some(win) = state.window_mut(self.window_id) {
-                win.toggle_drawer(drawer);
+            let Some(win) = state.window_mut(self.window_id) else {
+                return;
+            };
+            win.toggle_drawer(drawer);
+            win.right_drawer() == RightDrawer::AiOrganizer
+        };
+        if now_open {
+            let (settings, active_dir) = {
+                let state = self.app_state.borrow();
+                let dir = state
+                    .window(self.window_id)
+                    .and_then(|w| w.active_tab())
+                    .and_then(|t| match t.location() {
+                        Location::Fs(p) => Some(p.clone()),
+                        Location::ThisPc | Location::ZipArchive { .. } => None,
+                    });
+                (state.settings().clone(), dir)
+            };
+            self.ai_drawer.seed_from_settings(&settings);
+            self.ai_drawer.ensure_default_roots(active_dir.as_deref());
+            if let Ok(txs) = self.journal_store.list_recent() {
+                self.ai_drawer.recent_transactions = txs;
             }
         }
         self.sync_preview(cx);
@@ -2209,9 +2295,21 @@ impl Render for ExplorerWindow {
             .bg(self.theme.bg_mica())
             .text_color(rgb(self.theme.text_primary))
             .child(titlebar)
-            .child(toolbar)
-            .child(body)
-            .child(status_bar);
+            .child(toolbar);
+
+        if let Some(banner) = self.render_crash_recovery_banner(&entity) {
+            root = root.child(banner);
+        }
+
+        root = root.child(body).child(status_bar);
+
+        if let Some(modal) = self.render_ai_payload_modal(&entity, cx) {
+            root = root.child(modal);
+        }
+
+        if let Some(settings_overlay) = self.render_settings_overlay(&entity) {
+            root = root.child(settings_overlay);
+        }
 
         if let Some(menu) = &self.file_list.context_menu {
             let e_act = entity.clone();
@@ -2302,6 +2400,7 @@ impl ExplorerWindow {
         let e_sort = entity.clone();
         let e_view = entity.clone();
         let e_drawer = entity.clone();
+        let e_settings = entity.clone();
         render_toolbar(
             &ToolbarProps {
                 theme: self.theme,
@@ -2372,14 +2471,13 @@ impl ExplorerWindow {
                 toggle_drawer: Box::new(move |drawer, _, cx| {
                     e_drawer.update(cx, |this, cx| this.toggle_drawer(drawer, cx));
                 }),
+                open_settings: Box::new(move |window, cx| {
+                    e_settings.update(cx, |this, cx| this.open_settings_modal(window, cx));
+                }),
             },
         )
     }
     #[allow(clippy::too_many_arguments)]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Body layout with sidebar, virtualized file list, and drawers"
-    )]
     fn render_body(
         &self,
         entity: &Entity<Self>,
@@ -2490,20 +2588,7 @@ impl ExplorerWindow {
                 ));
             }
             RightDrawer::AiOrganizer => {
-                body = body.child(
-                    div()
-                        .w(px(300.0))
-                        .h_full()
-                        .flex_shrink_0()
-                        .p(px(12.0))
-                        .bg(self.theme.bg_chrome())
-                        .border_l_1()
-                        .border_color(rgb(self.theme.border))
-                        .text_sm()
-                        .font_semibold()
-                        .text_color(rgb(self.theme.text_primary))
-                        .child(tr(self.locale, TextKey::AiOrganizer)),
-                );
+                body = body.child(self.build_ai_drawer(entity));
             }
             RightDrawer::Closed => {}
         }
@@ -2801,6 +2886,769 @@ impl ExplorerWindow {
         })
         .detach();
         cx.notify();
+    }
+}
+
+impl ExplorerWindow {
+    fn active_provider_config(&self) -> ProviderConfig {
+        self.provider_store
+            .active_profile()
+            .cloned()
+            .unwrap_or_else(|| ProviderProfileStore::default().profiles[0].clone())
+    }
+
+    fn current_fs_dir(&self) -> Option<PathBuf> {
+        let state = self.app_state.borrow();
+        state
+            .window(self.window_id)
+            .and_then(|w| w.active_tab())
+            .and_then(|t| match t.location() {
+                Location::Fs(p) => Some(p.clone()),
+                Location::ThisPc | Location::ZipArchive { .. } => None,
+            })
+    }
+
+    fn render_crash_recovery_banner(&self, entity: &Entity<Self>) -> Option<AnyElement> {
+        let first_tx = self.incomplete_txs.first()?;
+        if self.dismissed_recovery_banner {
+            return None;
+        }
+        let tx_id = first_tx.tx_id;
+        let e_undo = entity.clone();
+        let e_dismiss = entity.clone();
+        Some(
+            div()
+                .w_full()
+                .px(px(12.0))
+                .py(px(6.0))
+                .bg(self.theme.selection_bg())
+                .border_b_1()
+                .border_color(rgb(self.theme.accent))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(rgb(self.theme.text_primary))
+                        .child(format!(
+                            "⚠ {} ({} moves)",
+                            tr(self.locale, TextKey::AiIncompleteRecoveryBanner),
+                            first_tx.committed_moves
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("recovery-banner-undo")
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgb(self.theme.accent))
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(rgb(0x00FF_FFFF))
+                                .child(tr(self.locale, TextKey::AiUndo))
+                                .on_click(move |_, window, cx| {
+                                    e_undo.update(cx, |this, cx| {
+                                        this.undo_ai_transaction(tx_id, window, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("recovery-banner-dismiss")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .cursor_pointer()
+                                .bg(rgb(self.theme.surface))
+                                .border_1()
+                                .border_color(rgb(self.theme.border))
+                                .text_xs()
+                                .text_color(rgb(self.theme.text_primary))
+                                .child(tr(self.locale, TextKey::AiDismiss))
+                                .on_click(move |_, _, cx| {
+                                    e_dismiss.update(cx, |this, cx| {
+                                        this.dismissed_recovery_banner = true;
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wires GPUI callbacks for AI Organizer drawer controls"
+    )]
+    fn build_ai_drawer(&self, entity: &Entity<Self>) -> AnyElement {
+        let provider = self.active_provider_config();
+        let provider_label = format!("{} · {}", provider.id, provider.model);
+
+        let e_scan = entity.clone();
+        let e_cancel = entity.clone();
+        let e_add_src = entity.clone();
+        let e_rem_src = entity.clone();
+        let e_add_tgt = entity.clone();
+        let e_rem_tgt = entity.clone();
+        let e_reset_tgt = entity.clone();
+        let e_depth = entity.clone();
+        let e_preset = entity.clone();
+        let e_rename = entity.clone();
+        let e_deep = entity.clone();
+        let e_lang = entity.clone();
+        let e_cloud = entity.clone();
+        let e_snippets = entity.clone();
+        let e_open_preview = entity.clone();
+        let e_proceed = entity.clone();
+        let e_toggle_cat = entity.clone();
+        let e_toggle_op = entity.clone();
+        let e_begin_edit = entity.clone();
+        let e_commit_edit = entity.clone();
+        let e_cancel_edit = entity.clone();
+        let e_apply = entity.clone();
+        let e_undo = entity.clone();
+        let e_reset = entity.clone();
+
+        render_ai_drawer(
+            &self.ai_drawer,
+            &provider_label,
+            &self.ai_instruction_input,
+            &self.ai_category_rename_input,
+            self.theme,
+            self.locale,
+            AiDrawerCallbacks {
+                on_start_scan: Box::new(move |window, cx| {
+                    e_scan.update(cx, |this, cx| this.start_ai_scan(window, cx));
+                }),
+                on_cancel: Box::new(move |_, cx| {
+                    e_cancel.update(cx, |this, cx| {
+                        this.ai_drawer.reset_to_idle();
+                        cx.notify();
+                    });
+                }),
+                on_add_current_folder: Box::new(move |_, cx| {
+                    e_add_src.update(cx, |this, cx| {
+                        if let Some(dir) = this.current_fs_dir() {
+                            if !this.ai_drawer.source_roots.contains(&dir) {
+                                this.ai_drawer.source_roots.push(dir.clone());
+                            }
+                            if !this.ai_drawer.allowed_target_roots.contains(&dir) {
+                                this.ai_drawer.allowed_target_roots.push(dir);
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_remove_source_root: Box::new(move |idx, _, cx| {
+                    e_rem_src.update(cx, |this, cx| {
+                        if this.ai_drawer.source_roots.len() > 1
+                            && idx < this.ai_drawer.source_roots.len()
+                        {
+                            this.ai_drawer.source_roots.remove(idx);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_add_current_target_root: Box::new(move |_, cx| {
+                    e_add_tgt.update(cx, |this, cx| {
+                        if let Some(dir) = this.current_fs_dir()
+                            && !this.ai_drawer.allowed_target_roots.contains(&dir)
+                        {
+                            this.ai_drawer.allowed_target_roots.push(dir);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_remove_target_root: Box::new(move |idx, _, cx| {
+                    e_rem_tgt.update(cx, |this, cx| {
+                        if this.ai_drawer.allowed_target_roots.len() > 1
+                            && idx < this.ai_drawer.allowed_target_roots.len()
+                        {
+                            this.ai_drawer.allowed_target_roots.remove(idx);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_reset_target_roots: Box::new(move |_, cx| {
+                    e_reset_tgt.update(cx, |this, cx| {
+                        this.ai_drawer
+                            .allowed_target_roots
+                            .clone_from(&this.ai_drawer.source_roots);
+                        cx.notify();
+                    });
+                }),
+                on_set_scan_depth: Box::new(move |depth: ScanDepth, _, cx| {
+                    e_depth.update(cx, |this, cx| {
+                        this.ai_drawer.scan_depth = depth;
+                        cx.notify();
+                    });
+                }),
+                on_set_preset: Box::new(move |preset: OrganizationPreset, _, cx| {
+                    e_preset.update(cx, |this, cx| {
+                        this.ai_drawer.preset = preset;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_rename_ambiguous: Box::new(move |_, cx| {
+                    e_rename.update(cx, |this, cx| {
+                        this.ai_drawer.allow_rename_ambiguous =
+                            !this.ai_drawer.allow_rename_ambiguous;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_deep_summary: Box::new(move |_, cx| {
+                    e_deep.update(cx, |this, cx| {
+                        this.ai_drawer.deep_summary = !this.ai_drawer.deep_summary;
+                        cx.notify();
+                    });
+                }),
+                on_set_language_mode: Box::new(move |mode: AiLanguageMode, _, cx| {
+                    e_lang.update(cx, |this, cx| {
+                        this.ai_drawer.language_mode = mode;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_exclude_cloud: Box::new(move |_, cx| {
+                    e_cloud.update(cx, |this, cx| {
+                        this.ai_drawer.exclude_cloud_placeholders =
+                            !this.ai_drawer.exclude_cloud_placeholders;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_include_snippets: Box::new(move |_, cx| {
+                    e_snippets.update(cx, |this, cx| {
+                        this.ai_drawer.toggle_include_snippets();
+                        cx.notify();
+                    });
+                }),
+                on_open_payload_preview: Box::new(move |_, cx| {
+                    e_open_preview.update(cx, |this, cx| {
+                        this.ai_drawer.payload_preview_open = true;
+                        cx.notify();
+                    });
+                }),
+                on_proceed_to_plan: Box::new(move |window, cx| {
+                    e_proceed.update(cx, |this, cx| {
+                        if let AiDrawerStage::CloudPrivacyGate {
+                            snapshot,
+                            include_snippets,
+                            ..
+                        } = &this.ai_drawer.stage
+                        {
+                            let snap = snapshot.clone();
+                            let inc = *include_snippets;
+                            this.start_ai_planning(snap, inc, window, cx);
+                        }
+                    });
+                }),
+                on_toggle_category: Box::new(move |indices, _, cx| {
+                    e_toggle_cat.update(cx, |this, cx| {
+                        this.ai_drawer.toggle_category_ops(&indices);
+                        cx.notify();
+                    });
+                }),
+                on_toggle_op: Box::new(move |idx, _, cx| {
+                    e_toggle_op.update(cx, |this, cx| {
+                        this.ai_drawer.toggle_op(idx);
+                        cx.notify();
+                    });
+                }),
+                on_begin_edit_category: Box::new(move |dir, window, cx| {
+                    e_begin_edit.update(cx, |this, cx| {
+                        let current_name = this
+                            .ai_drawer
+                            .approval
+                            .renamed_target_dirs
+                            .get(&dir)
+                            .unwrap_or(&dir)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        this.ai_drawer.editing_category = Some(dir);
+                        this.ai_category_rename_input.update(cx, |input, cx| {
+                            input.set_value(current_name, window, cx);
+                        });
+                        cx.notify();
+                    });
+                }),
+                on_commit_edit_category: Box::new(move |dir, _, cx| {
+                    e_commit_edit.update(cx, |this, cx| {
+                        let new_name = this.ai_category_rename_input.read(cx).value().to_string();
+                        this.ai_drawer.rename_target_dir(dir, &new_name);
+                        this.ai_drawer.editing_category = None;
+                        cx.notify();
+                    });
+                }),
+                on_cancel_edit_category: Box::new(move |_, cx| {
+                    e_cancel_edit.update(cx, |this, cx| {
+                        this.ai_drawer.editing_category = None;
+                        cx.notify();
+                    });
+                }),
+                on_apply_plan: Box::new(move |window, cx| {
+                    e_apply.update(cx, |this, cx| this.apply_ai_plan(window, cx));
+                }),
+                on_undo_tx: Box::new(move |tx_id, window, cx| {
+                    e_undo.update(cx, |this, cx| this.undo_ai_transaction(tx_id, window, cx));
+                }),
+                on_reset_idle: Box::new(move |_, cx| {
+                    e_reset.update(cx, |this, cx| {
+                        this.ai_drawer.reset_to_idle();
+                        if let Ok(txs) = this.journal_store.list_recent() {
+                            this.ai_drawer.recent_transactions = txs;
+                        }
+                        cx.notify();
+                    });
+                }),
+            },
+        )
+    }
+
+    fn render_ai_payload_modal(
+        &self,
+        entity: &Entity<Self>,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let custom = self.ai_instruction_input.read(cx).value().to_string();
+        let opts = self
+            .ai_drawer
+            .build_planner_options(self.locale, Some(custom));
+        let is_local = self.active_provider_config().is_local;
+        let e_close = entity.clone();
+        render_payload_preview_modal(
+            &self.ai_drawer,
+            &opts,
+            is_local,
+            self.theme,
+            self.locale,
+            Box::new(move |_, cx| {
+                e_close.update(cx, |this, cx| {
+                    this.ai_drawer.payload_preview_open = false;
+                    cx.notify();
+                });
+            }),
+        )
+    }
+
+    fn start_ai_scan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_drawer.source_roots.is_empty() {
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_drawer.cancel_flag = Arc::clone(&cancel);
+        self.ai_drawer.stage = AiDrawerStage::Scanning;
+        self.ai_drawer.last_undo_report = None;
+        cx.notify();
+
+        let cfg = self.ai_drawer.build_scan_config();
+        let interner = Arc::clone(&self.interner);
+        let is_local = self.active_provider_config().is_local;
+        let auto_proceed = self.ai_drawer.auto_proceed_local;
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { scan_for_organization(&cfg, &interner, &cancel) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(snapshot) => {
+                        view.ai_drawer
+                            .on_scan_complete(snapshot, is_local, auto_proceed);
+                        if matches!(view.ai_drawer.stage, AiDrawerStage::Planning)
+                            && let Some(snap) = view.ai_drawer.pending_local_snapshot.take()
+                        {
+                            let inc = view.ai_drawer.deep_summary;
+                            view.start_ai_planning(snap, inc, window, cx);
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        view.ai_drawer.stage = AiDrawerStage::Error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_ai_planning(
+        &mut self,
+        snapshot: ScanSnapshot,
+        include_snippets: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_drawer.cancel_flag = Arc::clone(&cancel);
+        self.ai_drawer.payload_preview_open = false;
+        self.ai_drawer.stage = AiDrawerStage::Planning;
+        cx.notify();
+
+        let provider_cfg = self.active_provider_config();
+        let api_key = read_provider_api_key(&provider_cfg.id);
+        let custom = self.ai_instruction_input.read(cx).value().to_string();
+        let opts = self
+            .ai_drawer
+            .build_planner_options(self.locale, Some(custom));
+        let policy = self.ai_drawer.build_safety_policy();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let provider = build_provider(&provider_cfg, api_key)?;
+                    plan_and_validate(
+                        provider.as_ref(),
+                        &snapshot,
+                        &opts,
+                        &policy,
+                        include_snippets,
+                        &cancel,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |view, _, cx| {
+                match res {
+                    Ok(validated) => view.ai_drawer.set_validated_plan(validated),
+                    Err(err) => view.ai_drawer.stage = AiDrawerStage::Error(err.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply_ai_plan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let old_stage = std::mem::replace(&mut self.ai_drawer.stage, AiDrawerStage::Executing);
+        let AiDrawerStage::Reviewing(plan) = old_stage else {
+            self.ai_drawer.stage = old_stage;
+            return;
+        };
+        let approved = match plan.approve(&self.ai_drawer.approval) {
+            Ok(p) => p,
+            Err(err) => {
+                self.ai_drawer.stage = AiDrawerStage::Error(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.ai_drawer.cancel_flag = Arc::clone(&cancel);
+        self.ai_drawer.exec_progress = None;
+        let store = Arc::clone(&self.journal_store);
+        let affected_dirs = self.ai_drawer.affected_directories();
+        let (prog_tx, prog_rx) = unbounded();
+        cx.notify();
+
+        let bg = cx
+            .background_executor()
+            .spawn(async move { approved.execute(&store, &cancel, Some(&prog_tx)) });
+
+        cx.spawn_in(window, async move |this, cx| {
+            while !bg.is_ready() {
+                while let Ok(p) = prog_rx.try_recv() {
+                    let _ = this.update_in(cx, |view, _, cx| {
+                        view.ai_drawer.exec_progress = Some(p);
+                        cx.notify();
+                    });
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(32))
+                    .await;
+            }
+            let res = bg.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.ai_drawer.exec_progress = None;
+                match res {
+                    Ok(report) => {
+                        view.ai_drawer.stage = AiDrawerStage::Done(report);
+                        if let Ok(txs) = view.journal_store.list_recent() {
+                            view.ai_drawer.recent_transactions = txs;
+                        }
+                        view.refresh_affected_tabs(&affected_dirs, window, cx);
+                    }
+                    Err(err) => {
+                        view.ai_drawer.stage = AiDrawerStage::Error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn undo_ai_transaction(&mut self, tx_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let store = Arc::clone(&self.journal_store);
+        let affected_dirs = self.ai_drawer.affected_directories();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { store.undo_transaction(tx_id) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match res {
+                    Ok(report) => {
+                        view.incomplete_txs.retain(|tx| tx.tx_id != tx_id);
+                        view.ai_drawer.last_undo_report = Some(report);
+                        if let Ok(txs) = view.journal_store.list_recent() {
+                            view.ai_drawer.recent_transactions = txs;
+                        }
+                        if matches!(view.ai_drawer.stage, AiDrawerStage::Done(_)) {
+                            view.ai_drawer.stage = AiDrawerStage::Idle;
+                        }
+                        view.refresh_affected_tabs(&affected_dirs, window, cx);
+                    }
+                    Err(err) => {
+                        view.ai_drawer.stage = AiDrawerStage::Error(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn refresh_affected_tabs(
+        &mut self,
+        affected_dirs: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let should_refresh_self = self.current_fs_dir().is_some_and(|dir| {
+            affected_dirs.is_empty()
+                || affected_dirs
+                    .iter()
+                    .any(|d| d == &dir || dir.starts_with(d) || d.starts_with(&dir))
+        });
+        if should_refresh_self {
+            self.refresh_active_tab_background(window, cx);
+        }
+    }
+
+    fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let settings = self.app_state.borrow().settings().clone();
+        self.settings_modal.open(&settings, &self.provider_store);
+        self.sync_settings_inputs(window, cx);
+        cx.notify();
+    }
+
+    fn sync_settings_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(prof) = self.settings_modal.provider_store.active_profile() {
+            let base = prof.base_url.clone();
+            let model = prof.model.clone();
+            self.settings_base_url_input.update(cx, |input, cx| {
+                input.set_value(base, window, cx);
+            });
+            self.settings_model_input.update(cx, |input, cx| {
+                input.set_value(model, window, cx);
+            });
+            self.settings_api_key_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+        }
+    }
+
+    fn sync_active_profile_from_inputs(&mut self, cx: &Context<Self>) {
+        let base_url = self.settings_base_url_input.read(cx).value().to_string();
+        let model = self.settings_model_input.read(cx).value().to_string();
+        let idx = self.settings_modal.provider_store.active_index;
+        if let Some(prof) = self.settings_modal.provider_store.profiles.get_mut(idx) {
+            if !base_url.trim().is_empty() {
+                base_url.trim().clone_into(&mut prof.base_url);
+            }
+            if !model.trim().is_empty() {
+                model.trim().clone_into(&mut prof.model);
+            }
+        }
+    }
+
+    fn save_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.sync_active_profile_from_inputs(cx);
+        let new_settings = self.settings_modal.draft_settings.clone().clamped();
+
+        if let Some(path) = default_settings_path()
+            && let Err(err) = save_settings_atomic(&path, &new_settings)
+        {
+            self.settings_modal.status_message = Some(err.to_string());
+            cx.notify();
+            return;
+        }
+        if let Some(path) = default_providers_path()
+            && let Err(err) =
+                save_provider_profiles_atomic(&path, &self.settings_modal.provider_store)
+        {
+            self.settings_modal.status_message = Some(err);
+            cx.notify();
+            return;
+        }
+
+        self.provider_store = self.settings_modal.provider_store.clone();
+        self.locale = new_settings.locale.unwrap_or_else(detect_system_locale);
+        self.theme = FluentTheme::for_preference(new_settings.theme);
+        self.ai_drawer.seed_from_settings(&new_settings);
+        {
+            let mut state = self.app_state.borrow_mut();
+            *state.settings_mut() = new_settings;
+        }
+        self.settings_modal.is_open = false;
+        cx.notify();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Wires GPUI callbacks for Settings modal controls"
+    )]
+    fn render_settings_overlay(&self, entity: &Entity<Self>) -> Option<AnyElement> {
+        let e_close = entity.clone();
+        let e_save = entity.clone();
+        let e_locale = entity.clone();
+        let e_theme = entity.clone();
+        let e_thumb = entity.clone();
+        let e_search = entity.clone();
+        let e_journal = entity.clone();
+        let e_sel_prof = entity.clone();
+        let e_add_prof = entity.clone();
+        let e_kind = entity.clone();
+        let e_local = entity.clone();
+        let e_save_key = entity.clone();
+        let e_clear_key = entity.clone();
+
+        render_settings_modal(
+            &self.settings_modal,
+            &self.settings_base_url_input,
+            &self.settings_model_input,
+            &self.settings_api_key_input,
+            self.theme,
+            self.locale,
+            SettingsModalCallbacks {
+                on_close: Box::new(move |_, cx| {
+                    e_close.update(cx, |this, cx| {
+                        this.settings_modal.is_open = false;
+                        cx.notify();
+                    });
+                }),
+                on_save: Box::new(move |_, cx| {
+                    e_save.update(cx, ExplorerWindow::save_settings_modal);
+                }),
+                on_set_locale: Box::new(move |loc, _, cx| {
+                    e_locale.update(cx, |this, cx| {
+                        this.settings_modal.draft_settings.locale = Some(loc);
+                        cx.notify();
+                    });
+                }),
+                on_set_theme: Box::new(move |thm: ThemePreference, _, cx| {
+                    e_theme.update(cx, |this, cx| {
+                        this.settings_modal.draft_settings.theme = thm;
+                        cx.notify();
+                    });
+                }),
+                on_adjust_thumb_mb: Box::new(move |delta, _, cx| {
+                    e_thumb.update(cx, |this, cx| {
+                        let cur = i32::from(this.settings_modal.draft_settings.thumbnail_cache_mb);
+                        let next = (cur + i32::from(delta)).clamp(4, 32);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            this.settings_modal.draft_settings.thumbnail_cache_mb = next as u16;
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_adjust_search_mb: Box::new(move |delta, _, cx| {
+                    e_search.update(cx, |this, cx| {
+                        let cur = i32::from(this.settings_modal.draft_settings.search_index_mb);
+                        let next = (cur + i32::from(delta)).clamp(2, 15);
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        {
+                            this.settings_modal.draft_settings.search_index_mb = next as u16;
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_adjust_journal_retention: Box::new(move |delta, _, cx| {
+                    e_journal.update(cx, |this, cx| {
+                        let cur = this.settings_modal.draft_settings.journal_retention;
+                        let next = if delta.is_negative() {
+                            cur.saturating_sub(delta.unsigned_abs()).max(1)
+                        } else {
+                            cur.saturating_add(delta.cast_unsigned()).min(100)
+                        };
+                        this.settings_modal.draft_settings.journal_retention = next;
+                        cx.notify();
+                    });
+                }),
+                on_select_profile: Box::new(move |idx, window, cx| {
+                    e_sel_prof.update(cx, |this, cx| {
+                        this.sync_active_profile_from_inputs(cx);
+                        if idx < this.settings_modal.provider_store.profiles.len() {
+                            this.settings_modal.provider_store.active_index = idx;
+                            this.settings_modal.refresh_key_presence();
+                            this.sync_settings_inputs(window, cx);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_add_profile: Box::new(move |window, cx| {
+                    e_add_prof.update(cx, |this, cx| {
+                        this.sync_active_profile_from_inputs(cx);
+                        this.settings_modal.add_custom_profile();
+                        this.sync_settings_inputs(window, cx);
+                        cx.notify();
+                    });
+                }),
+                on_set_provider_kind: Box::new(move |kind: ProviderKind, _, cx| {
+                    e_kind.update(cx, |this, cx| {
+                        let idx = this.settings_modal.provider_store.active_index;
+                        if let Some(p) = this.settings_modal.provider_store.profiles.get_mut(idx) {
+                            p.kind = kind;
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_toggle_provider_local: Box::new(move |_, cx| {
+                    e_local.update(cx, |this, cx| {
+                        let idx = this.settings_modal.provider_store.active_index;
+                        if let Some(p) = this.settings_modal.provider_store.profiles.get_mut(idx) {
+                            p.is_local = !p.is_local;
+                        }
+                        cx.notify();
+                    });
+                }),
+                on_save_api_key: Box::new(move |window, cx| {
+                    e_save_key.update(cx, |this, cx| {
+                        let key_val = this.settings_api_key_input.read(cx).value().to_string();
+                        if !key_val.trim().is_empty() {
+                            this.settings_modal.save_active_api_key(&key_val);
+                            this.settings_api_key_input.update(cx, |input, cx| {
+                                input.set_value(String::new(), window, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_clear_api_key: Box::new(move |_, cx| {
+                    e_clear_key.update(cx, |this, cx| {
+                        this.settings_modal.clear_active_api_key();
+                        cx.notify();
+                    });
+                }),
+            },
+        )
     }
 }
 

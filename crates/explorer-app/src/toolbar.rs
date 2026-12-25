@@ -246,6 +246,7 @@ pub struct ToolbarCallbacks {
     pub cycle_sort: ActionCallback,
     pub cycle_view: ActionCallback,
     pub toggle_drawer: DrawerCallback,
+    pub open_settings: ActionCallback,
 }
 
 /// Renders the two-row navigation, breadcrumb/address, search, and command toolbar.
@@ -275,6 +276,7 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
             cb.cycle_sort,
             cb.cycle_view,
             cb.toggle_drawer,
+            cb.open_settings,
         ))
         .into_any_element()
 }
@@ -500,7 +502,7 @@ fn render_address_box(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Command row forwards toolbar action callbacks"
+    reason = "Command row wires each toolbar button callback"
 )]
 fn render_command_row(
     props: &ToolbarProps<'_>,
@@ -513,6 +515,7 @@ fn render_command_row(
     cycle_sort: ActionCallback,
     cycle_view: ActionCallback,
     toggle_drawer: DrawerCallback,
+    open_settings: ActionCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
     let actions = render_command_actions(
@@ -535,6 +538,7 @@ fn render_command_row(
             theme,
             props.locale,
             toggle_drawer,
+            open_settings,
         ))
 }
 
@@ -662,9 +666,12 @@ fn render_drawer_toggles(
     theme: FluentTheme,
     locale: Locale,
     toggle_drawer: DrawerCallback,
+    open_settings: ActionCallback,
 ) -> gpui_kit::Div {
     let toggle_ai = std::rc::Rc::new(toggle_drawer);
     let toggle_preview = std::rc::Rc::clone(&toggle_ai);
+    let ai_label = format!("✨ {}", tr(locale, TextKey::AiOrganizer));
+    let settings_label = format!("⚙ {}", tr(locale, TextKey::Settings));
     div()
         .flex()
         .flex_row()
@@ -673,7 +680,7 @@ fn render_drawer_toggles(
         .child(
             cmd_btn(
                 "cmd-ai-organizer",
-                tr(locale, TextKey::AiOrganizer),
+                &ai_label,
                 true,
                 right_drawer == RightDrawer::AiOrganizer,
                 theme,
@@ -693,6 +700,13 @@ fn render_drawer_toggles(
             .on_click(move |_, window, cx| {
                 toggle_preview(RightDrawer::Preview, window, cx);
             }),
+        )
+        .child(
+            cmd_btn("cmd-settings", &settings_label, true, false, theme).on_click(
+                move |_, window, cx| {
+                    open_settings(window, cx);
+                },
+            ),
         )
 }
 
@@ -731,11 +745,12 @@ fn nav_icon_btn(
 
 fn cmd_btn(
     id: &'static str,
-    label: &'static str,
+    label: &str,
     enabled: bool,
     active: bool,
     theme: FluentTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let label_owned = label.to_owned();
     let mut el = div()
         .id(id)
         .h(px(26.0))
@@ -752,7 +767,7 @@ fn cmd_btn(
         } else {
             theme.text_muted
         }))
-        .child(label);
+        .child(label_owned);
 
     if active {
         el = el

@@ -321,6 +321,126 @@ define_text_keys! {
     AiLanguageUi => ("Arayüz dili", "UI language"),
     /// AI folder naming option matching existing folders in the target directory.
     AiLanguageExistingFolder => ("Mevcut klasör dili", "Existing folder language"),
+    /// Multi-folder AI scope badge label.
+    AiScopeMultiFolder => ("Çoklu Klasör", "Multi-Folder"),
+    /// Button to add the active tab folder to AI scan roots.
+    AiAddCurrentFolder => ("+ Aktif Klasörü Ekle", "+ Add Current Folder"),
+    /// Heading for allowed target root folders in AI Organizer.
+    AiTargetFolders => ("Hedef Klasörler", "Target Folders"),
+    /// Button to reset allowed target roots to match source roots.
+    AiResetTargets => ("Kaynağa Sıfırla", "Reset to Source"),
+    /// Label for AI scan recursion depth selector.
+    AiScanDepth => ("Tarama Derinliği", "Scan Depth"),
+    /// Top-level only scan depth option.
+    AiDepthTop => ("Yalnızca Üst", "Top Level"),
+    /// Two-level scan depth option.
+    AiDepthTwo => ("2 Seviye", "2 Levels"),
+    /// Unlimited scan depth option.
+    AiDepthUnlimited => ("Tümü", "All"),
+    /// Label for AI organization style preset selector.
+    AiPreset => ("Düzenleme Stili", "Preset"),
+    /// General cleanup preset label.
+    AiPresetGeneral => ("Genel", "General"),
+    /// Downloads organizer preset label.
+    AiPresetDownloads => ("İndirilenler", "Downloads"),
+    /// Developer workspace preset label.
+    AiPresetDeveloper => ("Geliştirici", "Developer"),
+    /// Media and documents preset label.
+    AiPresetMedia => ("Medya & Belge", "Media & Docs"),
+    /// Option enabling Pass-2 bounded summaries for non-ambiguous files.
+    AiDeepSummary => ("Derin Özet", "Deep Summary"),
+    /// Label for AI destination folder naming language policy.
+    AiFolderLanguageLabel => ("Klasör adları", "Folder names"),
+    /// Progress message while scanning folders locally.
+    AiScanning => ("Klasör taranıyor...", "Scanning folder..."),
+    /// Progress message while waiting for AI provider plan response.
+    AiPlanning => ("AI planı oluşturuluyor...", "Generating AI plan..."),
+    /// Progress message while executing approved plan operations.
+    AiExecuting => ("Plan uygulanıyor...", "Applying plan..."),
+    /// Button to proceed from Cloud Privacy Gate to AI planning.
+    AiProceedToPlan => ("Plana Geç", "Continue to Plan"),
+    /// Label for estimated outbound prompt tokens.
+    AiEstimatedTokens => ("Tahmini Girdi", "Estimated Input"),
+    /// Label for scanned item count.
+    AiItemsCount => ("Öğe", "Items"),
+    /// Label for included snippet count.
+    AiSnippetsCount => ("Özet", "Snippets"),
+    /// Warning banner when `OneDrive` cloud-only placeholders are detected.
+    AiCloudPlaceholderWarning => (
+        "Bulut-yalnızca dosyalar algılandı (OneDrive)",
+        "Cloud-only placeholders detected (OneDrive)"
+    ),
+    /// Badge for operations automatically renamed to avoid collisions.
+    AiAutoRenamed => ("Otomatik adlandırıldı", "Auto-renamed"),
+    /// Badge for operations skipped because an identical target already exists.
+    AiSkippedExisting => ("Mevcut atlandı", "Skipped existing"),
+    /// Heading shown after AI plan execution completes.
+    AiDoneTitle => ("Düzenleme Tamamlandı", "Organization Complete"),
+    /// Summary label for created directories count.
+    AiCreatedDirs => ("Oluşturulan klasör", "Created folders"),
+    /// Summary label for committed move count.
+    AiCommittedMoves => ("Taşınan öğe", "Moved items"),
+    /// Summary label for failed operations count.
+    AiFailedOps => ("Başarısız işlem", "Failed operations"),
+    /// Section heading for recent AI transactions that can be undone.
+    AiRecentHistory => ("Son İşlemler (Geri Al)", "Recent Operations (Undo)"),
+    /// Empty-state message when no AI transactions are recorded.
+    AiNoHistory => ("Henüz kayıtlı AI işlemi yok", "No recorded AI operations yet"),
+    /// Button to return to Idle configuration for a new AI scan.
+    AiNewScan => ("Yeni Tarama", "New Scan"),
+    /// Generic close button label.
+    AiClose => ("Kapat", "Close"),
+    /// Title of the outbound cloud payload inspection modal.
+    AiPayloadPreviewTitle => (
+        "Giden Bulut Özeti Önizlemesi",
+        "Outbound Cloud Payload Preview"
+    ),
+    /// Tooltip/label for editing a proposed destination folder name.
+    AiEditFolderName => ("Klasör adını düzenle", "Edit folder name"),
+    /// Button to dismiss a notification banner.
+    AiDismiss => ("Kapat", "Dismiss"),
+
+    /// Settings section heading for AI provider profiles.
+    SettingsProviderProfiles => ("AI Sağlayıcı Profilleri", "AI Provider Profiles"),
+    /// Label for AI provider wire protocol selector.
+    SettingsProviderKind => ("Sağlayıcı Türü", "Provider Type"),
+    /// Label for AI provider base URL input.
+    SettingsBaseUrl => ("Temel URL", "Base URL"),
+    /// Label for AI model identifier input.
+    SettingsModel => ("Model", "Model"),
+    /// Label for Windows Credential Manager API key input.
+    SettingsApiKey => (
+        "API Anahtarı (Windows Kimlik Bilgisi)",
+        "API Key (Windows Credential Manager)"
+    ),
+    /// Placeholder for API key input.
+    SettingsApiKeyPlaceholder => (
+        "Anahtar girin (yalnızca kasada saklanır)",
+        "Enter key (stored in vault only)"
+    ),
+    /// Status badge when an API key is stored in Windows Credential Manager.
+    SettingsApiKeySaved => ("Anahtar kasada kayıtlı", "Key saved in vault"),
+    /// Button to store the entered API key in Windows Credential Manager.
+    SettingsSaveKey => ("Anahtarı Kaydet", "Save Key"),
+    /// Button to remove the stored API key from Windows Credential Manager.
+    SettingsClearKey => ("Anahtarı Sil", "Clear Key"),
+    /// Toggle label marking a provider profile as a local endpoint.
+    SettingsLocalEndpoint => (
+        "Yerel uç nokta (Ollama / LM Studio)",
+        "Local endpoint (Ollama / LM Studio)"
+    ),
+    /// Button to add a new AI provider profile.
+    SettingsAddProfile => ("+ Yeni Profil", "+ New Profile"),
+    /// Settings section label for UI theme.
+    SettingsTheme => ("Tema", "Theme"),
+    /// Settings label for thumbnail cache RAM cap in MB.
+    SettingsThumbCacheMb => ("Küçük Resim Önbelleği (MB)", "Thumbnail Cache (MB)"),
+    /// Settings label for hot search index RAM cap in MB.
+    SettingsSearchIndexMb => ("Arama İndeksi (MB)", "Search Index (MB)"),
+    /// Settings label for retained AI undo journal count.
+    SettingsJournalRetention => ("AI Geri Alma Günlüğü Limiti", "AI Undo Journal Limit"),
+    /// Button to persist settings atomically.
+    SettingsSave => ("Kaydet", "Save"),
 }
 
 /// Returns the static localized UI string for `(locale, key)` with zero heap allocation.

@@ -1681,6 +1681,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "explorer-search"
+version = "0.1.0"
+dependencies = [
+ "compact_str",
+ "explorer-fs",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "explorer-shell-helper"
 version = "0.1.0"
 dependencies = [

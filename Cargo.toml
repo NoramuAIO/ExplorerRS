@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/explorer-fs",
     "crates/explorer-core",
+    "crates/explorer-search",
     "crates/explorer-shell-helper",
     "crates/explorer-app",
     "xtask",
@@ -39,6 +40,8 @@ compact_str = "0.10"
 crossbeam-channel = "0.5"
 parking_lot = "0.13"
 lru = "0.19"
+nucleo-matcher = "0.3"
+rayon = "1.12"
 zip = "9"
 thiserror = "2"
 anyhow = "1"

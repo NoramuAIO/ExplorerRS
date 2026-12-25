@@ -296,9 +296,13 @@ fn process_file_entry(
     cfg: &ScanConfig,
     snapshot: &mut ScanSnapshot,
 ) {
+    let is_reparse = entry
+        .flags
+        .intersects(EntryFlags::REPARSE | EntryFlags::SYMLINK);
     let is_secret = is_secret_file(item_path);
     let is_ambiguous = !is_secret && is_ambiguous_filename(&entry.name);
     let should_peek = !is_cloud
+        && !is_reparse
         && !is_secret
         && snapshot.peeked_count < cfg.max_peek_files
         && (cfg.deep_summary || is_ambiguous);

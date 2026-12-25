@@ -146,6 +146,10 @@ define_text_keys! {
     Videos => ("Videolar", "Videos"),
     /// Virtual "This PC" view label.
     ThisPc => ("Bu Bilgisayar", "This PC"),
+    /// Fallback label for an unlabeled local disk drive.
+    DriveLocal => ("Yerel Disk", "Local Disk"),
+    /// Suffix for drive free space display.
+    DriveFree => ("boş", "free"),
     /// Sidebar section header for pinned network shares.
     NetworkShares => ("Ağ Paylaşımları", "Network Shares"),
     /// System Recycle Bin shortcut label.
@@ -222,6 +226,8 @@ define_text_keys! {
     StatusItems => ("öğe", "items"),
     /// Status bar selected count suffix.
     StatusSelected => ("seçili", "selected"),
+    /// Status bar loading indicator.
+    Loading => ("Yükleniyor...", "Loading..."),
 
     /// AI Organizer panel title and toolbar button label.
     AiOrganizer => ("AI Organizer", "AI Organizer"),

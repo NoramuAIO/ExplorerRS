@@ -1,0 +1,294 @@
+//! Custom frameless Mica Alt tab bar and global navigation/tab keybindings.
+
+use std::rc::Rc;
+
+use explorer_core::{Locale, TabId, TabState, TextKey, tr};
+use explorer_fs::Location;
+use gpui_kit::{
+    AnyElement, App, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, WindowControlArea, actions, div, px, rgb,
+};
+
+use crate::theme::FluentTheme;
+
+actions!(
+    explorer,
+    [
+        NewTab,
+        CloseTab,
+        NextTab,
+        NewWindow,
+        FocusAddressBar,
+        NavigateBack,
+        NavigateForward,
+        NavigateUp,
+        Refresh,
+        TogglePreview,
+        ToggleAiOrganizer,
+    ]
+);
+
+/// Callback invoked when a tab is activated or closed.
+pub type TabCallback = Box<dyn Fn(TabId, &mut Window, &mut App)>;
+/// Callback invoked when the new-tab button is clicked.
+pub type NewTabCallback = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// Registers global keyboard shortcuts for tabs, windows, navigation, and drawers.
+pub fn register_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-t", NewTab, None),
+        KeyBinding::new("ctrl-w", CloseTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-n", NewWindow, None),
+        KeyBinding::new("ctrl-l", FocusAddressBar, None),
+        KeyBinding::new("alt-d", FocusAddressBar, None),
+        KeyBinding::new("alt-left", NavigateBack, None),
+        KeyBinding::new("alt-right", NavigateForward, None),
+        KeyBinding::new("alt-up", NavigateUp, None),
+        KeyBinding::new("f5", Refresh, None),
+        KeyBinding::new("alt-p", TogglePreview, None),
+        KeyBinding::new("ctrl-shift-o", ToggleAiOrganizer, None),
+    ]);
+}
+
+/// Derives a concise tab label from a [`Location`].
+#[must_use]
+pub fn tab_title(location: &Location, locale: Locale) -> String {
+    match location {
+        Location::ThisPc => tr(locale, TextKey::ThisPc).to_owned(),
+        Location::Fs(path) => path
+            .file_name()
+            .filter(|name| !name.is_empty())
+            .map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+        Location::ZipArchive {
+            archive_path,
+            inner_dir,
+        } => {
+            if let Some(last) = inner_dir
+                .split(['/', '\\'])
+                .rfind(|segment| !segment.is_empty())
+            {
+                return last.to_owned();
+            }
+            archive_path.file_name().map_or_else(
+                || archive_path.to_string_lossy().into_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            )
+        }
+    }
+}
+
+/// Callbacks triggered by the titlebar tab strip.
+pub struct TitlebarCallbacks {
+    pub activate: TabCallback,
+    pub close: TabCallback,
+    pub create: NewTabCallback,
+}
+
+/// Renders the frameless Mica Alt tab strip and native Win32 window controls.
+pub fn render_titlebar(
+    tabs: &[TabState],
+    active_tab_index: usize,
+    theme: FluentTheme,
+    locale: Locale,
+    window: &Window,
+    cb: TitlebarCallbacks,
+) -> AnyElement {
+    let on_activate = Rc::new(cb.activate);
+    let on_close = Rc::new(cb.close);
+    let on_new = Rc::new(cb.create);
+
+    let mut tab_strip = div()
+        .h_full()
+        .flex()
+        .flex_row()
+        .items_end()
+        .gap(px(4.0))
+        .pl(px(8.0))
+        .pt(px(4.0));
+
+    for (idx, tab) in tabs.iter().enumerate() {
+        tab_strip = tab_strip.child(render_tab_pill(
+            tab,
+            idx == active_tab_index,
+            theme,
+            locale,
+            Rc::clone(&on_activate),
+            Rc::clone(&on_close),
+        ));
+    }
+
+    let _new_tab_label = tr(locale, TextKey::NewTab);
+    tab_strip = tab_strip.child(
+        div()
+            .id("tab-new-btn")
+            .w(px(28.0))
+            .h(px(28.0))
+            .mb(px(2.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.0))
+            .cursor_pointer()
+            .text_sm()
+            .text_color(rgb(theme.text_primary))
+            .hover(|s| s.bg(rgb(theme.surface)))
+            .on_click(move |_, window, cx| {
+                on_new(window, cx);
+            })
+            .child("+"),
+    );
+
+    let drag_region = div()
+        .id("titlebar-drag-region")
+        .flex_1()
+        .h_full()
+        .window_control_area(WindowControlArea::Drag)
+        .on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.zoom_window();
+            }
+        });
+
+    div()
+        .h(px(38.0))
+        .w_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .bg(rgb(theme.background))
+        .border_b_1()
+        .border_color(rgb(theme.border))
+        .child(tab_strip)
+        .child(drag_region)
+        .child(render_window_controls(window.is_maximized(), theme))
+        .into_any_element()
+}
+
+fn render_tab_pill(
+    tab: &TabState,
+    is_active: bool,
+    theme: FluentTheme,
+    locale: Locale,
+    on_activate: Rc<TabCallback>,
+    on_close: Rc<TabCallback>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let tab_id = tab.id();
+    let title = tab_title(tab.location(), locale);
+    let _close_label = tr(locale, TextKey::CloseTab);
+
+    let mut pill = div()
+        .id(("tab-pill", tab_id.0))
+        .h(px(30.0))
+        .min_w(px(110.0))
+        .max_w(px(210.0))
+        .px(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .rounded_t(px(6.0))
+        .cursor_pointer()
+        .text_xs()
+        .text_color(rgb(if is_active {
+            theme.text_primary
+        } else {
+            theme.text_muted
+        }))
+        .on_click(move |_, window, cx| {
+            on_activate(tab_id, window, cx);
+        });
+
+    if is_active {
+        pill = pill
+            .bg(rgb(theme.surface))
+            .border_1()
+            .border_b_0()
+            .border_color(rgb(theme.border));
+    } else {
+        pill = pill.hover(|s| s.bg(rgb(theme.surface)));
+    }
+
+    pill.child(div().flex_1().truncate().child(title)).child(
+        div()
+            .id(("tab-close", tab_id.0))
+            .w(px(18.0))
+            .h(px(18.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(3.0))
+            .text_xs()
+            .text_color(rgb(theme.text_muted))
+            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text_primary)))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_close(tab_id, window, cx);
+            })
+            .child("×"),
+    )
+}
+
+fn render_window_controls(is_maximized: bool, theme: FluentTheme) -> gpui_kit::Div {
+    div()
+        .h_full()
+        .flex()
+        .flex_row()
+        .items_center()
+        .child(win_control_btn(
+            "win-min",
+            "─",
+            WindowControlArea::Min,
+            false,
+            theme,
+        ))
+        .child(win_control_btn(
+            "win-max",
+            if is_maximized { "❐" } else { "□" },
+            WindowControlArea::Max,
+            false,
+            theme,
+        ))
+        .child(win_control_btn(
+            "win-close",
+            "✕",
+            WindowControlArea::Close,
+            true,
+            theme,
+        ))
+}
+
+fn win_control_btn(
+    id: &'static str,
+    glyph: &'static str,
+    area: WindowControlArea,
+    is_close: bool,
+    theme: FluentTheme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .w(px(46.0))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_xs()
+        .text_color(rgb(theme.text_primary))
+        .window_control_area(area)
+        .hover(move |s| {
+            if is_close {
+                s.bg(rgb(0x00C4_2B1C)).text_color(rgb(0x00FF_FFFF))
+            } else {
+                s.bg(rgb(theme.surface))
+            }
+        })
+        .child(glyph)
+}

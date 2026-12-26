@@ -2,6 +2,8 @@
 //! Properties sheet, with live background recursive folder size calculation, `.lnk` target
 //! resolution, and Win32 Read-Only / Hidden attribute toggles.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crossbeam_channel::Sender;
 use explorer_core::{Locale, TextKey, format_bytes, tr};
-use explorer_fs::{EntryFlags, FileEntry, visit_directory_fast};
+use explorer_fs::{EntryFlags, FileEntry, to_extended_win32_path, visit_directory_fast};
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
     AnyElement, App, ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit,
@@ -264,7 +266,11 @@ pub fn compute_recursive_size(roots: Vec<PathBuf>, cancel: &AtomicBool, tx: &Sen
         if cancel.load(Ordering::Acquire) {
             return;
         }
-        match std::fs::symlink_metadata(&root) {
+        let wide = to_extended_win32_path(&root);
+        let root_ext = PathBuf::from(OsString::from_wide(
+            wide.strip_suffix(&[0]).unwrap_or(&wide),
+        ));
+        match std::fs::symlink_metadata(&root_ext) {
             Ok(meta) if meta.is_dir() => {
                 if !meta.file_type().is_symlink() {
                     stack.push(root);
@@ -360,6 +366,7 @@ pub fn render_properties_modal(
 ) -> AnyElement {
     let on_close = std::rc::Rc::new(cb.on_close);
     let on_close_bg = std::rc::Rc::clone(&on_close);
+    let on_close_bg_r = std::rc::Rc::clone(&on_close);
     let on_close_x = std::rc::Rc::clone(&on_close);
     let on_copy = cb.on_copy_location;
     let on_ro = cb.on_toggle_read_only;
@@ -552,6 +559,7 @@ pub fn render_properties_modal(
         .flex_col()
         .gap(px(14.0))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_click(|_, _, cx| cx.stop_propagation())
         .child(
             div()
@@ -752,6 +760,7 @@ pub fn render_properties_modal(
     deferred(
         div()
             .id("properties-modal-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(rgba(0x0000_0088))
@@ -760,6 +769,9 @@ pub fn render_properties_modal(
             .justify_center()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 on_close_bg(window, cx);
+            })
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                on_close_bg_r(window, cx);
             })
             .child(dialog),
     )

@@ -1538,14 +1538,63 @@ fn network_entry_dedup_key(entry: &ShellEntry) -> String {
 /// Discovers Windows Quick Access pinned folders (`shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}`)
 /// whose `System.Home.IsPinned` shell property is `true`.
 ///
+/// Returns `true` when `parsing` is a browsable Win32 filesystem or UNC path (`\\server\share` or
+/// `X:\...`) rather than a virtual Windows Shell parsing name (`::{...}` or `shell:...`).
+#[must_use]
+pub fn is_filesystem_parsing_name(parsing: &str) -> bool {
+    if parsing.starts_with(r"\\") {
+        return true;
+    }
+    let bytes = parsing.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Returns `true` when `path` points inside a raw on-disk Windows `$Recycle.Bin` folder (whose
+/// internal `$R...`/`$I...` filenames should never be browsed directly as filesystem entries).
+#[must_use]
+pub fn is_recycle_bin_disk_path(path: &Path) -> bool {
+    path.components().any(|comp| {
+        comp.as_os_str()
+            .to_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("$Recycle.Bin"))
+    })
+}
+
+/// Resolves the Windows 11 `System.Home.IsPinned` `PROPERTYKEY` dynamically via `propsys.dll`
+/// (`PSGetPropertyKeyFromName`), falling back to the verified Windows 10/11 GUID
+/// `{30C8EEF4-A832-41E2-AB32-E3C3CA28FD29}` PID `4`.
+fn home_is_pinned_property_key() -> PROPERTYKEY {
+    const FALLBACK_HOME_IS_PINNED: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x30C8_EEF4_A832_41E2_AB32_E3C3_CA28_FD29),
+        pid: 4,
+    };
+    let mut key = FALLBACK_HOME_IS_PINNED;
+    #[expect(
+        unsafe_code,
+        reason = "Resolving System.Home.IsPinned PROPERTYKEY via Win32 PSGetPropertyKeyFromName"
+    )]
+    // SAFETY: `w!("System.Home.IsPinned")` is a static NUL-terminated UTF-16 property name and
+    // `key` is a valid stack output pointer.
+    let res = unsafe {
+        windows::Win32::UI::Shell::PropertiesSystem::PSGetPropertyKeyFromName(
+            w!("System.Home.IsPinned"),
+            &raw mut key,
+        )
+    };
+    if res.is_ok() {
+        key
+    } else {
+        FALLBACK_HOME_IS_PINNED
+    }
+}
+
 /// Only existing filesystem folder paths are returned, deduplicated case-insensitively.
 #[must_use]
 pub fn list_windows_pinned_folders() -> Vec<PathBuf> {
-    // `System.Home.IsPinned` (`{446D16B1-8DAD-4870-A748-402EA43D788C}`, PID 2).
-    const PKEY_HOME_IS_PINNED: PROPERTYKEY = PROPERTYKEY {
-        fmtid: GUID::from_u128(0x446D_16B1_8DAD_4870_A748_402E_A43D_788C),
-        pid: 2,
-    };
+    let pkey_home_is_pinned = home_is_pinned_property_key();
 
     let Some(_com) = ComApartmentGuard::init_sta() else {
         return Vec::new();
@@ -1613,9 +1662,9 @@ pub fn list_windows_pinned_folders() -> Vec<PathBuf> {
             unsafe_code,
             reason = "Reading System.Home.IsPinned boolean property from IShellItem2"
         )]
-        // SAFETY: `item2` is a valid `IShellItem2` and `PKEY_HOME_IS_PINNED` is a static key.
-        let is_pinned =
-            unsafe { item2.GetBool(&PKEY_HOME_IS_PINNED) }.is_ok_and(windows::core::BOOL::as_bool);
+        // SAFETY: `item2` is a valid `IShellItem2` and `pkey_home_is_pinned` is a valid key.
+        let is_pinned = unsafe { item2.GetBool(&raw const pkey_home_is_pinned) }
+            .is_ok_and(windows::core::BOOL::as_bool);
         if !is_pinned {
             continue;
         }
@@ -2005,6 +2054,18 @@ mod tests {
         for path in &pinned {
             assert!(!path.as_os_str().is_empty());
         }
+        assert!(super::is_filesystem_parsing_name(r"C:\Users"));
+        assert!(super::is_filesystem_parsing_name(r"\\server\share"));
+        assert!(!super::is_filesystem_parsing_name(
+            r"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}\uuid:516c6c9e-a319-8926-516c-6c9ea3198926"
+        ));
+        assert!(!super::is_filesystem_parsing_name("shell:RecycleBinFolder"));
+        assert!(super::is_recycle_bin_disk_path(std::path::Path::new(
+            r"C:\$Recycle.Bin\S-1-5-21-123\$RABC"
+        )));
+        assert!(!super::is_recycle_bin_disk_path(std::path::Path::new(
+            r"C:\Users\Demo"
+        )));
     }
 
     #[test]

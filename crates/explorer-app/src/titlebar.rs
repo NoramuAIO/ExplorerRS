@@ -1,20 +1,24 @@
 //! Custom frameless Mica Alt tab bar and global navigation/tab keybindings.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use explorer_core::{Locale, TabId, TabState, TextKey, tr};
+use explorer_core::{
+    Locale, ShortcutAction, TabId, TabState, TextKey, WorkspaceIcon, effective_shortcut_binding, tr,
+};
 use explorer_fs::Location;
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyBinding, MouseButton,
     ParentElement, Render, RenderImage, StatefulInteractiveElement, Styled, Window,
-    WindowControlArea, actions, div, img, px, rgb,
+    WindowControlArea, actions, div, img, px, rgb, rgba,
 };
 use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
 
 use crate::icons::{AppIcon, location_icon_and_color, render_icon};
 use crate::theme::FluentTheme;
+use crate::workspaces_modal::workspace_app_icon;
 
 actions!(
     explorer,
@@ -40,43 +44,138 @@ actions!(
         FocusPane4,
         FocusPane5,
         FocusPane6,
+        OpenWorkspaces,
+        ResetZoom,
     ]
 );
 
 /// Callback invoked when a tab is activated or closed.
 pub type TabCallback = Box<dyn Fn(TabId, &mut Window, &mut App)>;
-/// Callback invoked when the new-tab button is clicked.
+/// Callback invoked when the new-tab or workspaces button is clicked.
 pub type NewTabCallback = Box<dyn Fn(&mut Window, &mut App)>;
 /// Callback invoked when a tab is dragged and dropped onto another slot (`from_index`, `to_index`).
 pub type ReorderTabCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App)>;
 
-/// Registers global keyboard shortcuts for tabs, windows, navigation, and drawers.
-pub fn register_keybindings(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-t", NewTab, None),
-        KeyBinding::new("ctrl-w", CloseTab, None),
-        KeyBinding::new("ctrl-tab", NextTab, None),
-        KeyBinding::new("ctrl-n", NewWindow, None),
-        KeyBinding::new("ctrl-l", FocusAddressBar, None),
+/// Optional active workspace pill displayed inside the titlebar chrome.
+#[derive(Debug, Clone)]
+pub struct ActiveWorkspaceBadge {
+    /// Workspace name.
+    pub name: String,
+    /// Accent color (`0x00RR_GGBB`).
+    pub color: u32,
+    /// Workspace icon.
+    pub icon: WorkspaceIcon,
+}
+
+/// Builds a dynamic GPUI [`KeyBinding`] honoring user shortcut overrides and falling back to
+/// `shortcut.default_binding()` if a custom string cannot be parsed by GPUI.
+pub(crate) fn dynamic_keybinding<A: gpui_kit::Action + Clone>(
+    shortcut: ShortcutAction,
+    overrides: &BTreeMap<String, String>,
+    action: A,
+    context: Option<&str>,
+    cx: &App,
+) -> KeyBinding {
+    let keystrokes = effective_shortcut_binding(shortcut, overrides);
+    let predicate = context
+        .and_then(|ctx| gpui_kit::KeyBindingContextPredicate::parse(ctx).ok())
+        .map(Rc::new);
+    KeyBinding::load(
+        keystrokes,
+        Box::new(action.clone()),
+        predicate,
+        false,
+        None,
+        cx,
+    )
+    .unwrap_or_else(|_| KeyBinding::new(shortcut.default_binding(), action, context))
+}
+
+/// Registers global keyboard shortcuts for tabs, windows, navigation, drawers, and workspaces
+/// using user overrides from `shortcuts` (falling back to built-in defaults).
+pub fn register_keybindings(cx: &mut App, shortcuts: &BTreeMap<String, String>) {
+    let bindings = [
+        dynamic_keybinding(ShortcutAction::NewTab, shortcuts, NewTab, None, cx),
+        dynamic_keybinding(ShortcutAction::CloseTab, shortcuts, CloseTab, None, cx),
+        dynamic_keybinding(ShortcutAction::NextTab, shortcuts, NextTab, None, cx),
+        dynamic_keybinding(ShortcutAction::NewWindow, shortcuts, NewWindow, None, cx),
+        dynamic_keybinding(
+            ShortcutAction::FocusAddressBar,
+            shortcuts,
+            FocusAddressBar,
+            None,
+            cx,
+        ),
         KeyBinding::new("alt-d", FocusAddressBar, None),
-        KeyBinding::new("ctrl-f", FocusSearch, None),
-        KeyBinding::new("alt-left", NavigateBack, None),
-        KeyBinding::new("alt-right", NavigateForward, None),
-        KeyBinding::new("alt-up", NavigateUp, None),
-        KeyBinding::new("f5", Refresh, None),
-        KeyBinding::new("alt-p", TogglePreview, None),
-        KeyBinding::new("ctrl-shift-o", ToggleAiOrganizer, None),
-        KeyBinding::new("f3", SplitPane, None),
+        dynamic_keybinding(
+            ShortcutAction::FocusSearch,
+            shortcuts,
+            FocusSearch,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::NavigateBack,
+            shortcuts,
+            NavigateBack,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::NavigateForward,
+            shortcuts,
+            NavigateForward,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(ShortcutAction::NavigateUp, shortcuts, NavigateUp, None, cx),
+        dynamic_keybinding(ShortcutAction::Refresh, shortcuts, Refresh, None, cx),
+        dynamic_keybinding(
+            ShortcutAction::TogglePreview,
+            shortcuts,
+            TogglePreview,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::ToggleAiOrganizer,
+            shortcuts,
+            ToggleAiOrganizer,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(ShortcutAction::SplitPane, shortcuts, SplitPane, None, cx),
         KeyBinding::new("ctrl-shift-e", SplitPane, None),
-        KeyBinding::new("ctrl-shift-w", CloseSplitPane, None),
-        KeyBinding::new("f6", FocusNextPane, None),
+        dynamic_keybinding(
+            ShortcutAction::CloseSplitPane,
+            shortcuts,
+            CloseSplitPane,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::FocusNextPane,
+            shortcuts,
+            FocusNextPane,
+            None,
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::OpenWorkspaces,
+            shortcuts,
+            OpenWorkspaces,
+            None,
+            cx,
+        ),
+        KeyBinding::new("ctrl-0", ResetZoom, None),
         KeyBinding::new("alt-1", FocusPane1, None),
         KeyBinding::new("alt-2", FocusPane2, None),
         KeyBinding::new("alt-3", FocusPane3, None),
         KeyBinding::new("alt-4", FocusPane4, None),
         KeyBinding::new("alt-5", FocusPane5, None),
         KeyBinding::new("alt-6", FocusPane6, None),
-    ]);
+    ];
+    cx.bind_keys(bindings);
 }
 
 /// Derives a concise tab label from a [`Location`].
@@ -84,6 +183,8 @@ pub fn register_keybindings(cx: &mut App) {
 pub fn tab_title(location: &Location, locale: Locale) -> String {
     match location {
         Location::ThisPc => tr(locale, TextKey::ThisPc).to_owned(),
+        Location::Linux => tr(locale, TextKey::Linux).to_owned(),
+        Location::NetworkLocations => tr(locale, TextKey::NetworkLocations).to_owned(),
         Location::Fs(path) => path
             .file_name()
             .filter(|name| !name.is_empty())
@@ -154,12 +255,19 @@ pub struct TitlebarCallbacks {
     pub close: TabCallback,
     pub create: NewTabCallback,
     pub reorder: ReorderTabCallback,
+    pub open_workspaces: NewTabCallback,
 }
 
-/// Renders the frameless Mica Alt tab strip and native Win32 window controls.
+/// Renders the frameless Mica Alt tab strip, active workspace switcher pill, and native Win32
+/// window controls.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Titlebar renders app logo, workspace pill, draggable tabs, drag region, and Win32 controls"
+)]
 pub fn render_titlebar(
     tabs: &[TabState],
     active_tab_index: usize,
+    active_workspace: Option<&ActiveWorkspaceBadge>,
     theme: FluentTheme,
     locale: Locale,
     window: &Window,
@@ -169,6 +277,7 @@ pub fn render_titlebar(
     let on_close = Rc::new(cb.close);
     let on_new = Rc::new(cb.create);
     let on_reorder = Rc::new(cb.reorder);
+    let on_ws = Rc::new(cb.open_workspaces);
 
     let mut tab_strip = div()
         .h_full()
@@ -184,13 +293,57 @@ pub fn render_titlebar(
             div()
                 .h(px(32.0))
                 .mb(px(2.0))
-                .pr(px(8.0))
+                .pr(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(img(logo).w(px(22.0)).h(px(22.0)).rounded(px(4.0))),
         );
     }
+
+    // Active Workspace switcher pill
+    let (ws_label, ws_icon, ws_color, ws_is_active) = if let Some(ws) = active_workspace {
+        (ws.name.clone(), workspace_app_icon(ws.icon), ws.color, true)
+    } else {
+        (
+            tr(locale, TextKey::Workspaces).to_owned(),
+            AppIcon::Layers,
+            theme.text_muted,
+            false,
+        )
+    };
+    let mut ws_pill = div()
+        .id("titlebar-workspace-pill")
+        .h(px(26.0))
+        .max_w(px(150.0))
+        .mb(px(5.0))
+        .mr(px(4.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .border_1()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .text_xs()
+        .font_medium()
+        .on_click(move |_, window, cx| on_ws(window, cx))
+        .child(render_icon(ws_icon, 12.0, ws_color))
+        .child(div().truncate().child(ws_label));
+    if ws_is_active {
+        ws_pill = ws_pill
+            .bg(rgba((ws_color << 8) | 0x26))
+            .border_color(rgba((ws_color << 8) | 0x55))
+            .text_color(rgb(theme.text_primary));
+    } else {
+        ws_pill = ws_pill
+            .bg(theme.bg_card())
+            .border_color(rgb(theme.border_subtle))
+            .text_color(rgb(theme.text_secondary))
+            .hover(|s| s.bg(theme.bg_card_hover()));
+    }
+    tab_strip = tab_strip.child(ws_pill);
 
     for (idx, tab) in tabs.iter().enumerate() {
         tab_strip = tab_strip.child(render_tab_pill(

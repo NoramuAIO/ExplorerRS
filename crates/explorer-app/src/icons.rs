@@ -56,6 +56,9 @@ pub enum AppIcon {
     Folder,
     Archive,
     Network,
+    Linux,
+    ShieldAlert,
+    Keyboard,
     Recycle,
     ExternalLink,
     Cloud,
@@ -109,6 +112,9 @@ impl AppIcon {
             Self::Folder => "icons/folder.svg",
             Self::Archive => "icons/archive.svg",
             Self::Network => "icons/network.svg",
+            Self::Linux => "icons/linux.svg",
+            Self::ShieldAlert => "icons/shield-alert.svg",
+            Self::Keyboard => "icons/keyboard.svg",
             Self::Recycle => "icons/recycle.svg",
             Self::ExternalLink => "icons/external-link.svg",
             Self::Cloud => "icons/cloud.svg",
@@ -144,6 +150,8 @@ pub mod palette {
     pub const ARCHIVE: u32 = 0x00C0_84FC;
     /// Teal for Network / UNC shares.
     pub const NETWORK: u32 = 0x002D_D4BF;
+    /// Warm Tangerine for Linux / WSL distributions.
+    pub const LINUX: u32 = 0x00FB_923C;
     /// Cool Slate for Recycle Bin.
     pub const RECYCLE: u32 = 0x0094_A3B8;
     /// Luminous Cyan-Blue for AI Organizer.
@@ -168,6 +176,8 @@ pub const fn quick_access_icon_and_color(kind: QuickAccessKind) -> (AppIcon, u32
 pub fn location_icon_and_color(loc: &Location) -> (AppIcon, u32) {
     match loc {
         Location::ThisPc => (AppIcon::Pc, palette::THIS_PC),
+        Location::Linux => (AppIcon::Linux, palette::LINUX),
+        Location::NetworkLocations => (AppIcon::Network, palette::NETWORK),
         Location::ZipArchive { .. } => (AppIcon::Archive, palette::ARCHIVE),
         Location::Shell { parsing_name, .. } => {
             if parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder") {
@@ -177,7 +187,9 @@ pub fn location_icon_and_color(loc: &Location) -> (AppIcon, u32) {
             }
         }
         Location::Fs(path) => {
-            if path.parent().is_none() {
+            if explorer_fs::is_wsl_unc_path(path) {
+                (AppIcon::Linux, palette::LINUX)
+            } else if path.parent().is_none() {
                 (AppIcon::HardDrive, palette::DRIVE)
             } else if path.to_string_lossy().starts_with(r"\\") {
                 (AppIcon::Network, palette::NETWORK)
@@ -424,6 +436,18 @@ const SVG_ASSETS: &[(&str, &[u8])] = &[
         "icons/columns.svg",
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg>"#,
     ),
+    (
+        "icons/linux.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3c-2.5 0-4 2-4 5 0 2-1.5 4.2-2.5 6.5C4.5 16.8 5.5 19 8 19.5c.8.2 1.2 1.5 4 1.5s3.2-1.3 4-1.5c2.5-.5 3.5-2.7 2.5-5C17.5 12.2 16 10 16 8c0-3-1.5-5-4-5Z"/><circle cx="10.2" cy="7.8" r="0.8"/><circle cx="13.8" cy="7.8" r="0.8"/><path d="M10.5 10.5c.8.6 2.2.6 3 0"/></svg>"#,
+    ),
+    (
+        "icons/shield-alert.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="M12 8v4"/><path d="M12 16h.01"/></svg>"#,
+    ),
+    (
+        "icons/keyboard.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>"#,
+    ),
 ];
 
 impl AssetSource for ExplorerAssets {
@@ -497,6 +521,9 @@ mod tests {
             AppIcon::Folder,
             AppIcon::Archive,
             AppIcon::Network,
+            AppIcon::Linux,
+            AppIcon::ShieldAlert,
+            AppIcon::Keyboard,
             AppIcon::Recycle,
             AppIcon::ExternalLink,
             AppIcon::Cloud,

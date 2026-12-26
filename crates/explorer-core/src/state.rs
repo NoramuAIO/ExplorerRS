@@ -277,23 +277,28 @@ impl TabState {
 }
 
 /// Tab bar and right-drawer state for a single `ExplorerRS` window.
+///
+/// The Preview drawer and AI Organizer drawer can be opened independently and displayed
+/// side-by-side simultaneously without hiding one another.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowState {
     id: WindowId,
     tabs: Vec<TabState>,
     active_tab: usize,
-    right_drawer: RightDrawer,
+    preview_open: bool,
+    ai_organizer_open: bool,
 }
 
 impl WindowState {
-    /// Creates a new window containing `initial_tab` as its active tab and a closed right drawer.
+    /// Creates a new window containing `initial_tab` as its active tab and closed right drawers.
     #[must_use]
     pub fn new(id: WindowId, initial_tab: TabState) -> Self {
         Self {
             id,
             tabs: vec![initial_tab],
             active_tab: 0,
-            right_drawer: RightDrawer::Closed,
+            preview_open: false,
+            ai_organizer_open: false,
         }
     }
 
@@ -315,10 +320,40 @@ impl WindowState {
         self.active_tab
     }
 
-    /// Returns which right-hand drawer panel is currently open in this window.
+    /// Returns `true` when the Preview drawer is currently visible.
+    #[must_use]
+    pub const fn is_preview_open(&self) -> bool {
+        self.preview_open
+    }
+
+    /// Returns `true` when the AI Organizer drawer is currently visible.
+    #[must_use]
+    pub const fn is_ai_organizer_open(&self) -> bool {
+        self.ai_organizer_open
+    }
+
+    /// Explicitly sets whether the Preview drawer is open.
+    pub const fn set_preview_open(&mut self, open: bool) {
+        self.preview_open = open;
+    }
+
+    /// Explicitly sets whether the AI Organizer drawer is open.
+    pub const fn set_ai_organizer_open(&mut self, open: bool) {
+        self.ai_organizer_open = open;
+    }
+
+    /// Returns the primary active right-hand drawer panel (preferring [`RightDrawer::AiOrganizer`]
+    /// if both are open, [`RightDrawer::Preview`] if only Preview is open, or
+    /// [`RightDrawer::Closed`] if neither is open).
     #[must_use]
     pub const fn right_drawer(&self) -> RightDrawer {
-        self.right_drawer
+        if self.ai_organizer_open {
+            RightDrawer::AiOrganizer
+        } else if self.preview_open {
+            RightDrawer::Preview
+        } else {
+            RightDrawer::Closed
+        }
     }
 
     /// Appends a new tab at `location` with `default_view`, activates it, and returns its
@@ -402,15 +437,27 @@ impl WindowState {
         self.tabs.get_mut(self.active_tab)
     }
 
-    /// Toggles the right-hand drawer panel.
+    /// Replaces all tabs in this window with `tabs` and selects `active_tab` (clamped).
     ///
-    /// If `drawer` is already open, closes it ([`RightDrawer::Closed`]); otherwise switches to
-    /// `drawer`.
-    pub fn toggle_drawer(&mut self, drawer: RightDrawer) {
-        if self.right_drawer == drawer {
-            self.right_drawer = RightDrawer::Closed;
-        } else {
-            self.right_drawer = drawer;
+    /// Guarantees at least one tab remains open by ignoring empty `tabs` vectors.
+    pub fn replace_tabs(&mut self, tabs: Vec<TabState>, active_tab: usize) {
+        if tabs.is_empty() {
+            return;
+        }
+        self.active_tab = active_tab.min(tabs.len().saturating_sub(1));
+        self.tabs = tabs;
+    }
+
+    /// Toggles the specified right-hand drawer panel independently so Preview and AI Organizer
+    /// can remain open simultaneously. Passing [`RightDrawer::Closed`] closes both drawers.
+    pub const fn toggle_drawer(&mut self, drawer: RightDrawer) {
+        match drawer {
+            RightDrawer::Preview => self.preview_open = !self.preview_open,
+            RightDrawer::AiOrganizer => self.ai_organizer_open = !self.ai_organizer_open,
+            RightDrawer::Closed => {
+                self.preview_open = false;
+                self.ai_organizer_open = false;
+            }
         }
     }
 }
@@ -534,6 +581,42 @@ impl AppState {
         Ok(window.open_tab(location, default_view, tab_id))
     }
 
+    /// Replaces all tabs in `window_id` with newly allocated [`TabState`] entries (used when
+    /// switching Workspaces), setting `active_tab_index` (clamped to valid bounds).
+    ///
+    /// # Errors
+    ///
+    /// - Returns [`CoreError::InvalidWindow`] if `window_id` does not correspond to an open window.
+    pub fn replace_window_tabs(
+        &mut self,
+        window_id: WindowId,
+        specs: &[(Location, ViewMode, SortColumn, SortDirection)],
+        active_tab_index: usize,
+    ) -> Result<(), CoreError> {
+        let mut new_tabs = Vec::with_capacity(specs.len().max(1));
+        if specs.is_empty() {
+            let tab_id = TabId(next_monotonic_id(&mut self.next_tab_id));
+            new_tabs.push(TabState::new(
+                tab_id,
+                Location::ThisPc,
+                self.settings.default_view,
+            ));
+        } else {
+            for (loc, view, col, dir) in specs {
+                let tab_id = TabId(next_monotonic_id(&mut self.next_tab_id));
+                let mut tab = TabState::new(tab_id, loc.clone(), *view);
+                tab.sort_column = *col;
+                tab.sort_direction = *dir;
+                new_tabs.push(tab);
+            }
+        }
+        let Some(window) = self.windows.iter_mut().find(|win| win.id == window_id) else {
+            return Err(CoreError::InvalidWindow(window_id));
+        };
+        window.replace_tabs(new_tabs, active_tab_index);
+        Ok(())
+    }
+
     /// Returns all currently open windows.
     #[must_use]
     pub fn windows(&self) -> &[WindowState] {
@@ -611,8 +694,18 @@ fn push_bounded(stack: &mut VecDeque<Location>, location: Location) {
 fn parent_location(location: &Location) -> Option<Location> {
     match location {
         Location::ThisPc => None,
-        Location::Fs(path) => parent_fs_location(path),
-        Location::Shell { .. } => Some(Location::ThisPc),
+        Location::Linux | Location::NetworkLocations | Location::Shell { .. } => {
+            Some(Location::ThisPc)
+        }
+        Location::Fs(path) => {
+            if explorer_fs::is_recycle_bin_disk_path(path) {
+                return Some(Location::Shell {
+                    parsing_name: "shell:RecycleBinFolder".to_owned(),
+                    display_name: CompactString::const_new("Recycle Bin"),
+                });
+            }
+            parent_fs_location(path)
+        }
         Location::ZipArchive {
             archive_path,
             inner_dir,
@@ -1092,23 +1185,38 @@ mod tests {
                 TabState::new(TabId(1), Location::ThisPc, ViewMode::Details),
             );
             assert_eq!(win.right_drawer(), RightDrawer::Closed);
+            assert!(!win.is_preview_open());
+            assert!(!win.is_ai_organizer_open());
 
             win.toggle_drawer(RightDrawer::Preview);
+            assert!(win.is_preview_open());
+            assert!(!win.is_ai_organizer_open());
             assert_eq!(win.right_drawer(), RightDrawer::Preview);
 
-            // Switching directly from Preview to AiOrganizer opens AiOrganizer.
+            // Opening AI Organizer keeps Preview open simultaneously!
             win.toggle_drawer(RightDrawer::AiOrganizer);
+            assert!(win.is_preview_open());
+            assert!(win.is_ai_organizer_open());
             assert_eq!(win.right_drawer(), RightDrawer::AiOrganizer);
 
-            // Toggling the already-open drawer closes it.
+            // Toggling AI Organizer closes only AI Organizer, preserving Preview.
             win.toggle_drawer(RightDrawer::AiOrganizer);
+            assert!(win.is_preview_open());
+            assert!(!win.is_ai_organizer_open());
+            assert_eq!(win.right_drawer(), RightDrawer::Preview);
+
+            // Toggling Preview closes Preview as well.
+            win.toggle_drawer(RightDrawer::Preview);
+            assert!(!win.is_preview_open());
+            assert!(!win.is_ai_organizer_open());
             assert_eq!(win.right_drawer(), RightDrawer::Closed);
 
-            // Toggling Preview open then closed.
-            win.toggle_drawer(RightDrawer::Preview);
-            assert_eq!(win.right_drawer(), RightDrawer::Preview);
-            win.toggle_drawer(RightDrawer::Preview);
-            assert_eq!(win.right_drawer(), RightDrawer::Closed);
+            // `RightDrawer::Closed` closes both when open simultaneously.
+            win.set_preview_open(true);
+            win.set_ai_organizer_open(true);
+            win.toggle_drawer(RightDrawer::Closed);
+            assert!(!win.is_preview_open());
+            assert!(!win.is_ai_organizer_open());
         }
     }
 

@@ -2,6 +2,7 @@
 
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod access_denied_modal;
 mod ai_drawer;
 mod file_list;
 mod icons;
@@ -16,6 +17,7 @@ mod theme;
 mod titlebar;
 mod toolbar;
 mod win32_chrome;
+mod workspaces_modal;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,6 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
+use compact_str::CompactString;
 use explorer_core::{AppSettings, AppState, default_settings_path, load_settings};
 use explorer_fs::{
     DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, ExtInterner, IconCache, Location,
@@ -53,11 +56,23 @@ impl CliArgs {
         let mut path = None;
 
         for arg in std::env::args_os().skip(1) {
-            if let Some(s) = arg.to_str() {
+            if let Some(raw) = arg.to_str() {
+                let s = raw.trim();
                 match s {
                     "--measure-idle-ram" => measure_idle_ram = true,
                     "--new-window" => new_window = true,
-                    _ if path.is_none() => path = Some(PathBuf::from(arg)),
+                    "/e" | "/e," | "/n" | "/n," | "/separate" => {}
+                    _ if path.is_none() => {
+                        let cleaned = s
+                            .strip_prefix("/root,")
+                            .or_else(|| s.strip_prefix("/e,"))
+                            .or_else(|| s.strip_prefix("/select,"))
+                            .unwrap_or(s)
+                            .trim_matches('"');
+                        if !cleaned.is_empty() {
+                            path = Some(PathBuf::from(cleaned));
+                        }
+                    }
                     _ => {}
                 }
             } else if path.is_none() {
@@ -65,11 +80,15 @@ impl CliArgs {
             }
         }
 
-        if let Some(p) = path.as_mut()
-            && p.is_relative()
-            && let Ok(cwd) = std::env::current_dir()
-        {
-            *p = cwd.join(&*p);
+        if let Some(p) = path.as_mut() {
+            let raw = p.to_string_lossy();
+            let is_virtual = raw.starts_with("::") || raw.starts_with("shell:");
+            if !is_virtual
+                && p.is_relative()
+                && let Ok(cwd) = std::env::current_dir()
+            {
+                *p = cwd.join(&*p);
+            }
         }
 
         Self {
@@ -78,6 +97,38 @@ impl CliArgs {
             path,
         }
     }
+}
+
+/// Maps a CLI or IPC path argument to the appropriate [`Location`] (ensuring virtual `::{...}` or
+/// `shell:...` targets passed by Windows Explorer hooks never enter `Location::Fs`).
+pub(crate) fn location_from_cli_path(path: Option<PathBuf>) -> Location {
+    let Some(p) = path else {
+        return Location::ThisPc;
+    };
+    let raw = p.to_string_lossy();
+    if raw.starts_with("::") || raw.starts_with("shell:") {
+        if raw.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
+            || raw.eq_ignore_ascii_case("shell:MyComputerFolder")
+        {
+            return Location::ThisPc;
+        }
+        return Location::Shell {
+            parsing_name: raw.into_owned(),
+            display_name: CompactString::new(p.to_string_lossy().as_ref()),
+        };
+    }
+    if explorer_fs::is_recycle_bin_disk_path(&p) {
+        return Location::Shell {
+            parsing_name: "shell:RecycleBinFolder".to_owned(),
+            display_name: CompactString::const_new("Recycle Bin"),
+        };
+    }
+    if p.is_file()
+        && let Some(parent) = p.parent()
+    {
+        return Location::Fs(parent.to_path_buf());
+    }
+    Location::Fs(p)
 }
 
 fn main() -> Result<()> {
@@ -126,61 +177,62 @@ fn main() -> Result<()> {
     gpui_kit::application()
         .with_assets(ExplorerAssets)
         .run(move |cx: &mut App| {
-        gpui_kit::init(cx);
-        crate::theme::FluentTheme::for_preference(settings.theme).sync_gpui_theme(cx);
-        register_keybindings(cx);
-        register_file_list_keybindings(cx);
+            gpui_kit::init(cx);
+            crate::theme::FluentTheme::for_preference(settings.theme).sync_gpui_theme(cx);
+            register_keybindings(cx, &settings.shortcuts);
+            register_file_list_keybindings(cx, &settings.shortcuts);
 
-        let initial_location = initial_path.map_or(Location::ThisPc, Location::Fs);
-        let app_state = Rc::new(RefCell::new(AppState::new(settings)));
-        let registry: WindowRegistry = Rc::new(RefCell::new(HashMap::new()));
-        let services = SharedServices {
-            icon_cache: Arc::new(IconCache::new(DEFAULT_ICON_CACHE_BYTES)),
-            thumbnail_cache: Arc::new(ThumbnailCache::new(DEFAULT_THUMBNAIL_CACHE_BYTES)),
-            interner,
-            shell_op_worker: ShellOpWorker::spawn().ok().map(Arc::new),
-            search_coordinator,
-        };
-        let window_id = app_state.borrow_mut().open_window(initial_location);
+            let initial_location = location_from_cli_path(initial_path);
+            let app_state = Rc::new(RefCell::new(AppState::new(settings)));
+            let registry: WindowRegistry = Rc::new(RefCell::new(HashMap::new()));
+            let services = SharedServices {
+                icon_cache: Arc::new(IconCache::new(DEFAULT_ICON_CACHE_BYTES)),
+                thumbnail_cache: Arc::new(ThumbnailCache::new(DEFAULT_THUMBNAIL_CACHE_BYTES)),
+                interner,
+                shell_op_worker: ShellOpWorker::spawn().ok().map(Arc::new),
+                search_coordinator,
+            };
+            let window_id = app_state.borrow_mut().open_window(initial_location);
 
-        if let Some(server) = ipc_server {
-            spawn_ipc_listener(
-                server,
-                Rc::clone(&app_state),
-                Rc::clone(&registry),
-                services.clone(),
-                cx,
-            );
-        }
+            if let Some(server) = ipc_server {
+                spawn_ipc_listener(
+                    server,
+                    Rc::clone(&app_state),
+                    Rc::clone(&registry),
+                    services.clone(),
+                    cx,
+                );
+            }
 
-        if measure_idle_ram {
-            cx.spawn(async move |cx| {
-                // Wait 1 second after first paint before measuring working set.
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                match query_process_memory_stats() {
-                    Ok(stats) => {
-                        #[allow(clippy::cast_precision_loss)]
-                        let pws_mb = stats.private_working_set as f64 / (1024.0 * 1024.0);
-                        #[allow(clippy::cast_precision_loss)]
-                        let tws_mb = stats.total_working_set as f64 / (1024.0 * 1024.0);
-                        #[allow(clippy::cast_precision_loss)]
-                        let commit_mb = stats.private_commit as f64 / (1024.0 * 1024.0);
-                        println!(
-                            "Private Working Set: {pws_mb:.2} MB ({} bytes) | Total Working Set: {tws_mb:.2} MB | Private Commit: {commit_mb:.2} MB",
-                            stats.private_working_set
-                        );
+            if measure_idle_ram {
+                cx.spawn(async move |cx| {
+                    // Wait 1 second after first paint before measuring working set.
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    match query_process_memory_stats() {
+                        Ok(stats) => {
+                            #[allow(clippy::cast_precision_loss)]
+                            let pws_mb = stats.private_working_set as f64 / (1024.0 * 1024.0);
+                            #[allow(clippy::cast_precision_loss)]
+                            let tws_mb = stats.total_working_set as f64 / (1024.0 * 1024.0);
+                            #[allow(clippy::cast_precision_loss)]
+                            let commit_mb = stats.private_commit as f64 / (1024.0 * 1024.0);
+                            println!(
+                                "Private Working Set: {pws_mb:.2} MB ({} bytes) | Total Working Set: {tws_mb:.2} MB | Private Commit: {commit_mb:.2} MB",
+                                stats.private_working_set
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!("Failed to query Private Working Set: {err:#}");
+                        }
                     }
-                    Err(err) => {
-                        eprintln!("Failed to query Private Working Set: {err:#}");
-                    }
-                }
-                cx.update(|cx| cx.quit());
-            })
-            .detach();
-        }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            }
 
-        open_explorer_window(app_state, registry, services, window_id, cx).detach_and_log_err(cx);
-    });
+            open_explorer_window(app_state, registry, services, window_id, cx)
+                .detach_and_log_err(cx);
+        });
 
     Ok(())
 }

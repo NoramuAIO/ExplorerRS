@@ -533,6 +533,122 @@ define_text_keys! {
     OpenInSplitPane => ("Yeni Panelde Aç", "Open in Split Pane"),
     /// Tooltip/label for closing a split pane.
     CloseSplitPane => ("Paneli Kapat", "Close Pane"),
+
+    /// Dedicated sidebar category for Linux / WSL distributions.
+    Linux => ("Linux", "Linux"),
+    /// Heading on the Linux / WSL landing page.
+    WslDistributions => ("WSL Dağıtımları", "WSL Distributions"),
+    /// Empty-state hint shown when no WSL distributions are installed.
+    LinuxEmptyHint => (
+        "Kurulu WSL Linux dağıtımı bulunamadı.",
+        "No installed WSL Linux distributions found."
+    ),
+    /// Empty-state hint on the dedicated Network Locations view.
+    NetworkLocationsEmpty => (
+        "Kayıtlı ağ konumu veya eşlenmiş sürücü bulunamadı.",
+        "No network locations or mapped drives found."
+    ),
+
+    /// Fluent 2 Access Denied modal heading.
+    AccessDeniedTitle => ("Klasör Erişimi Engellendi", "Folder Access Denied"),
+    /// Fluent 2 Access Denied modal body explanation.
+    AccessDeniedMessage => (
+        "Bu konuma erişmek veya bu işlemi gerçekleştirmek için yönetici izni gerekiyor.",
+        "Administrator permission is required to access this location or complete this operation."
+    ),
+    /// Action button to launch an elevated `ExplorerRS` window for the restricted path.
+    AccessDeniedOpenAsAdmin => ("Yönetici Olarak Aç", "Open as Administrator"),
+    /// Action button to retry the failed file operation with Windows UAC elevation.
+    AccessDeniedRetryElevated => ("Yönetici İzniyle Dene", "Retry as Administrator"),
+    /// Generic Close button label.
+    Close => ("Kapat", "Close"),
+
+    /// Context menu action to permanently delete selected items inside Recycle Bin.
+    RecycleBinDeletePermanent => ("Kalıcı Olarak Sil", "Delete Permanently"),
+
+    /// Settings tab: General preferences & default file explorer.
+    SettingsTabGeneral => ("Genel", "General"),
+    /// Settings tab: Customizable keyboard shortcuts.
+    SettingsTabShortcuts => ("Kısayollar", "Shortcuts"),
+    /// Settings tab: AI providers & credentials.
+    SettingsTabAi => ("Yapay Zeka", "AI Providers"),
+    /// Settings section heading for Windows default file manager registration.
+    SettingsDefaultExplorer => ("Varsayılan Dosya Gezgini", "Default File Explorer"),
+    /// Settings explanation for HKCU default explorer registration.
+    SettingsDefaultExplorerDesc => (
+        "Klasörleri ve sürücüleri otomatik olarak ExplorerRS ile aç (yönetici izni gerekmez, tek tıkla geri alınabilir).",
+        "Open folders and drives with ExplorerRS automatically (no admin required, reversible in one click)."
+    ),
+    /// Button to register `ExplorerRS` as the default file explorer.
+    SettingsSetDefaultExplorer => ("ExplorerRS'yi Varsayılan Yap", "Set ExplorerRS as Default"),
+    /// Button to restore Windows File Explorer as default.
+    SettingsRestoreWindowsExplorer => ("Windows Gezgini'ne Dön", "Restore Windows Explorer"),
+    /// Status badge when `ExplorerRS` is registered as default file explorer.
+    SettingsDefaultExplorerActive => ("Varsayılan olarak etkin", "Active as default"),
+    /// Status badge when standard Windows Explorer is the default handler.
+    SettingsDefaultExplorerInactive => ("Windows Gezgini varsayılan", "Windows Explorer is default"),
+
+    /// Prompt shown while listening for a new shortcut key combination.
+    ShortcutPressKeys => ("Yeni tuşlara basın...", "Press new keys..."),
+    /// Button to reset a single shortcut back to its default binding.
+    ShortcutReset => ("Sıfırla", "Reset"),
+    /// Button to reset all custom shortcuts back to defaults.
+    ShortcutResetAll => ("Tümünü Sıfırla", "Reset All"),
+    /// Shortcut label for cycling to the next tab.
+    ShortcutNextTab => ("Sonraki Sekme", "Next Tab"),
+    /// Shortcut label for opening a new window.
+    ShortcutNewWindow => ("Yeni Pencere", "New Window"),
+    /// Shortcut label for focusing the address bar.
+    ShortcutFocusAddress => ("Adres Çubuğuna Odaklan", "Focus Address Bar"),
+    /// Shortcut label for focusing the search box.
+    ShortcutFocusSearch => ("Arama Kutusuna Odaklan", "Focus Search"),
+    /// Shortcut label for focusing the next split pane.
+    ShortcutFocusNextPane => ("Sonraki Panele Geç", "Focus Next Pane"),
+
+    /// Workspaces feature title and switcher label.
+    Workspaces => ("Çalışma Alanları", "Workspaces"),
+    /// Button to create a new workspace from the current window layout.
+    WorkspaceNew => ("Yeni Çalışma Alanı", "New Workspace"),
+    /// Button to confirm creating a workspace.
+    WorkspaceCreate => ("Oluştur", "Create"),
+    /// Button to switch to a saved workspace.
+    WorkspaceSwitch => ("Geç", "Switch"),
+    /// Button to snapshot the current window layout into the active workspace.
+    WorkspaceSaveCurrent => ("Mevcut Düzeni Kaydet", "Save Current Layout"),
+    /// Button to duplicate a saved workspace.
+    WorkspaceDuplicate => ("Çoğalt", "Duplicate"),
+    /// Button to edit a workspace's name, color, icon, or description.
+    WorkspaceEdit => ("Düzenle", "Edit"),
+    /// Input placeholder for workspace name.
+    WorkspaceNamePlaceholder => ("Çalışma alanı adı...", "Workspace name..."),
+    /// Input placeholder for workspace description.
+    WorkspaceDescPlaceholder => ("Açıklama (opsiyonel)...", "Description (optional)..."),
+    /// Label for workspace color picker.
+    WorkspaceColor => ("Renk", "Color"),
+    /// Label for workspace icon picker.
+    WorkspaceIconLabel => ("Simge", "Icon"),
+    /// Sidebar section header for active workspace bookmarks.
+    WorkspaceBookmarks => ("Alan Yer İmleri", "Workspace Bookmarks"),
+    /// Button to pin the currently open folder to the active workspace.
+    WorkspacePinCurrent => ("Bu Klasörü Alana Ekle", "Pin Folder to Workspace"),
+    /// Active workspace indicator badge.
+    WorkspaceActive => ("Aktif", "Active"),
+    /// Empty-state message in the Workspaces manager.
+    WorkspaceEmpty => (
+        "Henüz kayıtlı çalışma alanı yok. Sekmelerinizi, bölünmüş panellerinizi ve yer imlerinizi tek tıkla kaydedin.",
+        "No saved workspaces yet. Save your tabs, split panes, and folder bookmarks in one click."
+    ),
+    /// Tab count unit label inside workspace cards.
+    WorkspaceTabsCount => ("sekme", "tabs"),
+    /// Split pane count unit label inside workspace cards.
+    WorkspacePanesCount => ("panel", "panes"),
+    /// Placeholder label when no workspace is currently active.
+    WorkspaceNoActive => ("Çalışma Alanı Yok", "No Workspace"),
+
+    /// Visual badge shown when dragging items to move them.
+    TransferMoving => ("Taşınıyor", "Moving"),
+    /// Visual badge shown when dragging items to copy them.
+    TransferCopying => ("Kopyalanıyor", "Copying"),
 }
 
 /// Returns the static localized UI string for `(locale, key)` with zero heap allocation.

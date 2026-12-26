@@ -35,6 +35,20 @@ pub fn breadcrumb_segments(loc: &Location, locale: Locale) -> Vec<BreadcrumbSegm
 
     match loc {
         Location::ThisPc => segments,
+        Location::Linux => {
+            segments.push(BreadcrumbSegment {
+                label: tr(locale, TextKey::Linux).to_owned(),
+                location: Location::Linux,
+            });
+            segments
+        }
+        Location::NetworkLocations => {
+            segments.push(BreadcrumbSegment {
+                label: tr(locale, TextKey::NetworkLocations).to_owned(),
+                location: Location::NetworkLocations,
+            });
+            segments
+        }
         Location::Fs(path) => {
             push_fs_segments(path, &mut segments);
             segments
@@ -133,6 +147,23 @@ pub fn parse_address_input(raw: &str) -> Location {
     {
         return Location::ThisPc;
     }
+    if trimmed.eq_ignore_ascii_case("linux") || trimmed.eq_ignore_ascii_case("wsl") {
+        return Location::Linux;
+    }
+    if trimmed.eq_ignore_ascii_case("network locations")
+        || trimmed.eq_ignore_ascii_case("ağ konumları")
+    {
+        return Location::NetworkLocations;
+    }
+    if trimmed.eq_ignore_ascii_case("network")
+        || trimmed.eq_ignore_ascii_case("ağ")
+        || trimmed.eq_ignore_ascii_case("shell:networkplacesfolder")
+    {
+        return Location::Shell {
+            parsing_name: "shell:NetworkPlacesFolder".to_owned(),
+            display_name: CompactString::new(trimmed),
+        };
+    }
     if trimmed.eq_ignore_ascii_case("recycle bin")
         || trimmed.eq_ignore_ascii_case("geri dönüşüm kutusu")
         || trimmed.eq_ignore_ascii_case("shell:recyclebinfolder")
@@ -190,6 +221,8 @@ fn normalize_fs_path(raw: &str) -> PathBuf {
 pub fn location_display_string(loc: &Location, locale: Locale) -> String {
     match loc {
         Location::ThisPc => tr(locale, TextKey::ThisPc).to_owned(),
+        Location::Linux => tr(locale, TextKey::Linux).to_owned(),
+        Location::NetworkLocations => tr(locale, TextKey::NetworkLocations).to_owned(),
         Location::Fs(path) => path.to_string_lossy().into_owned(),
         Location::Shell { display_name, .. } => display_name.to_string(),
         Location::ZipArchive {
@@ -257,7 +290,8 @@ pub struct ToolbarProps<'a> {
     pub view_mode: ViewMode,
     pub pane_count: usize,
     pub max_panes: usize,
-    pub right_drawer: RightDrawer,
+    pub preview_open: bool,
+    pub ai_organizer_open: bool,
 }
 
 /// Callbacks triggered by toolbar controls.
@@ -700,7 +734,8 @@ fn render_command_row(
         .border_color(rgb(theme.border_subtle))
         .child(actions)
         .child(render_drawer_toggles(
-            props.right_drawer,
+            props.preview_open,
+            props.ai_organizer_open,
             theme,
             props.locale,
             toggle_drawer,
@@ -876,7 +911,8 @@ fn cmd_divider(theme: FluentTheme) -> gpui_kit::Div {
 }
 
 fn render_drawer_toggles(
-    right_drawer: RightDrawer,
+    preview_open: bool,
+    ai_organizer_open: bool,
     theme: FluentTheme,
     locale: Locale,
     toggle_drawer: DrawerCallback,
@@ -884,8 +920,8 @@ fn render_drawer_toggles(
 ) -> gpui_kit::Div {
     let toggle_ai = std::rc::Rc::new(toggle_drawer);
     let toggle_preview = std::rc::Rc::clone(&toggle_ai);
-    let ai_active = right_drawer == RightDrawer::AiOrganizer;
-    let preview_active = right_drawer == RightDrawer::Preview;
+    let ai_active = ai_organizer_open;
+    let preview_active = preview_open;
 
     let ai_btn = div()
         .id("cmd-ai-organizer")

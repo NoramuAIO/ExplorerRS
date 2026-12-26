@@ -5,14 +5,17 @@
 
 pub mod archive;
 pub mod credentials;
+pub mod default_explorer;
 pub mod drag_drop;
 pub mod error;
+pub mod fast_ops;
 pub mod icons;
 pub mod model;
 pub mod ops;
 pub mod path;
 pub mod reader;
 pub mod watcher;
+pub mod wsl;
 
 pub use archive::{
     extract_archive_all, extract_archive_entry_to_temp, extract_zip_entries,
@@ -21,8 +24,15 @@ pub use archive::{
 pub use credentials::{
     CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
 };
+pub use default_explorer::{
+    is_default_file_explorer, restore_windows_default_explorer, set_as_default_file_explorer,
+};
 pub use drag_drop::{DropEffect, DropSink, DropTargetRegistration, OleDragDropBridge};
 pub use error::FsError;
+pub use fast_ops::{
+    FastBatchOutcome, delete_recycle_bin_item, fast_copy_paths, fast_delete_permanent,
+    fast_move_paths, launch_executable_fast, open_folder_as_admin, pin_to_windows_quick_access,
+};
 pub use icons::{
     DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, RgbaImage, ThumbnailCache,
     is_per_file_icon_ext, thumbnail_flags_for,
@@ -41,8 +51,10 @@ pub use ops::{
 };
 pub use path::{canonicalize_win32, to_extended_win32_path};
 pub use reader::{
-    DirChunk, ReadOptions, known_quick_access_dirs, list_drives, list_network_locations,
-    list_shell_namespace, list_windows_pinned_folders, resolve_shortcut_target, stream_directory,
-    stream_shell_namespace, visit_directory_fast,
+    DirChunk, ReadOptions, is_filesystem_parsing_name, is_recycle_bin_disk_path,
+    known_quick_access_dirs, list_drives, list_network_locations, list_shell_namespace,
+    list_windows_pinned_folders, resolve_shortcut_target, stream_directory, stream_shell_namespace,
+    visit_directory_fast,
 };
 pub use watcher::{DirWatcher, WatchEvent};
+pub use wsl::{WslDistro, is_wsl_unc_path, list_wsl_distros};

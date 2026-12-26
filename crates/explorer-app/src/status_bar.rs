@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use explorer_core::{Locale, TextKey, ViewMode, tr};
+use explorer_core::{Locale, TextKey, ViewMode, format_bytes, tr};
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
     AnyElement, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -15,15 +15,28 @@ use crate::theme::FluentTheme;
 
 type SetViewCallback = Rc<dyn Fn(ViewMode, &mut Window, &mut App)>;
 
+/// Live selection byte-size readout shown in the bottom status bar.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SelectionSizeSummary {
+    /// Total bytes across all selected files and (once scanned) selected directories.
+    pub total_bytes: u64,
+    /// `true` while a background folder walk is still accumulating bytes.
+    pub calculating: bool,
+    /// `true` when at least one selected item has a meaningful byte size (or is a directory).
+    pub has_size: bool,
+}
+
 /// Renders the bottom Fluent 2 status bar.
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Status bar displays counts, loading/index/RAM badges, and interactive view switcher"
+    reason = "Status bar displays counts, combined selection size, zoom badge, index/RAM badges, and view switcher"
 )]
 pub fn render_status_bar(
     total_items: usize,
     selected_items: usize,
+    selection_size: SelectionSizeSummary,
+    zoom_pct: Option<u16>,
     is_loading: bool,
     view_mode: ViewMode,
     index_ready: bool,
@@ -31,6 +44,7 @@ pub fn render_status_bar(
     theme: FluentTheme,
     locale: Locale,
     on_set_view: impl Fn(ViewMode, &mut Window, &mut App) + 'static,
+    on_reset_zoom: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_view: SetViewCallback = Rc::new(on_set_view);
 
@@ -45,6 +59,16 @@ pub fn render_status_bar(
     );
 
     if selected_items > 0 {
+        let size_suffix = if selection_size.has_size {
+            let formatted = format_bytes(selection_size.total_bytes, locale);
+            if selection_size.calculating {
+                format!(" • {formatted}…")
+            } else {
+                format!(" • {formatted}")
+            }
+        } else {
+            String::new()
+        };
         left = left.child(
             div()
                 .px(px(8.0))
@@ -57,7 +81,7 @@ pub fn render_status_bar(
                 .font_medium()
                 .text_color(rgb(theme.accent))
                 .child(format!(
-                    "{selected_items} {}",
+                    "{selected_items} {}{size_suffix}",
                     tr(locale, TextKey::StatusSelected)
                 )),
         );
@@ -83,7 +107,30 @@ pub fn render_status_bar(
         theme.warning
     };
 
-    let mut right = div().flex().flex_row().items_center().gap(px(10.0)).child(
+    let mut right = div().flex().flex_row().items_center().gap(px(10.0));
+
+    if let Some(pct) = zoom_pct {
+        right = right.child(
+            div()
+                .id("status-zoom-pill")
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(theme.selection_bg())
+                .border_1()
+                .border_color(theme.selection_border())
+                .cursor_pointer()
+                .text_xs()
+                .font_medium()
+                .text_color(rgb(theme.accent))
+                .on_click(move |_, window, cx| on_reset_zoom(window, cx))
+                .child(format!("{pct}%")),
+        );
+    }
+
+    right = right.child(
         div()
             .h(px(22.0))
             .px(px(8.0))

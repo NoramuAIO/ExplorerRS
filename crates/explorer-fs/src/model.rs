@@ -26,6 +26,11 @@ pub enum Location {
     Fs(PathBuf),
     /// The virtual "This PC" view displaying logical drives and capacity bars.
     ThisPc,
+    /// The dedicated Linux / WSL distributions view displaying installed WSL distros.
+    Linux,
+    /// The dedicated Network Locations view displaying mapped drives, `NetHood` shortcuts,
+    /// media/network locations, and pinned UNC shares separately from LAN `Network`.
+    NetworkLocations,
     /// A read-only directory view inside an archive (`.zip`, `.rar`, `.7z`, `.tar`, etc.).
     ZipArchive {
         /// Path to the host archive on disk.

@@ -1,5 +1,6 @@
 //! Application configuration schema and atomic TOML persistence.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -105,6 +106,11 @@ pub struct AppSettings {
     pub pinned_folders: Vec<PathBuf>,
     /// User-pinned UNC network shares (`\\server\share`) shown in the sidebar.
     pub pinned_unc_shares: Vec<PathBuf>,
+    /// Windows Quick Access folders explicitly unpinned inside `ExplorerRS` so they remain hidden
+    /// immediately even if Windows Shell caches Quick Access items.
+    pub unpinned_windows_folders: Vec<PathBuf>,
+    /// User-customized keyboard shortcut overrides (`action_key -> "ctrl-shift-k"`).
+    pub shortcuts: BTreeMap<String, String>,
 }
 
 impl Default for AppSettings {
@@ -122,6 +128,8 @@ impl Default for AppSettings {
             ai_language_mode: AiLanguageMode::UiLanguage,
             pinned_folders: Vec::new(),
             pinned_unc_shares: Vec::new(),
+            unpinned_windows_folders: Vec::new(),
+            shortcuts: BTreeMap::new(),
         }
     }
 }
@@ -361,6 +369,11 @@ mod tests {
             ai_language_mode: AiLanguageMode::ExistingFolderLanguage,
             pinned_folders: vec![PathBuf::from(r"C:\Users\Demo\Projects")],
             pinned_unc_shares: vec![PathBuf::from(r"\\nas\archive")],
+            unpinned_windows_folders: Vec::new(),
+            shortcuts: std::collections::BTreeMap::from([(
+                "open_workspaces".to_owned(),
+                "ctrl-shift-k".to_owned(),
+            )]),
         };
 
         save_settings_atomic(&path, &custom).unwrap();

@@ -44,6 +44,23 @@ pub enum FsError {
     Cancelled,
 }
 
+impl FsError {
+    /// Returns `true` when this error represents a Windows Access Denied (`ERROR_ACCESS_DENIED` /
+    /// `E_ACCESSDENIED` / `PermissionDenied`) failure.
+    #[must_use]
+    pub fn is_access_denied(&self) -> bool {
+        const ERROR_ACCESS_DENIED_CODE: u32 = 5;
+        const E_ACCESSDENIED_CODE: u32 = 0x8007_0005;
+        match self {
+            Self::Win32 { code, .. } => {
+                *code == ERROR_ACCESS_DENIED_CODE || *code == E_ACCESSDENIED_CODE
+            }
+            Self::Io { source, .. } => source.kind() == std::io::ErrorKind::PermissionDenied,
+            _ => false,
+        }
+    }
+}
+
 struct OptionalPathDisplay<'a>(Option<&'a Path>);
 
 impl fmt::Display for OptionalPathDisplay<'_> {

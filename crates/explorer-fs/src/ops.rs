@@ -24,7 +24,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFUIObject, CMF_DEFAULTONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
-    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
+    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
     FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation,
     IContextMenu, IFileOperation, IShellItem, SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST,
     SEE_MASK_UNICODE, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION,
@@ -520,36 +520,26 @@ pub fn open_properties_dialog(path: &Path, owner_hwnd: Option<isize>) -> Result<
     })
 }
 
-/// Opens `path` using its default Windows Shell association (`ShellExecuteExW` with `"open"`).
+/// Opens `path` using its fastest native Windows launcher:
+/// - Direct `CreateProcessW` with `lpCurrentDirectory = path.parent()` for `.exe` / `.com` files
+///   (bypassing slow COM shell-extension enumeration that delays Steam games and large binaries),
+///   falling back seamlessly to `ShellExecuteExW` on `ERROR_ELEVATION_REQUIRED`.
+/// - Fast `ShellExecuteExW` with `lpDirectory = path.parent()` and without `SEE_MASK_INVOKEIDLIST`
+///   for all other files and shortcuts.
 ///
 /// # Errors
 ///
 /// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
-/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+/// - Returns [`FsError::Win32`] if launching fails.
 pub fn open_path_default(path: &Path, owner_hwnd: Option<isize>) -> Result<(), FsError> {
-    let path_wide = to_shell_wide_path(path)?;
-    let cb_size = shell_execute_info_size()?;
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: cb_size,
-        fMask: SEE_MASK_INVOKEIDLIST,
-        hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
-        lpVerb: w!("open"),
-        lpFile: PCWSTR(path_wide.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..SHELLEXECUTEINFOW::default()
-    };
-
-    #[expect(
-        unsafe_code,
-        reason = "Launching a file or folder with its default Windows Shell association via ShellExecuteExW"
-    )]
-    // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` points to a static UTF-16
-    // literal and `lpFile` points to `path_wide`, which stays alive for the call.
-    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
-        api: "ShellExecuteExW",
-        code: win32_code_from_error(&err),
-        path: Some(path.to_path_buf()),
-    })
+    let is_exe = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("com"));
+    if is_exe {
+        return crate::fast_ops::launch_executable_fast(path, owner_hwnd);
+    }
+    crate::fast_ops::launch_via_shell_execute_fast(path, None, owner_hwnd)
 }
 
 /// Opens a Windows Shell network location, virtual device, or URI target (such as a virtual
@@ -983,35 +973,14 @@ pub fn set_file_read_only_hidden(
     )
 }
 
-/// Unpins `path` from Windows Quick Access using the `"unpinfromhome"` Shell verb.
+/// Unpins `path` from Windows Quick Access using the native `IContextMenu` `"unpinfromhome"` verb.
 ///
 /// # Errors
 ///
 /// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
-/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+/// - Returns [`FsError::Win32`] if COM or `IContextMenu` fails.
 pub fn unpin_from_windows_quick_access(path: &Path) -> Result<(), FsError> {
-    let path_wide = to_shell_wide_path(path)?;
-    let cb_size = shell_execute_info_size()?;
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: cb_size,
-        fMask: SEE_MASK_INVOKEIDLIST,
-        lpVerb: w!("unpinfromhome"),
-        lpFile: PCWSTR(path_wide.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..SHELLEXECUTEINFOW::default()
-    };
-
-    #[expect(
-        unsafe_code,
-        reason = "Invoking the Windows Shell unpinfromhome verb via ShellExecuteExW"
-    )]
-    // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` is a static literal and
-    // `lpFile` points to NUL-terminated `path_wide` alive for the call duration.
-    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
-        api: "ShellExecuteExW",
-        code: win32_code_from_error(&err),
-        path: Some(path.to_path_buf()),
-    })
+    crate::fast_ops::unpin_from_windows_quick_access_native(path)
 }
 
 /// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on
@@ -1150,9 +1119,10 @@ fn execute_shell_op(op: &ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), F
                 | FOF_WANTNUKEWARNING
                 | FOF_NOCONFIRMATION
                 | FOF_SILENT
+                | FOF_NOERRORUI
         }
         ShellOpKind::DeletePermanent { .. } => {
-            FOFX_SHOWELEVATIONPROMPT | FOF_NOCONFIRMATION | FOF_SILENT
+            FOFX_SHOWELEVATIONPROMPT | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
         }
         ShellOpKind::Copy { .. } | ShellOpKind::Move { .. } | ShellOpKind::Rename { .. } => {
             FOFX_SHOWELEVATIONPROMPT

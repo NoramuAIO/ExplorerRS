@@ -2,7 +2,7 @@
 //! context menus, and keyboard/mouse file operations.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 
-use explorer_core::{Locale, SortColumn, SortDirection, TextKey, ViewMode, format_bytes, tr};
+use explorer_core::{
+    Locale, ShortcutAction, SortColumn, SortDirection, TextKey, ViewMode, format_bytes, tr,
+};
 use explorer_fs::{
     EntryFlags, ExtId, ExtInterner, FileEntry, IconCache, Location, RgbaImage, ThumbnailCache,
     is_per_file_icon_ext,
@@ -24,11 +26,11 @@ use explorer_search::{SearchHit, fold_search_text};
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, Pixels, Point, RenderImage, Size, StatefulInteractiveElement, Styled,
-    StyledImage, UniformListScrollHandle, Window, actions, deferred, div, img, px, rgb,
-    uniform_list,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, ImageSource, InteractiveElement,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Size,
+    StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window, actions,
+    deferred, div, img, px, rgb, rgba, uniform_list,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use lru::LruCache;
@@ -39,8 +41,6 @@ use crate::theme::FluentTheme;
 
 const DETAILS_ROW_HEIGHT: f32 = 28.0;
 const LIST_ROW_HEIGHT: f32 = 26.0;
-const LARGE_ICON_ROW_HEIGHT: f32 = 152.0;
-const LARGE_ICON_TILE_WIDTH: f32 = 132.0;
 const LARGE_ICON_GAP: f32 = 12.0;
 const THUMBNAIL_EDGE_PX: u32 = 160;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -48,6 +48,150 @@ const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const RENDER_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_PATH_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_THUMB_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+
+/// Default zoom step for Details mode (`100%`).
+pub const ZOOM_STEP_DETAILS: u8 = 1;
+/// Default zoom step for Large Icons mode (`132px` tiles).
+pub const ZOOM_STEP_LARGE_ICONS: u8 = 5;
+/// Maximum smooth zoom step (`Extra Large Icons`).
+pub const ZOOM_STEP_MAX: u8 = 12;
+
+/// Resolved layout metrics for a given Ctrl+Wheel zoom step (`0..=12`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoomMetrics {
+    pub view_mode: ViewMode,
+    pub tile_width: f32,
+    pub tile_height: f32,
+    pub row_height: f32,
+    pub preview_width: f32,
+    pub preview_height: f32,
+    pub icon_px: f32,
+    pub zoom_pct: u16,
+}
+
+/// Maps a zoom step (`0..=12`) to its target [`ViewMode`] and proportional tile/row dimensions.
+#[must_use]
+pub fn zoom_step_metrics(step: u8) -> ZoomMetrics {
+    let clamped = step.min(ZOOM_STEP_MAX);
+    match clamped {
+        0 => ZoomMetrics {
+            view_mode: ViewMode::List,
+            tile_width: 100.0,
+            tile_height: LIST_ROW_HEIGHT,
+            row_height: LIST_ROW_HEIGHT,
+            preview_width: 16.0,
+            preview_height: 16.0,
+            icon_px: 16.0,
+            zoom_pct: 85,
+        },
+        1 => ZoomMetrics {
+            view_mode: ViewMode::Details,
+            tile_width: 100.0,
+            tile_height: DETAILS_ROW_HEIGHT,
+            row_height: DETAILS_ROW_HEIGHT,
+            preview_width: 16.0,
+            preview_height: 16.0,
+            icon_px: 16.0,
+            zoom_pct: 100,
+        },
+        s => {
+            let offset = f32::from(s - 2);
+            let tile_width = 84.0 + offset * 16.0;
+            let tile_height = (tile_width * 1.05).round();
+            let row_height = tile_height + 14.0;
+            let preview_width = (tile_width - 18.0).max(56.0);
+            let preview_height = (tile_height - 48.0).max(46.0);
+            let icon_px = (preview_height * 0.78).clamp(36.0, 136.0);
+            let zoom_pct = 100_u16.saturating_add(u16::from(s - 1).saturating_mul(15));
+            ZoomMetrics {
+                view_mode: ViewMode::LargeIcons,
+                tile_width,
+                tile_height,
+                row_height,
+                preview_width,
+                preview_height,
+                icon_px,
+                zoom_pct,
+            }
+        }
+    }
+}
+
+/// Maps a [`ViewMode`] to its default zoom step.
+#[must_use]
+pub const fn default_zoom_step_for_view(mode: ViewMode) -> u8 {
+    match mode {
+        ViewMode::List => 0,
+        ViewMode::Details => ZOOM_STEP_DETAILS,
+        ViewMode::LargeIcons => ZOOM_STEP_LARGE_ICONS,
+    }
+}
+
+/// In-app GPUI drag payload carried while dragging files or folders onto sidebar folders,
+/// subfolders, or split panes.
+#[derive(Clone)]
+pub struct DraggedEntries {
+    pub paths: Vec<PathBuf>,
+    pub source_pane: usize,
+    pub label: SharedString,
+    pub theme: FluentTheme,
+    pub locale: Locale,
+}
+
+/// Floating Fluent 2 ghost badge rendered under the pointer during an in-app file/folder drag.
+struct DraggedEntriesView(DraggedEntries);
+
+impl Render for DraggedEntriesView {
+    fn render(&mut self, window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let d = &self.0;
+        let is_copy = window.modifiers().control;
+        let action_badge = if is_copy {
+            tr(d.locale, TextKey::TransferCopying)
+        } else {
+            tr(d.locale, TextKey::TransferMoving)
+        };
+        let count_text = if d.paths.len() > 1 {
+            format!("{} ({})", d.label, d.paths.len())
+        } else {
+            d.label.to_string()
+        };
+        div()
+            .px(px(12.0))
+            .py(px(7.0))
+            .max_w(px(260.0))
+            .rounded(px(8.0))
+            .bg(rgb(d.theme.surface))
+            .border_1()
+            .border_color(rgb(d.theme.accent))
+            .shadow_lg()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(8.0))
+            .child(render_icon(AppIcon::Folder, 14.0, palette::FOLDER))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .truncate()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(rgb(d.theme.text_primary))
+                    .child(count_text),
+            )
+            .child(
+                div()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(4.0))
+                    .bg(d.theme.selection_bg())
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(rgb(d.theme.accent))
+                    .child(action_badge),
+            )
+    }
+}
 
 const RESERVED_DEVICE_NAMES: [&str; 22] = [
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
@@ -72,23 +216,55 @@ actions!(
     ]
 );
 
-/// Registers keyboard shortcuts scoped to the `"FileList"` key context.
-pub fn register_file_list_keybindings(cx: &mut App) {
-    cx.bind_keys([
+/// Registers keyboard shortcuts scoped to the `"FileList"` key context, honoring user overrides.
+pub fn register_file_list_keybindings(cx: &mut App, shortcuts: &BTreeMap<String, String>) {
+    use crate::titlebar::dynamic_keybinding;
+    let bindings = [
         KeyBinding::new("ctrl-a", SelectAll, Some("FileList")),
-        KeyBinding::new("f2", RenameSelected, Some("FileList")),
-        KeyBinding::new("ctrl-shift-n", NewFolder, Some("FileList")),
+        dynamic_keybinding(
+            ShortcutAction::Rename,
+            shortcuts,
+            RenameSelected,
+            Some("FileList"),
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::NewFolder,
+            shortcuts,
+            NewFolder,
+            Some("FileList"),
+            cx,
+        ),
         KeyBinding::new("ctrl-z", UndoFileOp, Some("FileList")),
         KeyBinding::new("ctrl-c", CopySelected, Some("FileList")),
         KeyBinding::new("ctrl-x", CutSelected, Some("FileList")),
         KeyBinding::new("ctrl-v", PasteClipboard, Some("FileList")),
-        KeyBinding::new("delete", DeleteSelected, Some("FileList")),
-        KeyBinding::new("shift-delete", DeletePermanentSelected, Some("FileList")),
-        KeyBinding::new("alt-enter", OpenProperties, Some("FileList")),
+        dynamic_keybinding(
+            ShortcutAction::Delete,
+            shortcuts,
+            DeleteSelected,
+            Some("FileList"),
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::DeletePermanent,
+            shortcuts,
+            DeletePermanentSelected,
+            Some("FileList"),
+            cx,
+        ),
+        dynamic_keybinding(
+            ShortcutAction::Properties,
+            shortcuts,
+            OpenProperties,
+            Some("FileList"),
+            cx,
+        ),
         KeyBinding::new("enter", OpenSelected, Some("FileList")),
         KeyBinding::new("escape", CancelInlineEdit, Some("FileList")),
         KeyBinding::new("escape", CancelInlineEdit, Some("ExplorerWindow")),
-    ]);
+    ];
+    cx.bind_keys(bindings);
 }
 
 /// Validation failure reasons for Windows filenames.
@@ -459,6 +635,7 @@ pub enum ContextMenuAction {
     Paste,
     Rename,
     Delete,
+    DeletePermanent,
     RestoreItem,
     EmptyRecycleBin,
     OpenInTerminal,
@@ -615,10 +792,16 @@ pub type RequestPathIconCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
 pub type RequestShellIconCallback = Box<dyn Fn(String, &mut App)>;
 /// Callback invoked to lazily fetch a thumbnail.
 pub type RequestThumbnailCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
-/// Callback invoked to initiate an OLE drag from an entry index.
-pub type DragStartCallback = Box<dyn Fn(usize, &mut Window, &mut App)>;
 /// Callback invoked on key-down inside the file list (type-ahead jump & arrow navigation).
 pub type KeyDownCallback = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
+/// Callback invoked when marquee rubber-band selection updates the selected indices live.
+pub type MarqueeSelectCallback = Box<dyn Fn(Vec<usize>, &mut Window, &mut App)>;
+/// Callback invoked when Ctrl + Mouse Wheel adjusts the zoom step (`+1` zoom in, `-1` zoom out).
+pub type ZoomDeltaCallback = Box<dyn Fn(i8, &mut Window, &mut App)>;
+/// Callback invoked when dragged entries are dropped onto a specific folder (`dst_dir`, `srcs`, `is_copy`).
+pub type DropIntoFolderCallback = Box<dyn Fn(PathBuf, Vec<PathBuf>, bool, &mut Window, &mut App)>;
+/// Callback invoked to open an Access Denied folder as Administrator.
+pub type OpenAsAdminCallback = Box<dyn Fn(&mut Window, &mut App)>;
 
 /// Callbacks connecting [`FileListState`] rendering to [`crate::shell::ExplorerWindow`].
 #[expect(
@@ -628,6 +811,7 @@ pub type KeyDownCallback = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 pub struct FileListCallbacks {
     pub on_clear_selection: ClearSelectionCallback,
     pub on_select: SelectEntryCallback,
+    pub on_marquee_select: MarqueeSelectCallback,
     pub on_open_index: OpenIndexCallback,
     pub on_open_context_menu: OpenContextMenuCallback,
     pub on_sort_column: SortColumnCallback,
@@ -636,15 +820,29 @@ pub struct FileListCallbacks {
     pub on_request_path_icon: RequestPathIconCallback,
     pub on_request_shell_icon: RequestShellIconCallback,
     pub on_request_thumbnail: RequestThumbnailCallback,
-    pub on_drag_start: DragStartCallback,
+    pub on_drop_into_folder: DropIntoFolderCallback,
+    pub on_zoom_delta: ZoomDeltaCallback,
     pub on_key_down: KeyDownCallback,
+    pub on_open_as_admin: OpenAsAdminCallback,
+}
+
+/// Active rubber-band (marquee) drag selection state in window coordinates.
+#[derive(Debug, Clone)]
+pub struct MarqueeSelection {
+    pub anchor: Point<Pixels>,
+    pub current: Point<Pixels>,
+    pub active: bool,
+    pub additive: bool,
+    pub base_selection: Vec<usize>,
 }
 
 /// Shared cell tracking an armed left-button drag `(index, origin_position)` before threshold.
 pub type PendingDragCell = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
+/// Shared cell tracking an active rubber-band marquee drag on empty background space.
+pub type MarqueeCell = Rc<RefCell<Option<MarqueeSelection>>>;
 
 /// View-local UI state for one virtualized file list pane (scroll handle, focus, inline rename,
-/// context menu, selection anchor, type-ahead buffer, and undo stack).
+/// context menu, selection anchor, rubber-band marquee, zoom step, type-ahead buffer, and undo stack).
 pub struct FileListState {
     pub scroll_handle: UniformListScrollHandle,
     pub focus_handle: FocusHandle,
@@ -655,6 +853,8 @@ pub struct FileListState {
     pub context_menu: Option<ContextMenuState>,
     pub drop_highlight: bool,
     pub pending_drag: PendingDragCell,
+    pub marquee: MarqueeCell,
+    pub zoom_step: u8,
     pub undo_stack: Vec<UndoAction>,
     pub typeahead: TypeAheadState,
 }
@@ -672,6 +872,8 @@ impl FileListState {
             context_menu: None,
             drop_highlight: false,
             pending_drag: Rc::new(Cell::new(None)),
+            marquee: Rc::new(RefCell::new(None)),
+            zoom_step: ZOOM_STEP_DETAILS,
             undo_stack: Vec::new(),
             typeahead: TypeAheadState::default(),
         }
@@ -882,6 +1084,7 @@ impl FileListRenderCaches {
 
 /// Snapshot of view properties needed to render one virtualized file list pane.
 pub struct FileListRenderProps<'a> {
+    pub pane_idx: usize,
     pub pane_id: u64,
     pub caches: &'a FileListRenderCaches,
     pub location: &'a Location,
@@ -889,11 +1092,14 @@ pub struct FileListRenderProps<'a> {
     pub shell_parsing_names: &'a Arc<HashMap<CompactString, String>>,
     pub interner: &'a Arc<ExtInterner>,
     pub selection: &'a [usize],
+    pub dimmed_paths: &'a Arc<HashSet<PathBuf>>,
     pub view_mode: ViewMode,
+    pub zoom_step: u8,
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
     pub is_loading: bool,
     pub load_error: Option<&'a str>,
+    pub load_error_is_access_denied: bool,
     pub search_active: bool,
     pub search_hits: &'a Arc<Vec<SearchHit>>,
     pub search_root: Option<&'a Path>,
@@ -903,11 +1109,79 @@ pub struct FileListRenderProps<'a> {
     pub locale: Locale,
 }
 
-/// Renders the virtualized [`FileListState`] (`Details`, `List`, or `LargeIcons`) plus any
-/// floating type-ahead indicator pill.
+/// Computes the entry indices intersected by a marquee selection rectangle in window coordinates.
+#[allow(clippy::too_many_arguments)]
+fn compute_marquee_hit_indices(
+    anchor: Point<Pixels>,
+    current: Point<Pixels>,
+    list_bounds: gpui_kit::Bounds<Pixels>,
+    scroll_offset: Point<Pixels>,
+    view_mode: ViewMode,
+    zoom_metrics: ZoomMetrics,
+    viewport_width: Pixels,
+    entry_count: usize,
+) -> Vec<usize> {
+    if entry_count == 0 {
+        return Vec::new();
+    }
+    let origin_x = f32::from(list_bounds.origin.x);
+    let origin_y = f32::from(list_bounds.origin.y);
+    let scroll_y = -f32::from(scroll_offset.y);
+
+    let sel_left = f32::from(anchor.x).min(f32::from(current.x)) - origin_x;
+    let sel_right = f32::from(anchor.x).max(f32::from(current.x)) - origin_x;
+    let sel_top = f32::from(anchor.y).min(f32::from(current.y)) - origin_y + scroll_y;
+    let sel_bottom = f32::from(anchor.y).max(f32::from(current.y)) - origin_y + scroll_y;
+
+    let mut hits = Vec::new();
+    match view_mode {
+        ViewMode::Details | ViewMode::List => {
+            let row_h = if view_mode == ViewMode::List {
+                LIST_ROW_HEIGHT
+            } else {
+                DETAILS_ROW_HEIGHT
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let first = (sel_top / row_h).floor().max(0.0) as usize;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let last = (sel_bottom / row_h).floor().max(0.0) as usize;
+            if sel_bottom >= 0.0 && first < entry_count {
+                let end = last.min(entry_count.saturating_sub(1));
+                hits.extend(first..=end);
+            }
+        }
+        ViewMode::LargeIcons => {
+            let cols =
+                compute_grid_columns_for_tile(f32::from(viewport_width), zoom_metrics.tile_width);
+            let row_h = zoom_metrics.row_height;
+            let stride_x = zoom_metrics.tile_width + LARGE_ICON_GAP;
+            for idx in 0..entry_count {
+                let r = idx / cols;
+                let c = idx % cols;
+                #[allow(clippy::cast_precision_loss)]
+                let tile_left = 12.0 + (c as f32) * stride_x;
+                let tile_right = tile_left + zoom_metrics.tile_width;
+                #[allow(clippy::cast_precision_loss)]
+                let tile_top = 6.0 + (r as f32) * row_h;
+                let tile_bottom = tile_top + zoom_metrics.tile_height;
+                if tile_right >= sel_left
+                    && tile_left <= sel_right
+                    && tile_bottom >= sel_top
+                    && tile_top <= sel_bottom
+                {
+                    hits.push(idx);
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Renders the virtualized [`FileListState`] (`Details`, `List`, or `LargeIcons`) plus rubber-band
+/// marquee selection, Ctrl+Wheel smooth zoom, drag-and-drop targets, and type-ahead HUD pill.
 #[expect(
     clippy::too_many_lines,
-    reason = "Renders virtualized file list container with drag/drop, type-ahead HUD, and empty/error states"
+    reason = "Renders virtualized file list container with marquee selection, zoom, drag/drop, type-ahead HUD, and empty/error states"
 )]
 pub fn render_file_list(
     state: &FileListState,
@@ -917,13 +1191,37 @@ pub fn render_file_list(
     let selected_set: HashSet<usize> = props.selection.iter().copied().collect();
     let cb = Rc::new(cb);
     let pane_id = props.pane_id;
+    let zoom_metrics = zoom_step_metrics(props.zoom_step);
 
     let cb_clear = Rc::clone(&cb);
     let cb_bg = Rc::clone(&cb);
-    let cb_drag = Rc::clone(&cb);
     let cb_key = Rc::clone(&cb);
-    let pending_drag_move = Rc::clone(&state.pending_drag);
+    let cb_zoom = Rc::clone(&cb);
+    let cb_marquee = Rc::clone(&cb);
+    let cb_pane_drop = Rc::clone(&cb);
     let pending_drag_up = Rc::clone(&state.pending_drag);
+    let marquee_down = Rc::clone(&state.marquee);
+    let marquee_move = Rc::clone(&state.marquee);
+    let marquee_up = Rc::clone(&state.marquee);
+    let scroll_for_marquee = state.scroll_handle.clone();
+    let base_sel_snapshot = props.selection.to_vec();
+    let entry_count = if props.search_active {
+        props.search_hits.len()
+    } else {
+        props.entries.len()
+    };
+    let effective_view_mode = if props.search_active {
+        ViewMode::Details
+    } else {
+        props.view_mode
+    };
+    let viewport_width = props.viewport_width;
+    let pane_fs_dir = match props.location {
+        Location::Fs(p) => Some(p.clone()),
+        _ => None,
+    };
+    let pane_idx = props.pane_idx;
+
     let mut container = div()
         .id(("file-list-root", pane_id))
         .relative()
@@ -938,9 +1236,36 @@ pub fn render_file_list(
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             (cb_key.on_key_down)(event, window, cx);
         })
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            (cb_clear.on_clear_selection)(window, cx);
+        .on_scroll(move |event: &ScrollEvent, window, cx| {
+            if event.modifiers.control {
+                let dy = f32::from(event.delta.pixel_delta(px(28.0)).y);
+                if dy.abs() > 0.1 {
+                    cx.stop_propagation();
+                    let step_delta = if dy > 0.0 { 1 } else { -1 };
+                    (cb_zoom.on_zoom_delta)(step_delta, window, cx);
+                }
+            }
         })
+        .on_mouse_down(
+            MouseButton::Left,
+            move |event: &MouseDownEvent, window, cx| {
+                let additive = event.modifiers.control;
+                *marquee_down.borrow_mut() = Some(MarqueeSelection {
+                    anchor: event.position,
+                    current: event.position,
+                    active: false,
+                    additive,
+                    base_selection: if additive {
+                        base_sel_snapshot.clone()
+                    } else {
+                        Vec::new()
+                    },
+                });
+                if !additive {
+                    (cb_clear.on_clear_selection)(window, cx);
+                }
+            },
+        )
         .on_mouse_down(
             MouseButton::Right,
             move |event: &MouseDownEvent, window, cx| {
@@ -953,21 +1278,81 @@ pub fn render_file_list(
                 );
             },
         )
-        .on_mouse_up(MouseButton::Left, move |_, _, _| {
+        .on_mouse_up(MouseButton::Left, move |_, window, _| {
             pending_drag_up.set(None);
+            if marquee_up.borrow_mut().take().is_some() {
+                window.refresh();
+            }
         })
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-            if event.pressed_button == Some(MouseButton::Left)
-                && let Some((idx, origin)) = pending_drag_move.get()
-            {
-                let dx = (f32::from(event.position.x) - f32::from(origin.x)).abs();
-                let dy = (f32::from(event.position.y) - f32::from(origin.y)).abs();
-                if dx > 4.0 || dy > 4.0 {
-                    pending_drag_move.set(None);
-                    (cb_drag.on_drag_start)(idx, window, cx);
+            if event.pressed_button == Some(MouseButton::Left) {
+                let next_indices = {
+                    let mut guard = marquee_move.borrow_mut();
+                    if let Some(m) = guard.as_mut() {
+                        m.current = event.position;
+                        let dx = (f32::from(m.current.x) - f32::from(m.anchor.x)).abs();
+                        let dy = (f32::from(m.current.y) - f32::from(m.anchor.y)).abs();
+                        if !m.active && (dx > 4.0 || dy > 4.0) {
+                            m.active = true;
+                        }
+                        if m.active {
+                            let base = &scroll_for_marquee.0.borrow().base_handle;
+                            let list_bounds = base.bounds();
+                            let scroll_offset = base.offset();
+                            let mut hits = compute_marquee_hit_indices(
+                                m.anchor,
+                                m.current,
+                                list_bounds,
+                                scroll_offset,
+                                effective_view_mode,
+                                zoom_metrics,
+                                viewport_width,
+                                entry_count,
+                            );
+                            if m.additive {
+                                hits.extend(m.base_selection.iter().copied());
+                                hits.sort_unstable();
+                                hits.dedup();
+                            }
+                            Some(hits)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(indices) = next_indices {
+                    (cb_marquee.on_marquee_select)(indices, window, cx);
                 }
+            } else if marquee_move.borrow_mut().take().is_some() {
+                window.refresh();
             }
         });
+
+    if let Some(target_dir) = pane_fs_dir {
+        let drop_theme = props.theme;
+        container = container
+            .drag_over::<DraggedEntries>(move |style, dragged, _, _| {
+                if dragged.source_pane == pane_idx {
+                    style
+                } else {
+                    style.border_2().border_color(rgb(drop_theme.accent))
+                }
+            })
+            .on_drop::<DraggedEntries>(move |dragged, window, cx| {
+                if dragged.source_pane != pane_idx {
+                    let is_copy = window.modifiers().control;
+                    (cb_pane_drop.on_drop_into_folder)(
+                        target_dir.clone(),
+                        dragged.paths.clone(),
+                        is_copy,
+                        window,
+                        cx,
+                    );
+                }
+            });
+    }
 
     if state.drop_highlight {
         container = container.border_2().border_color(rgb(props.theme.accent));
@@ -1094,29 +1479,93 @@ pub fn render_file_list(
         );
     } else if props.entries.is_empty() && !props.is_loading {
         let empty_or_err = if let Some(err) = props.load_error {
-            div()
-                .id(("file-list-error", pane_id))
-                .flex_1()
-                .size_full()
-                .px(px(24.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(10.0))
-                .child(render_tinted_badge(
-                    AppIcon::Info,
-                    44.0,
-                    20.0,
-                    props.theme.danger,
-                    props.theme.dwm_dark,
-                ))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(props.theme.danger))
-                        .child(err.to_owned()),
-                )
+            if props.load_error_is_access_denied {
+                let cb_admin = Rc::clone(&cb);
+                let primary_fg = if props.theme.dwm_dark {
+                    0x000F_172A
+                } else {
+                    0x00FF_FFFF
+                };
+                div()
+                    .id(("file-list-error", pane_id))
+                    .flex_1()
+                    .size_full()
+                    .px(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .child(render_tinted_badge(
+                        AppIcon::ShieldAlert,
+                        52.0,
+                        24.0,
+                        props.theme.danger,
+                        props.theme.dwm_dark,
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(props.theme.text_primary))
+                            .child(tr(props.locale, TextKey::AccessDeniedTitle)),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(420.0))
+                            .text_center()
+                            .text_xs()
+                            .text_color(rgb(props.theme.text_secondary))
+                            .child(tr(props.locale, TextKey::AccessDeniedMessage)),
+                    )
+                    .child(
+                        div()
+                            .id(("file-list-open-admin", pane_id))
+                            .px(px(14.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(rgb(props.theme.accent))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(primary_fg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                (cb_admin.on_open_as_admin)(window, cx);
+                            })
+                            .child(render_icon(AppIcon::ShieldAlert, 13.0, primary_fg))
+                            .child(tr(props.locale, TextKey::AccessDeniedOpenAsAdmin)),
+                    )
+            } else {
+                div()
+                    .id(("file-list-error", pane_id))
+                    .flex_1()
+                    .size_full()
+                    .px(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(render_tinted_badge(
+                        AppIcon::Info,
+                        44.0,
+                        20.0,
+                        props.theme.danger,
+                        props.theme.dwm_dark,
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(props.theme.danger))
+                            .child(err.to_owned()),
+                    )
+            }
         } else {
             div()
                 .id(("file-list-empty", pane_id))
@@ -1189,6 +1638,40 @@ pub fn render_file_list(
                 container = container.child(render_uniform_grid(state, props, &selected_set, &cb));
             }
         }
+    }
+
+    if let Some(m) = state.marquee.borrow().as_ref()
+        && m.active
+    {
+        let list_bounds = state.scroll_handle.0.borrow().base_handle.bounds();
+        let header_offset = if effective_view_mode == ViewMode::Details {
+            28.0_f32
+        } else {
+            0.0_f32
+        };
+        let root_origin_x = f32::from(list_bounds.origin.x);
+        let root_origin_y = f32::from(list_bounds.origin.y) - header_offset;
+        let left = (f32::from(m.anchor.x).min(f32::from(m.current.x)) - root_origin_x).max(0.0);
+        let top = (f32::from(m.anchor.y).min(f32::from(m.current.y)) - root_origin_y).max(0.0);
+        let width = (f32::from(m.anchor.x) - f32::from(m.current.x))
+            .abs()
+            .max(2.0);
+        let height = (f32::from(m.anchor.y) - f32::from(m.current.y))
+            .abs()
+            .max(2.0);
+        container = container.child(
+            div()
+                .id(("marquee-rect", pane_id))
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .w(px(width))
+                .h(px(height))
+                .rounded(px(3.0))
+                .bg(rgba((props.theme.accent << 8) | 0x26))
+                .border_1()
+                .border_color(rgb(props.theme.accent)),
+        );
     }
 
     if let Some(ta) = props.typeahead_query
@@ -1320,7 +1803,8 @@ fn render_details_header(
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
-    reason = "Virtualized Details/List rows take pane ID and responsive column visibility flags"
+    clippy::too_many_lines,
+    reason = "Virtualized Details/List rows resolve selection, dimmed state, icons, inline rename, and drag-drop"
 )]
 fn render_uniform_rows(
     state: &FileListState,
@@ -1333,11 +1817,13 @@ fn render_uniform_rows(
     show_size: bool,
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
+    let pane_idx = props.pane_idx;
     let pane_id = props.pane_id;
     let entries = Arc::clone(props.entries);
     let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
     let location = props.location.clone();
+    let dimmed_paths = Arc::clone(props.dimmed_paths);
     let is_network_shell = matches!(
         &location,
         Location::Shell { parsing_name, .. }
@@ -1349,6 +1835,7 @@ fn render_uniform_rows(
     let rename_input = state.rename_input.clone();
     let rename_error = state.rename_error;
     let selected_set = selected_set.clone();
+    let selected_snapshot: Arc<Vec<usize>> = Arc::new(props.selection.to_vec());
     let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
 
@@ -1368,6 +1855,27 @@ fn render_uniform_rows(
                 let is_selected = selected_set.contains(&idx);
                 let is_renaming = renaming_index == Some(idx);
                 let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+                let entry_fs_path = match &location {
+                    Location::Fs(dir) => Some(dir.join(entry.name.as_str())),
+                    _ => None,
+                };
+                let is_dimmed = entry_fs_path
+                    .as_ref()
+                    .is_some_and(|p| dimmed_paths.contains(p));
+                let drag_paths = match &location {
+                    Location::Fs(dir) => {
+                        if is_selected && selected_snapshot.len() > 1 {
+                            selected_snapshot
+                                .iter()
+                                .filter_map(|&sel_i| entries.get(sel_i))
+                                .map(|e| dir.join(e.name.as_str()))
+                                .collect()
+                        } else {
+                            vec![dir.join(entry.name.as_str())]
+                        }
+                    }
+                    _ => Vec::new(),
+                };
                 let icon = if matches!(&location, Location::Shell { .. })
                     && let Some(parsing_name) = shell_parsing_names.get(&entry.name)
                     && !parsing_name.is_empty()
@@ -1379,9 +1887,8 @@ fn render_uniform_rows(
                     cached
                 } else if !entry.flags.is_dir()
                     && ext_str.as_deref().is_some_and(is_per_file_icon_ext)
-                    && let Location::Fs(dir) = &location
+                    && let Some(full_path) = entry_fs_path.clone()
                 {
-                    let full_path = dir.join(entry.name.as_str());
                     let cached = render_path_icons.borrow_mut().get(&full_path).cloned();
                     if cached.is_none() {
                         (cb.on_request_path_icon)(full_path, entry.flags, cx);
@@ -1404,13 +1911,17 @@ fn render_uniform_rows(
                 };
 
                 items.push(render_row_item(
+                    pane_idx,
                     pane_id,
                     idx,
                     entry,
+                    entry_fs_path,
+                    drag_paths,
                     ext_str.as_deref(),
                     icon,
                     is_network_shell,
                     is_selected,
+                    is_dimmed,
                     is_renaming,
                     &rename_input,
                     rename_error,
@@ -1438,16 +1949,20 @@ fn render_uniform_rows(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
-    reason = "Details/List row rendering with inline rename and responsive metadata columns"
+    reason = "Details/List row rendering with inline rename, dimmed cut/drag feedback, folder drop target, and metadata columns"
 )]
 fn render_row_item(
+    pane_idx: usize,
     pane_id: u64,
     idx: usize,
     entry: &FileEntry,
+    entry_fs_path: Option<PathBuf>,
+    drag_paths: Vec<PathBuf>,
     ext: Option<&str>,
     icon: Option<Arc<RenderImage>>,
     is_network_shell: bool,
     is_selected: bool,
+    is_dimmed: bool,
     is_renaming: bool,
     rename_input: &Entity<InputState>,
     rename_error: Option<TextKey>,
@@ -1542,8 +2057,50 @@ fn render_row_item(
     if is_selected {
         row = row.border_1().border_color(theme.selection_border());
     }
+    if is_dimmed {
+        row = row.opacity(0.45);
+    }
 
     if !is_renaming {
+        if !drag_paths.is_empty() {
+            let drag_payload = DraggedEntries {
+                paths: drag_paths,
+                source_pane: pane_idx,
+                label: entry.name.to_string().into(),
+                theme,
+                locale,
+            };
+            row = row.on_drag(drag_payload, |dragged, _offset, _window, cx| {
+                cx.new(|_| DraggedEntriesView(dragged.clone()))
+            });
+        }
+        if entry.flags.is_dir()
+            && let Some(folder_dst) = entry_fs_path
+        {
+            let cb_drop = Rc::clone(cb);
+            let drop_tint = if theme.dwm_dark {
+                rgba(0x94A3_B84A)
+            } else {
+                rgba(0x6474_8B3D)
+            };
+            row = row
+                .drag_over::<DraggedEntries>(move |style, _, _, _| {
+                    style
+                        .bg(drop_tint)
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                })
+                .on_drop::<DraggedEntries>(move |dragged, window, cx| {
+                    let is_copy = window.modifiers().control;
+                    (cb_drop.on_drop_into_folder)(
+                        folder_dst.clone(),
+                        dragged.paths.clone(),
+                        is_copy,
+                        window,
+                        cx,
+                    );
+                });
+        }
         row = row
             .on_mouse_down(
                 MouseButton::Left,
@@ -1553,7 +2110,7 @@ fn render_row_item(
                         pending_drag.set(None);
                         (cb_left.on_open_index)(idx, window, cx);
                     } else {
-                        pending_drag.set(Some((idx, event.position)));
+                        pending_drag.set(None);
                         (cb_left.on_select)(
                             idx,
                             event.modifiers.control,
@@ -1895,18 +2452,19 @@ fn search_meta_cell(
     cell.child(text)
 }
 
-/// Computes the number of Large Icons grid columns that fit inside `avail_width_px`.
+/// Computes the number of Large Icons grid columns that fit inside `avail_width_px` for a given
+/// tile width (scaled by Ctrl + Mouse Wheel zoom).
 #[must_use]
-pub fn compute_grid_columns(avail_width_px: f32) -> usize {
-    let usable = (avail_width_px - 24.0 + LARGE_ICON_GAP).max(LARGE_ICON_TILE_WIDTH);
+pub fn compute_grid_columns_for_tile(avail_width_px: f32, tile_width: f32) -> usize {
+    let usable = (avail_width_px - 24.0 + LARGE_ICON_GAP).max(tile_width);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let cols = (usable / (LARGE_ICON_TILE_WIDTH + LARGE_ICON_GAP)).floor() as usize;
+    let cols = (usable / (tile_width + LARGE_ICON_GAP)).floor() as usize;
     cols.max(1)
 }
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Virtualized Large Icons grid resolves shell icons, per-file icons, thumbnails, and large extension icons"
+    reason = "Virtualized Large Icons grid resolves shell icons, per-file icons, thumbnails, zoom metrics, and drag-drop"
 )]
 fn render_uniform_grid(
     state: &FileListState,
@@ -1914,11 +2472,13 @@ fn render_uniform_grid(
     selected_set: &HashSet<usize>,
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
+    let pane_idx = props.pane_idx;
     let pane_id = props.pane_id;
     let entries = Arc::clone(props.entries);
     let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
     let location = props.location.clone();
+    let dimmed_paths = Arc::clone(props.dimmed_paths);
     let is_network_shell = matches!(
         &location,
         Location::Shell { parsing_name, .. }
@@ -1930,9 +2490,12 @@ fn render_uniform_grid(
     let rename_input = state.rename_input.clone();
     let rename_error = state.rename_error;
     let selected_set = selected_set.clone();
+    let selected_snapshot: Arc<Vec<usize>> = Arc::new(props.selection.to_vec());
     let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
-    let columns = compute_grid_columns(f32::from(props.viewport_width));
+    let metrics = zoom_step_metrics(props.zoom_step.max(2));
+    let columns =
+        compute_grid_columns_for_tile(f32::from(props.viewport_width), metrics.tile_width);
     let row_count = entries.len().div_ceil(columns);
 
     let render_large_icons = Rc::clone(&props.caches.render_large_icons);
@@ -1949,7 +2512,7 @@ fn render_uniform_grid(
                 let start = grid_row * columns;
                 let end = (start + columns).min(entries.len());
                 let mut row_div = div()
-                    .h(px(LARGE_ICON_ROW_HEIGHT))
+                    .h(px(metrics.row_height))
                     .w_full()
                     .px(px(12.0))
                     .py(px(6.0))
@@ -1964,6 +2527,27 @@ fn render_uniform_grid(
                     let is_selected = selected_set.contains(&idx);
                     let is_renaming = renaming_index == Some(idx);
                     let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+                    let entry_fs_path = match &location {
+                        Location::Fs(dir) => Some(dir.join(entry.name.as_str())),
+                        _ => None,
+                    };
+                    let is_dimmed = entry_fs_path
+                        .as_ref()
+                        .is_some_and(|p| dimmed_paths.contains(p));
+                    let drag_paths = match &location {
+                        Location::Fs(dir) => {
+                            if is_selected && selected_snapshot.len() > 1 {
+                                selected_snapshot
+                                    .iter()
+                                    .filter_map(|&sel_i| entries.get(sel_i))
+                                    .map(|e| dir.join(e.name.as_str()))
+                                    .collect()
+                            } else {
+                                vec![dir.join(entry.name.as_str())]
+                            }
+                        }
+                        _ => Vec::new(),
+                    };
                     let is_shell_item = matches!(&location, Location::Shell { .. });
                     let uses_path_icon = matches!(&location, Location::Fs(_))
                         && !entry.flags.is_dir()
@@ -1982,9 +2566,8 @@ fn render_uniform_grid(
                             }
                         }
                     } else if !entry.flags.is_dir()
-                        && let Location::Fs(dir) = &location
+                        && let Some(full_path) = entry_fs_path.clone()
                     {
-                        let full_path = dir.join(entry.name.as_str());
                         if uses_path_icon {
                             if let Some(icon) = render_path_icons.borrow_mut().get(&full_path) {
                                 visual = Some(Arc::clone(icon));
@@ -2017,14 +2600,19 @@ fn render_uniform_grid(
                     }
 
                     row_div = row_div.child(render_grid_tile(
+                        pane_idx,
                         pane_id,
                         idx,
                         entry,
+                        entry_fs_path,
+                        drag_paths,
                         visual,
                         is_thumbnail,
                         is_network_shell,
                         is_selected,
+                        is_dimmed,
                         is_renaming,
+                        metrics,
                         &rename_input,
                         rename_error,
                         theme,
@@ -2048,17 +2636,22 @@ fn render_uniform_grid(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
-    reason = "Grid tile rendering takes item metadata, inline rename state, and callbacks"
+    reason = "Grid tile rendering takes item metadata, zoom metrics, drag-drop, inline rename state, and callbacks"
 )]
 fn render_grid_tile(
+    pane_idx: usize,
     pane_id: u64,
     idx: usize,
     entry: &FileEntry,
+    entry_fs_path: Option<PathBuf>,
+    drag_paths: Vec<PathBuf>,
     visual: Option<Arc<RenderImage>>,
     is_thumbnail: bool,
     is_network_shell: bool,
     is_selected: bool,
+    is_dimmed: bool,
     is_renaming: bool,
+    metrics: ZoomMetrics,
     rename_input: &Entity<InputState>,
     rename_error: Option<TextKey>,
     theme: FluentTheme,
@@ -2069,12 +2662,14 @@ fn render_grid_tile(
     let cb_left = Rc::clone(cb);
     let cb_right = Rc::clone(cb);
     let pending_drag = Rc::clone(pending_drag);
+    let badge_box = (metrics.icon_px * 0.94).clamp(38.0, 120.0);
+    let badge_glyph = (badge_box * 0.48).clamp(18.0, 56.0);
 
     let preview_el = if let Some(render_img) = visual {
         if is_thumbnail {
             div()
-                .w(px(114.0))
-                .h(px(86.0))
+                .w(px(metrics.preview_width))
+                .h(px(metrics.preview_height))
                 .rounded(px(8.0))
                 .bg(theme.bg_card())
                 .border_1()
@@ -2092,60 +2687,60 @@ fn render_grid_tile(
                 .into_any_element()
         } else {
             div()
-                .w(px(114.0))
-                .h(px(86.0))
+                .w(px(metrics.preview_width))
+                .h(px(metrics.preview_height))
                 .flex()
                 .items_center()
                 .justify_center()
                 .child(
                     img(ImageSource::Render(render_img))
-                        .w(px(68.0))
-                        .h(px(68.0))
+                        .w(px(metrics.icon_px))
+                        .h(px(metrics.icon_px))
                         .object_fit(ObjectFit::Contain),
                 )
                 .into_any_element()
         }
     } else if is_network_shell && !entry.flags.is_dir() {
         div()
-            .w(px(114.0))
-            .h(px(86.0))
+            .w(px(metrics.preview_width))
+            .h(px(metrics.preview_height))
             .flex()
             .items_center()
             .justify_center()
             .child(render_tinted_badge(
                 AppIcon::Network,
-                64.0,
-                30.0,
+                badge_box,
+                badge_glyph,
                 palette::NETWORK,
                 theme.dwm_dark,
             ))
             .into_any_element()
     } else if entry.flags.is_dir() {
         div()
-            .w(px(114.0))
-            .h(px(86.0))
+            .w(px(metrics.preview_width))
+            .h(px(metrics.preview_height))
             .flex()
             .items_center()
             .justify_center()
             .child(render_tinted_badge(
                 AppIcon::Folder,
-                64.0,
-                30.0,
+                badge_box,
+                badge_glyph,
                 palette::FOLDER,
                 theme.dwm_dark,
             ))
             .into_any_element()
     } else {
         div()
-            .w(px(114.0))
-            .h(px(86.0))
+            .w(px(metrics.preview_width))
+            .h(px(metrics.preview_height))
             .flex()
             .items_center()
             .justify_center()
             .child(render_tinted_badge(
                 AppIcon::File,
-                64.0,
-                28.0,
+                badge_box,
+                badge_glyph,
                 theme.accent,
                 theme.dwm_dark,
             ))
@@ -2183,14 +2778,14 @@ fn render_grid_tile(
     let tile_el_id = pane_id.saturating_mul(1_000_000).saturating_add(idx as u64);
     let mut tile = div()
         .id(("file-tile", tile_el_id))
-        .w(px(LARGE_ICON_TILE_WIDTH))
-        .h(px(138.0))
+        .w(px(metrics.tile_width))
+        .h(px(metrics.tile_height))
         .p(px(8.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_start()
-        .gap(px(8.0))
+        .gap(px(6.0))
         .rounded(px(10.0))
         .cursor_pointer()
         .bg(if is_selected {
@@ -2208,8 +2803,50 @@ fn render_grid_tile(
     if is_selected {
         tile = tile.border_1().border_color(theme.selection_border());
     }
+    if is_dimmed {
+        tile = tile.opacity(0.45);
+    }
 
     if !is_renaming {
+        if !drag_paths.is_empty() {
+            let drag_payload = DraggedEntries {
+                paths: drag_paths,
+                source_pane: pane_idx,
+                label: entry.name.to_string().into(),
+                theme,
+                locale,
+            };
+            tile = tile.on_drag(drag_payload, |dragged, _offset, _window, cx| {
+                cx.new(|_| DraggedEntriesView(dragged.clone()))
+            });
+        }
+        if entry.flags.is_dir()
+            && let Some(folder_dst) = entry_fs_path
+        {
+            let cb_drop = Rc::clone(cb);
+            let drop_tint = if theme.dwm_dark {
+                rgba(0x94A3_B84A)
+            } else {
+                rgba(0x6474_8B3D)
+            };
+            tile = tile
+                .drag_over::<DraggedEntries>(move |style, _, _, _| {
+                    style
+                        .bg(drop_tint)
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                })
+                .on_drop::<DraggedEntries>(move |dragged, window, cx| {
+                    let is_copy = window.modifiers().control;
+                    (cb_drop.on_drop_into_folder)(
+                        folder_dst.clone(),
+                        dragged.paths.clone(),
+                        is_copy,
+                        window,
+                        cx,
+                    );
+                });
+        }
         tile = tile
             .on_mouse_down(
                 MouseButton::Left,
@@ -2219,7 +2856,7 @@ fn render_grid_tile(
                         pending_drag.set(None);
                         (cb_left.on_open_index)(idx, window, cx);
                     } else {
-                        pending_drag.set(Some((idx, event.position)));
+                        pending_drag.set(None);
                         (cb_left.on_select)(
                             idx,
                             event.modifiers.control,
@@ -2395,6 +3032,19 @@ pub fn render_context_menu_overlay(
                     ContextMenuAction::RestoreItem,
                     true,
                     false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+            rows.push(
+                item(
+                    "ctx-del-perm",
+                    AppIcon::Trash,
+                    theme.danger,
+                    TextKey::RecycleBinDeletePermanent,
+                    ContextMenuAction::DeletePermanent,
+                    true,
+                    true,
                 )
                 .into_any_element(),
             );
@@ -2718,6 +3368,7 @@ pub fn render_context_menu_overlay(
     deferred(
         div()
             .id("context-menu-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {

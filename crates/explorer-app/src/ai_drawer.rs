@@ -664,60 +664,79 @@ pub fn render_payload_preview_modal(
         rows = rows.child(card);
     }
 
+    let on_close = Rc::new(on_close);
+    let on_close_bg = Rc::clone(&on_close);
+    let on_close_bg_r = Rc::clone(&on_close);
+
     Some(
-        div()
-            .id("ai-payload-preview-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(gpui_kit::rgba(0x0000_0088))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .id("ai-payload-preview-dialog")
-                    .w(px(560.0))
-                    .max_h(px(520.0))
-                    .p(px(16.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(theme.background))
-                    .border_1()
-                    .border_color(rgb(theme.border))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(rgb(theme.text_primary))
-                                    .child(tr(locale, TextKey::AiPayloadPreviewTitle)),
-                            )
-                            .child(
-                                pill_btn(
-                                    "ai-payload-close",
-                                    tr(locale, TextKey::AiClose),
-                                    false,
-                                    theme,
+        gpui_kit::deferred(
+            div()
+                .id("ai-payload-preview-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .bg(gpui_kit::rgba(0x0000_0088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+                    on_close_bg(window, cx);
+                })
+                .on_mouse_down(gpui_kit::MouseButton::Right, move |_, window, cx| {
+                    on_close_bg_r(window, cx);
+                })
+                .child(
+                    div()
+                        .id("ai-payload-preview-dialog")
+                        .w(px(560.0))
+                        .max_h(px(520.0))
+                        .p(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(rgb(theme.background))
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_mouse_down(gpui_kit::MouseButton::Right, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(rgb(theme.text_primary))
+                                        .child(tr(locale, TextKey::AiPayloadPreviewTitle)),
                                 )
-                                .on_click(move |_, window, cx| on_close(window, cx)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("ai-payload-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .child(rows),
-                    ),
-            )
-            .into_any_element(),
+                                .child(
+                                    pill_btn(
+                                        "ai-payload-close",
+                                        tr(locale, TextKey::AiClose),
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(move |_, window, cx| on_close(window, cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("ai-payload-scroll")
+                                .flex_1()
+                                .overflow_y_scroll()
+                                .child(rows),
+                        ),
+                ),
+        )
+        .into_any_element(),
     )
 }
 

@@ -2,7 +2,7 @@
 //! context menus, and keyboard/mouse file operations.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Write as _;
 use std::num::NonZeroUsize;
 use std::ops::Range;
@@ -11,6 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
+
+use compact_str::CompactString;
 
 use explorer_core::{Locale, SortColumn, SortDirection, TextKey, ViewMode, format_bytes, tr};
 use explorer_fs::{
@@ -364,6 +366,7 @@ pub struct ContextMenuState {
 
 type RenderIconLru = Rc<RefCell<LruCache<(ExtId, bool), Arc<RenderImage>>>>;
 type RenderPathIconLru = Rc<RefCell<LruCache<PathBuf, Arc<RenderImage>>>>;
+type RenderShellIconLru = Rc<RefCell<LruCache<String, Arc<RenderImage>>>>;
 type RenderThumbLru = Rc<RefCell<LruCache<(PathBuf, u32), Arc<RenderImage>>>>;
 
 /// Shared icon and thumbnail caches paired with bounded GPU-ready `RenderImage` LRU maps.
@@ -373,14 +376,17 @@ pub struct FileListRenderCaches {
     render_icons: RenderIconLru,
     render_large_icons: RenderIconLru,
     render_path_icons: RenderPathIconLru,
+    render_shell_icons: RenderShellIconLru,
     render_thumbs: RenderThumbLru,
     failed_icons: HashSet<(ExtId, bool)>,
     failed_large_icons: HashSet<(ExtId, bool)>,
     failed_path_icons: HashSet<PathBuf>,
+    failed_shell_icons: HashSet<String>,
     failed_thumbs: HashSet<(PathBuf, u32)>,
     pending_icons: HashSet<(ExtId, bool)>,
     pending_large_icons: HashSet<(ExtId, bool)>,
     pending_path_icons: HashSet<PathBuf>,
+    pending_shell_icons: HashSet<String>,
     pending_thumbs: HashSet<(PathBuf, u32)>,
 }
 
@@ -394,14 +400,17 @@ impl FileListRenderCaches {
             render_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
             render_large_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
             render_path_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
+            render_shell_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
             render_thumbs: Rc::new(RefCell::new(LruCache::new(RENDER_THUMB_CACHE_CAP))),
             failed_icons: HashSet::new(),
             failed_large_icons: HashSet::new(),
             failed_path_icons: HashSet::new(),
+            failed_shell_icons: HashSet::new(),
             failed_thumbs: HashSet::new(),
             pending_icons: HashSet::new(),
             pending_large_icons: HashSet::new(),
             pending_path_icons: HashSet::new(),
+            pending_shell_icons: HashSet::new(),
             pending_thumbs: HashSet::new(),
         }
     }
@@ -411,6 +420,7 @@ impl FileListRenderCaches {
         self.failed_icons.clear();
         self.failed_large_icons.clear();
         self.failed_path_icons.clear();
+        self.failed_shell_icons.clear();
         self.failed_thumbs.clear();
     }
 }
@@ -471,6 +481,8 @@ pub type SortColumnCallback = Box<dyn Fn(SortColumn, &mut Window, &mut App)>;
 pub type RequestIconCallback = Box<dyn Fn(ExtId, Option<String>, bool, &mut App)>;
 /// Callback invoked to lazily fetch a per-file icon (`.lnk`, `.exe`, `.ico`, `.url`).
 pub type RequestPathIconCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
+/// Callback invoked to lazily fetch a native virtual Windows Shell item icon (Network devices, Media Servers, Recycle Bin).
+pub type RequestShellIconCallback = Box<dyn Fn(String, &mut App)>;
 /// Callback invoked to lazily fetch a thumbnail.
 pub type RequestThumbnailCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
 /// Callback invoked to initiate an OLE drag from an entry index.
@@ -490,6 +502,7 @@ pub struct FileListCallbacks {
     pub on_request_icon: RequestIconCallback,
     pub on_request_large_icon: RequestIconCallback,
     pub on_request_path_icon: RequestPathIconCallback,
+    pub on_request_shell_icon: RequestShellIconCallback,
     pub on_request_thumbnail: RequestThumbnailCallback,
     pub on_drag_start: DragStartCallback,
 }
@@ -675,6 +688,54 @@ impl FileListState {
         .detach();
     }
 
+    /// Requests a native Windows Shell icon for a virtual Shell parsing name (Network devices,
+    /// Media Servers, Recycle Bin items) in the background if not already cached or pending.
+    pub fn ensure_shell_icon_requested(
+        &mut self,
+        parsing_name: String,
+        generation: u64,
+        cx: &mut Context<crate::shell::ExplorerWindow>,
+    ) {
+        if parsing_name.is_empty()
+            || self
+                .caches
+                .render_shell_icons
+                .borrow()
+                .contains(&parsing_name)
+            || self.caches.failed_shell_icons.contains(&parsing_name)
+            || !self.caches.pending_shell_icons.insert(parsing_name.clone())
+        {
+            return;
+        }
+        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        let key = parsing_name.clone();
+        cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { icon_cache.get_or_load_shell_icon(&parsing_name) })
+                .await;
+            let _ = weak.update(cx, |win, cx| {
+                win.file_list.caches.pending_shell_icons.remove(&key);
+                if win.active_generation() != generation {
+                    return;
+                }
+                if let Ok(rgba) = loaded
+                    && let Some(render_img) = rgba_to_render_image(&rgba)
+                {
+                    win.file_list
+                        .caches
+                        .render_shell_icons
+                        .borrow_mut()
+                        .put(key, render_img);
+                    cx.notify();
+                } else {
+                    win.file_list.caches.failed_shell_icons.insert(key);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Requests a thumbnail in the background if not already cached, negative-cached, or pending.
     ///
     /// Cloud-only placeholders (`EntryFlags::CLOUD_PLACEHOLDER`) are passed through to
@@ -727,6 +788,7 @@ impl FileListState {
 pub struct FileListRenderProps<'a> {
     pub location: &'a Location,
     pub entries: &'a Arc<Vec<FileEntry>>,
+    pub shell_parsing_names: &'a Arc<HashMap<CompactString, String>>,
     pub interner: &'a Arc<ExtInterner>,
     pub selection: &'a [usize],
     pub view_mode: ViewMode,
@@ -891,6 +953,41 @@ pub fn render_file_list(
                 .child(render_search_header(props.theme, props.locale))
                 .child(render_search_rows(state, props, &selected_set, &cb));
         }
+    } else if props.entries.is_empty() && props.is_loading {
+        let is_network = matches!(
+            props.location,
+            Location::Shell { parsing_name, .. }
+                if !parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
+        );
+        let (badge_icon, badge_color) = if is_network {
+            (AppIcon::Network, palette::NETWORK)
+        } else {
+            (AppIcon::Folder, palette::FOLDER)
+        };
+        container = container.child(
+            div()
+                .id("file-list-loading")
+                .flex_1()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.0))
+                .child(render_tinted_badge(
+                    badge_icon,
+                    48.0,
+                    22.0,
+                    badge_color,
+                    props.theme.dwm_dark,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(props.theme.text_muted))
+                        .child(tr(props.locale, TextKey::Loading)),
+                ),
+        );
     } else if props.entries.is_empty() && !props.is_loading {
         let empty_or_err = if let Some(err) = props.load_error {
             div()
@@ -1067,8 +1164,14 @@ fn render_uniform_rows(
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
     let entries = Arc::clone(props.entries);
+    let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
     let location = props.location.clone();
+    let is_network_shell = matches!(
+        &location,
+        Location::Shell { parsing_name, .. }
+            if !parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
+    );
     let theme = props.theme;
     let locale = props.locale;
     let renaming_index = state.renaming_index;
@@ -1080,6 +1183,7 @@ fn render_uniform_rows(
 
     let render_icons = Rc::clone(&state.caches.render_icons);
     let render_path_icons = Rc::clone(&state.caches.render_path_icons);
+    let render_shell_icons = Rc::clone(&state.caches.render_shell_icons);
 
     uniform_list(
         "file-list-rows",
@@ -1093,7 +1197,16 @@ fn render_uniform_rows(
                 let is_selected = selected_set.contains(&idx);
                 let is_renaming = renaming_index == Some(idx);
                 let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
-                let icon = if !entry.flags.is_dir()
+                let icon = if matches!(&location, Location::Shell { .. })
+                    && let Some(parsing_name) = shell_parsing_names.get(&entry.name)
+                    && !parsing_name.is_empty()
+                {
+                    let cached = render_shell_icons.borrow_mut().get(parsing_name).cloned();
+                    if cached.is_none() {
+                        (cb.on_request_shell_icon)(parsing_name.clone(), cx);
+                    }
+                    cached
+                } else if !entry.flags.is_dir()
                     && ext_str.as_deref().is_some_and(is_per_file_icon_ext)
                     && let Location::Fs(dir) = &location
                 {
@@ -1124,6 +1237,7 @@ fn render_uniform_rows(
                     entry,
                     ext_str.as_deref(),
                     icon,
+                    is_network_shell,
                     is_selected,
                     is_renaming,
                     &rename_input,
@@ -1148,6 +1262,7 @@ fn render_uniform_rows(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
     reason = "Details/List row rendering with inline rename and metadata columns"
 )]
 fn render_row_item(
@@ -1155,6 +1270,7 @@ fn render_row_item(
     entry: &FileEntry,
     ext: Option<&str>,
     icon: Option<Arc<RenderImage>>,
+    is_network_shell: bool,
     is_selected: bool,
     is_renaming: bool,
     rename_input: &Entity<InputState>,
@@ -1176,6 +1292,8 @@ fn render_row_item(
             .h(px(16.0))
             .flex_shrink_0()
             .into_any_element()
+    } else if is_network_shell && !entry.flags.is_dir() {
+        render_icon(AppIcon::Network, 15.0, palette::NETWORK).into_any_element()
     } else if entry.flags.is_dir() {
         render_icon(AppIcon::Folder, 15.0, palette::FOLDER).into_any_element()
     } else {
@@ -1596,6 +1714,10 @@ fn compute_grid_columns(avail_width_px: f32) -> usize {
     cols.max(1)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Virtualized Large Icons grid resolves shell icons, per-file icons, thumbnails, and large extension icons"
+)]
 fn render_uniform_grid(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
@@ -1603,8 +1725,14 @@ fn render_uniform_grid(
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
     let entries = Arc::clone(props.entries);
+    let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
     let location = props.location.clone();
+    let is_network_shell = matches!(
+        &location,
+        Location::Shell { parsing_name, .. }
+            if !parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
+    );
     let theme = props.theme;
     let locale = props.locale;
     let renaming_index = state.renaming_index;
@@ -1618,6 +1746,7 @@ fn render_uniform_grid(
 
     let render_large_icons = Rc::clone(&state.caches.render_large_icons);
     let render_path_icons = Rc::clone(&state.caches.render_path_icons);
+    let render_shell_icons = Rc::clone(&state.caches.render_shell_icons);
     let render_thumbs = Rc::clone(&state.caches.render_thumbs);
 
     uniform_list("file-list-grid", row_count, move |range, _window, cx| {
@@ -1641,13 +1770,24 @@ fn render_uniform_grid(
                 let is_selected = selected_set.contains(&idx);
                 let is_renaming = renaming_index == Some(idx);
                 let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+                let is_shell_item = matches!(&location, Location::Shell { .. });
                 let uses_path_icon = matches!(&location, Location::Fs(_))
                     && !entry.flags.is_dir()
                     && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
 
                 let mut visual = None;
                 let mut is_thumbnail = false;
-                if !entry.flags.is_dir()
+                if is_shell_item {
+                    if let Some(parsing_name) = shell_parsing_names.get(&entry.name)
+                        && !parsing_name.is_empty()
+                    {
+                        if let Some(icon) = render_shell_icons.borrow_mut().get(parsing_name) {
+                            visual = Some(Arc::clone(icon));
+                        } else {
+                            (cb.on_request_shell_icon)(parsing_name.clone(), cx);
+                        }
+                    }
+                } else if !entry.flags.is_dir()
                     && let Location::Fs(dir) = &location
                 {
                     let full_path = dir.join(entry.name.as_str());
@@ -1667,7 +1807,7 @@ fn render_uniform_grid(
                         (cb.on_request_thumbnail)(full_path, entry.flags, cx);
                     }
                 }
-                if visual.is_none() && !uses_path_icon {
+                if visual.is_none() && !uses_path_icon && !is_shell_item {
                     visual = render_large_icons
                         .borrow_mut()
                         .get(&(entry.ext_id, entry.flags.is_dir()))
@@ -1682,6 +1822,7 @@ fn render_uniform_grid(
                     entry,
                     visual,
                     is_thumbnail,
+                    is_network_shell,
                     is_selected,
                     is_renaming,
                     &rename_input,
@@ -1705,6 +1846,7 @@ fn render_uniform_grid(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
+    clippy::fn_params_excessive_bools,
     reason = "Grid tile rendering takes item metadata, inline rename state, and callbacks"
 )]
 fn render_grid_tile(
@@ -1712,6 +1854,7 @@ fn render_grid_tile(
     entry: &FileEntry,
     visual: Option<Arc<RenderImage>>,
     is_thumbnail: bool,
+    is_network_shell: bool,
     is_selected: bool,
     is_renaming: bool,
     rename_input: &Entity<InputState>,
@@ -1760,6 +1903,21 @@ fn render_grid_tile(
                 )
                 .into_any_element()
         }
+    } else if is_network_shell && !entry.flags.is_dir() {
+        div()
+            .w(px(114.0))
+            .h(px(86.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(render_tinted_badge(
+                AppIcon::Network,
+                64.0,
+                30.0,
+                palette::NETWORK,
+                theme.dwm_dark,
+            ))
+            .into_any_element()
     } else if entry.flags.is_dir() {
         div()
             .w(px(114.0))
@@ -2325,7 +2483,15 @@ pub fn render_context_menu_overlay(
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .shadow_lg();
+        .shadow_lg()
+        // Stop MouseDown from bubbling to `#context-menu-backdrop`, which otherwise dismisses
+        // and unmounts the panel before child `.on_click(...)` handlers fire on MouseUp.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        });
     for el in rows {
         panel = panel.child(el);
     }

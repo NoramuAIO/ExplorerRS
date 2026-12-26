@@ -7,9 +7,9 @@ use explorer_core::{Locale, TabId, TabState, TextKey, tr};
 use explorer_fs::Location;
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
-    RenderImage, StatefulInteractiveElement, Styled, Window, WindowControlArea, actions, div, img,
-    px, rgb,
+    AnyElement, App, AppContext, Context, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    ParentElement, Render, RenderImage, StatefulInteractiveElement, Styled, Window,
+    WindowControlArea, actions, div, img, px, rgb,
 };
 use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
 
@@ -38,6 +38,8 @@ actions!(
 pub type TabCallback = Box<dyn Fn(TabId, &mut Window, &mut App)>;
 /// Callback invoked when the new-tab button is clicked.
 pub type NewTabCallback = Box<dyn Fn(&mut Window, &mut App)>;
+/// Callback invoked when a tab is dragged and dropped onto another slot (`from_index`, `to_index`).
+pub type ReorderTabCallback = Box<dyn Fn(usize, usize, &mut Window, &mut App)>;
 
 /// Registers global keyboard shortcuts for tabs, windows, navigation, and drawers.
 pub fn register_keybindings(cx: &mut App) {
@@ -89,11 +91,50 @@ pub fn tab_title(location: &Location, locale: Locale) -> String {
     }
 }
 
+/// Drag payload carried while reordering tabs on the titlebar tab strip.
+#[derive(Clone)]
+struct DraggedTab {
+    from_index: usize,
+    title: String,
+    icon: AppIcon,
+    icon_color: u32,
+    theme: FluentTheme,
+}
+
+/// Floating ghost tab pill rendered under the pointer during a tab drag gesture.
+struct DraggedTabView(DraggedTab);
+
+impl Render for DraggedTabView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let d = &self.0;
+        div()
+            .h(px(32.0))
+            .min_w(px(120.0))
+            .max_w(px(210.0))
+            .px(px(10.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .rounded(px(8.0))
+            .bg(rgb(d.theme.surface))
+            .border_1()
+            .border_color(rgb(d.theme.accent))
+            .shadow_lg()
+            .text_xs()
+            .font_medium()
+            .text_color(rgb(d.theme.text_primary))
+            .child(render_icon(d.icon, 14.0, d.icon_color))
+            .child(div().flex_1().truncate().child(d.title.clone()))
+    }
+}
+
 /// Callbacks triggered by the titlebar tab strip.
 pub struct TitlebarCallbacks {
     pub activate: TabCallback,
     pub close: TabCallback,
     pub create: NewTabCallback,
+    pub reorder: ReorderTabCallback,
 }
 
 /// Renders the frameless Mica Alt tab strip and native Win32 window controls.
@@ -108,6 +149,7 @@ pub fn render_titlebar(
     let on_activate = Rc::new(cb.activate);
     let on_close = Rc::new(cb.close);
     let on_new = Rc::new(cb.create);
+    let on_reorder = Rc::new(cb.reorder);
 
     let mut tab_strip = div()
         .h_full()
@@ -134,14 +176,18 @@ pub fn render_titlebar(
     for (idx, tab) in tabs.iter().enumerate() {
         tab_strip = tab_strip.child(render_tab_pill(
             tab,
+            idx,
             idx == active_tab_index,
             theme,
             locale,
             Rc::clone(&on_activate),
             Rc::clone(&on_close),
+            Rc::clone(&on_reorder),
         ));
     }
 
+    let last_slot = tabs.len().saturating_sub(1);
+    let on_reorder_end = Rc::clone(&on_reorder);
     let _new_tab_label = tr(locale, TextKey::NewTab);
     tab_strip = tab_strip.child(
         div()
@@ -156,6 +202,18 @@ pub fn render_titlebar(
             .rounded(px(6.0))
             .cursor_pointer()
             .hover(|s| s.bg(theme.hover_bg()))
+            .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+                if dragged.from_index == last_slot {
+                    style
+                } else {
+                    style.border_l_2().border_color(rgb(theme.accent))
+                }
+            })
+            .on_drop::<DraggedTab>(move |dragged, window, cx| {
+                if dragged.from_index != last_slot {
+                    on_reorder_end(dragged.from_index, last_slot, window, cx);
+                }
+            })
             .on_click(move |_, window, cx| {
                 on_new(window, cx);
             })
@@ -210,18 +268,33 @@ fn app_logo_image() -> Option<Arc<RenderImage>> {
     .clone()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Tab pill renders icon, title, close button, and drag-to-reorder listeners"
+)]
 fn render_tab_pill(
     tab: &TabState,
+    idx: usize,
     is_active: bool,
     theme: FluentTheme,
     locale: Locale,
     on_activate: Rc<TabCallback>,
     on_close: Rc<TabCallback>,
+    on_reorder: Rc<ReorderTabCallback>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tab_id = tab.id();
     let title = tab_title(tab.location(), locale);
     let (tab_icon, tab_icon_color) = location_icon_and_color(tab.location());
     let _close_label = tr(locale, TextKey::CloseTab);
+
+    let drag_payload = DraggedTab {
+        from_index: idx,
+        title: title.clone(),
+        icon: tab_icon,
+        icon_color: tab_icon_color,
+        theme,
+    };
 
     let mut pill = div()
         .id(("tab-pill", tab_id.0))
@@ -242,6 +315,24 @@ fn render_tab_pill(
         } else {
             theme.text_muted
         }))
+        .on_drag(drag_payload, |dragged, _offset, _window, cx| {
+            cx.new(|_| DraggedTabView(dragged.clone()))
+        })
+        .drag_over::<DraggedTab>(move |style, dragged, _, _| {
+            if dragged.from_index == idx {
+                return style;
+            }
+            if dragged.from_index < idx {
+                style.border_r_2().border_color(rgb(theme.accent))
+            } else {
+                style.border_l_2().border_color(rgb(theme.accent))
+            }
+        })
+        .on_drop::<DraggedTab>(move |dragged, window, cx| {
+            if dragged.from_index != idx {
+                on_reorder(dragged.from_index, idx, window, cx);
+            }
+        })
         .on_click(move |_, window, cx| {
             on_activate(tab_id, window, cx);
         });

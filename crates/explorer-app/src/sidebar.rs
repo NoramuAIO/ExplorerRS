@@ -13,8 +13,8 @@ use explorer_fs::{
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, Window, div, px, relative, rgb,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px, relative, rgb,
 };
 
 use crate::icons::{
@@ -25,6 +25,42 @@ use crate::theme::FluentTheme;
 type NavHandler = Rc<dyn Fn(Location, &mut Window, &mut App)>;
 type UnpinHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 
+/// Background-collected Win32 sidebar metadata snapshot applied without blocking the UI thread.
+#[derive(Debug, Clone, Default)]
+pub struct SidebarRefreshSnapshot {
+    pub quick_access: Vec<(QuickAccessKind, PathBuf)>,
+    pub windows_pinned_folders: Vec<PathBuf>,
+    pub local_drives: Vec<DriveInfo>,
+    pub mapped_network_drives: Vec<DriveInfo>,
+    pub discovered_network_locations: Vec<NetworkLocation>,
+}
+
+/// Collects Windows known folders, Windows Quick Access pinned folders, logical drives, and
+/// Windows Network Locations (safe to call on a background worker thread).
+#[must_use]
+pub fn collect_sidebar_snapshot() -> SidebarRefreshSnapshot {
+    let quick_access = known_quick_access_dirs();
+    let windows_pinned_folders = list_windows_pinned_folders();
+    let all_drives = list_drives().unwrap_or_default();
+    let mut local_drives = Vec::with_capacity(all_drives.len());
+    let mut mapped_network_drives = Vec::new();
+    for drive in all_drives {
+        if drive.kind == DriveKind::Network {
+            mapped_network_drives.push(drive);
+        } else {
+            local_drives.push(drive);
+        }
+    }
+    let discovered_network_locations = list_network_locations();
+    SidebarRefreshSnapshot {
+        quick_access,
+        windows_pinned_folders,
+        local_drives,
+        mapped_network_drives,
+        discovered_network_locations,
+    }
+}
+
 /// Cached sidebar directory, drive, pinned folder, and Windows Network Location metadata.
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
@@ -32,11 +68,17 @@ pub struct SidebarState {
     pub quick_access: Vec<(QuickAccessKind, PathBuf)>,
     /// User-pinned local folders persisted in `ExplorerRS` settings.
     pub user_pinned_folders: Vec<PathBuf>,
+    /// Cached Windows Quick Access pinned folders discovered via Shell.
+    windows_pinned_folders: Vec<PathBuf>,
     /// Effective pinned folders shown under Quick Access (`user_pinned_folders` merged with
     /// Windows Quick Access pinned folders, excluding duplicates of standard known folders).
     pub pinned_folders: Vec<PathBuf>,
     /// Mounted local/removable/optical drives with volume labels and capacity stats.
     pub drives: Vec<DriveInfo>,
+    /// Cached mapped network drives (`DRIVE_REMOTE`).
+    mapped_network_drives: Vec<DriveInfo>,
+    /// Cached Windows Network Locations discovered via Shell (`ComputerFolder` + `NetHood`).
+    discovered_network_locations: Vec<NetworkLocation>,
     /// User-pinned UNC network shares (`\\server\share`).
     pub pinned_unc_shares: Vec<PathBuf>,
     /// Discovered Windows Network Locations (mapped network drives, `NetHood` shortcuts,
@@ -45,27 +87,61 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
-    /// Queries Windows known folders, pinned folders, logical drives, and network locations from
-    /// `explorer-fs`.
+    /// Initializes immediate local sidebar state (known folders, local drives, and persisted user
+    /// pins) without blocking on slow Windows Shell network discovery; call [`Self::apply_snapshot`]
+    /// from a background task to populate Windows Shell pins and Network Locations.
     #[must_use]
-    pub fn load(pinned_folders: Vec<PathBuf>, pinned_unc_shares: Vec<PathBuf>) -> Self {
+    pub fn load_fast(pinned_folders: Vec<PathBuf>, pinned_unc_shares: Vec<PathBuf>) -> Self {
+        let quick_access = known_quick_access_dirs();
+        let all_drives = list_drives().unwrap_or_default();
+        let mut local_drives = Vec::with_capacity(all_drives.len());
+        let mut mapped_network_drives = Vec::new();
+        for drive in all_drives {
+            if drive.kind == DriveKind::Network {
+                mapped_network_drives.push(drive);
+            } else {
+                local_drives.push(drive);
+            }
+        }
         let mut state = Self {
-            quick_access: Vec::new(),
+            quick_access,
             user_pinned_folders: pinned_folders,
+            windows_pinned_folders: Vec::new(),
             pinned_folders: Vec::new(),
-            drives: Vec::new(),
+            drives: local_drives,
+            mapped_network_drives,
+            discovered_network_locations: Vec::new(),
             pinned_unc_shares,
             network_locations: Vec::new(),
         };
-        state.refresh();
+        state.rebuild_effective_lists();
         state
     }
 
-    /// Updates user-pinned local folders and UNC shares and immediately refreshes sidebar state.
+    /// Applies a freshly collected [`SidebarRefreshSnapshot`] and rebuilds derived sidebar lists.
+    pub fn apply_snapshot(&mut self, snap: SidebarRefreshSnapshot) {
+        self.quick_access = snap.quick_access;
+        self.windows_pinned_folders = snap.windows_pinned_folders;
+        self.drives = snap.local_drives;
+        self.mapped_network_drives = snap.mapped_network_drives;
+        self.discovered_network_locations = snap.discovered_network_locations;
+        self.rebuild_effective_lists();
+    }
+
+    /// Updates user-pinned local folders and UNC shares and immediately rebuilds sidebar lists in
+    /// memory without performing any blocking Win32/Shell I/O on the UI thread.
     pub fn set_pinned(&mut self, pinned_folders: Vec<PathBuf>, pinned_unc_shares: Vec<PathBuf>) {
         self.user_pinned_folders = pinned_folders;
         self.pinned_unc_shares = pinned_unc_shares;
-        self.refresh();
+        self.rebuild_effective_lists();
+    }
+
+    /// Removes `path` from the cached Windows Quick Access pinned list immediately on unpin.
+    pub fn remove_windows_pinned(&mut self, path: &Path) {
+        let key = normalize_pin_key(path);
+        self.windows_pinned_folders
+            .retain(|p| normalize_pin_key(p) != key);
+        self.rebuild_effective_lists();
     }
 
     /// Returns `true` when `path` is currently pinned in Quick Access or pinned UNC shares.
@@ -87,9 +163,7 @@ impl SidebarState {
             .any(|(_, p)| normalize_pin_key(p) == needle)
     }
 
-    /// Refreshes Quick Access folders, pinned folders, logical drive capacity, and Network Locations.
-    pub fn refresh(&mut self) {
-        self.quick_access = known_quick_access_dirs();
+    fn rebuild_effective_lists(&mut self) {
         let mut seen_qa: HashSet<String> = self
             .quick_access
             .iter()
@@ -101,7 +175,7 @@ impl SidebarState {
             .user_pinned_folders
             .iter()
             .cloned()
-            .chain(list_windows_pinned_folders())
+            .chain(self.windows_pinned_folders.iter().cloned())
         {
             if seen_qa.insert(normalize_pin_key(&path)) {
                 merged_pins.push(path);
@@ -109,26 +183,13 @@ impl SidebarState {
         }
         self.pinned_folders = merged_pins;
 
-        let all_drives = list_drives().unwrap_or_default();
-
-        let mut local_drives = Vec::with_capacity(all_drives.len());
-        let mut mapped_network_drives = Vec::new();
-        for drive in all_drives {
-            if drive.kind == DriveKind::Network {
-                mapped_network_drives.push(drive);
-            } else {
-                local_drives.push(drive);
-            }
-        }
-        self.drives = local_drives;
-
-        let mut network = list_network_locations();
+        let mut network = self.discovered_network_locations.clone();
         let mut seen: HashSet<String> = network
             .iter()
             .map(|loc| loc.target.to_ascii_lowercase())
             .collect();
 
-        for drive in mapped_network_drives {
+        for drive in &self.mapped_network_drives {
             let target = drive.root.to_string_lossy().into_owned();
             if seen.insert(target.to_ascii_lowercase()) {
                 let short_root = target.trim_end_matches('\\');
@@ -321,6 +382,9 @@ fn render_quick_access_section(
                     .justify_center()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme.bg_card_hover()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .on_click(move |_, window, cx| {
                         cx.stop_propagation();
                         unpin_cb(unpin_path.clone(), window, cx);
@@ -606,6 +670,9 @@ fn render_network_locations_section(
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(theme.bg_card_hover()))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             unpin_cb(fs_path.clone(), window, cx);
@@ -764,8 +831,11 @@ mod tests {
     #[test]
     fn sidebar_tracks_user_pinned_folders_case_insensitively() {
         let mut state = SidebarState::default();
-        state.pinned_folders.push(PathBuf::from(r"F:\Yedek"));
+        state.set_pinned(vec![PathBuf::from(r"F:\Yedek")], Vec::new());
         assert!(state.is_pinned_folder(Path::new(r"f:\yedek\")));
         assert!(!state.is_pinned_folder(Path::new(r"F:\Other")));
+
+        state.set_pinned(Vec::new(), Vec::new());
+        assert!(!state.is_pinned_folder(Path::new(r"F:\Yedek")));
     }
 }

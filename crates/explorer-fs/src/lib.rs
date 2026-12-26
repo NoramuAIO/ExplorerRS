@@ -32,8 +32,9 @@ pub use model::{
     QuickAccessKind, ShellEntry,
 };
 pub use ops::{
-    ShellOpKind, ShellOpWorker, empty_recycle_bin, invoke_shell_item_verb, move_cross_volume_safe,
-    move_same_volume_atomic, open_path_default, open_path_default_async, open_properties_dialog,
+    ShellOpKind, ShellOpWorker, empty_recycle_bin, invoke_shell_item_verb,
+    invoke_shell_item_verb_async, move_cross_volume_safe, move_same_volume_atomic,
+    open_path_default, open_path_default_async, open_properties_dialog,
     open_properties_dialog_async, open_shell_target, open_shell_target_async,
     open_system_recycle_bin, replace_file_atomic, system_ui_language_id,
     unpin_from_windows_quick_access,
@@ -42,6 +43,6 @@ pub use path::{canonicalize_win32, to_extended_win32_path};
 pub use reader::{
     DirChunk, ReadOptions, known_quick_access_dirs, list_drives, list_network_locations,
     list_shell_namespace, list_windows_pinned_folders, resolve_shortcut_target, stream_directory,
-    visit_directory_fast,
+    stream_shell_namespace, visit_directory_fast,
 };
 pub use watcher::{DirWatcher, WatchEvent};

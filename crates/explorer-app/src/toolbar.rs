@@ -9,8 +9,8 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
-    AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
-    Styled, div, px, rgb,
+    AnyElement, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, div, px, rgb,
 };
 
 use crate::icons::{AppIcon, location_icon_and_color, palette, render_icon};
@@ -566,19 +566,30 @@ fn render_address_box(
         let mut row = address_box.on_click(move |_, window, cx| {
             on_begin_edit(window, cx);
         });
+        let mut crumb_row = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
         for (idx, seg) in segments.into_iter().enumerate() {
             if idx > 0 {
-                row = row.child(div().flex().items_center().child(render_icon(
-                    AppIcon::ChevronRight,
-                    13.0,
-                    theme.text_muted,
-                )));
+                crumb_row = crumb_row.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .child(render_icon(AppIcon::ChevronRight, 13.0, theme.text_muted)),
+                );
             }
             let is_leaf = idx + 1 == seg_count;
             let target = seg.location;
             let nav_cb = std::rc::Rc::clone(on_navigate);
             let mut seg_pill = div()
                 .id(("breadcrumb-seg", idx))
+                .flex_shrink_0()
                 .px(px(7.0))
                 .py(px(3.0))
                 .rounded(px(5.0))
@@ -590,6 +601,9 @@ fn render_address_box(
                 }))
                 .cursor_pointer()
                 .hover(|s| s.bg(theme.bg_card_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     nav_cb(target.clone(), window, cx);
@@ -598,31 +612,41 @@ fn render_address_box(
             if is_leaf {
                 seg_pill = seg_pill.font_medium();
             }
-            row = row.child(seg_pill);
+            crumb_row = crumb_row.child(seg_pill);
         }
+        row = row.child(crumb_row);
         if can_pin_location {
             let pin_color = if location_is_pinned {
                 theme.accent
             } else {
                 theme.text_muted
             };
-            row = row.child(div().flex_1()).child(
-                div()
-                    .id("address-pin-btn")
-                    .w(px(24.0))
-                    .h(px(24.0))
-                    .rounded(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(theme.bg_card_hover()))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        on_toggle_pin(window, cx);
-                    })
-                    .child(render_icon(AppIcon::Pin, 13.0, pin_color)),
-            );
+            let mut pin_btn = div()
+                .id("address-pin-btn")
+                .w(px(24.0))
+                .h(px(24.0))
+                .flex_shrink_0()
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.bg_card_hover()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_toggle_pin(window, cx);
+                })
+                .child(render_icon(AppIcon::Pin, 13.0, pin_color));
+            if location_is_pinned {
+                pin_btn = pin_btn
+                    .bg(theme.selection_bg())
+                    .border_1()
+                    .border_color(theme.selection_border());
+            }
+            row = row.child(pin_btn);
         }
         row
     }

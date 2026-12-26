@@ -25,20 +25,20 @@ use explorer_core::{
 };
 use explorer_fs::{
     DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
-    IconCache, Location, OleDragDropBridge, QuickAccessKind, ReadOptions, ShellOpKind,
+    IconCache, Location, OleDragDropBridge, QuickAccessKind, ReadOptions, ShellEntry, ShellOpKind,
     ShellOpWorker, ThumbnailCache, WatchEvent, empty_recycle_bin, extract_archive_all,
-    extract_archive_entry_to_temp, invoke_shell_item_verb, is_supported_archive_ext,
-    list_archive_dir, list_shell_namespace, open_path_default_async, open_properties_dialog_async,
-    open_shell_target_async, resolve_shortcut_target, stream_directory,
-    unpin_from_windows_quick_access,
+    extract_archive_entry_to_temp, invoke_shell_item_verb, invoke_shell_item_verb_async,
+    is_supported_archive_ext, list_archive_dir, open_path_default_async,
+    open_properties_dialog_async, open_shell_target_async, resolve_shortcut_target,
+    stream_directory, stream_shell_namespace, unpin_from_windows_quick_access,
 };
 use explorer_search::{SearchBackend, SearchCoordinator, SearchHit};
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
-    StatefulInteractiveElement, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
+    FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
+    Render, StatefulInteractiveElement, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
     WindowBackgroundAppearance, WindowBounds, div, point, px, relative, rgb, rgba, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -69,7 +69,9 @@ use crate::settings_modal::{
     load_provider_profiles, read_provider_api_key, render_settings_modal,
     save_provider_profiles_atomic,
 };
-use crate::sidebar::{SidebarState, normalize_pin_key, quick_access_label, render_sidebar};
+use crate::sidebar::{
+    SidebarState, collect_sidebar_snapshot, normalize_pin_key, quick_access_label, render_sidebar,
+};
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
 use crate::titlebar::{
@@ -313,7 +315,7 @@ pub struct ExplorerWindow {
     registry: WindowRegistry,
     services: SharedServices,
     entries: Arc<Vec<FileEntry>>,
-    shell_parsing_names: HashMap<CompactString, String>,
+    shell_parsing_names: Arc<HashMap<CompactString, String>>,
     loaded_location: Option<Location>,
     interner: Arc<ExtInterner>,
     watcher: Option<DirWatcher>,
@@ -549,7 +551,7 @@ impl ExplorerWindow {
             registry,
             services,
             entries: Arc::new(Vec::new()),
-            shell_parsing_names: HashMap::new(),
+            shell_parsing_names: Arc::new(HashMap::new()),
             loaded_location: None,
             interner,
             watcher: None,
@@ -558,7 +560,7 @@ impl ExplorerWindow {
             load_error: None,
             pending_refresh: false,
             pending_delete: None,
-            sidebar: SidebarState::load(pinned_folders, pinned_unc_shares),
+            sidebar: SidebarState::load_fast(pinned_folders, pinned_unc_shares),
             file_list,
             preview: PreviewState::new(),
             ai_drawer: AiDrawerState::default(),
@@ -614,9 +616,24 @@ impl ExplorerWindow {
 
         window.set_window_title("ExplorerRS");
         window.focus(&shell.focus_handle, cx);
+        Self::spawn_sidebar_refresh(window, cx);
         shell.start_directory_load(window, cx);
 
         shell
+    }
+
+    fn spawn_sidebar_refresh(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let snap = cx
+                .background_executor()
+                .spawn(async move { collect_sidebar_snapshot() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.sidebar.apply_snapshot(snap);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Returns the active directory scan generation counter for stale-task cancellation.
@@ -795,6 +812,18 @@ impl ExplorerWindow {
         if ok {
             self.address_editing = false;
             self.start_directory_load(window, cx);
+        }
+    }
+
+    fn reorder_tab(&mut self, from_index: usize, to_index: usize, cx: &mut Context<Self>) {
+        let moved = {
+            let mut state = self.app_state.borrow_mut();
+            state
+                .window_mut(self.window_id)
+                .is_some_and(|w| w.move_tab(from_index, to_index))
+        };
+        if moved {
+            cx.notify();
         }
     }
 
@@ -1102,7 +1131,7 @@ impl ExplorerWindow {
         }
         if !is_same_location {
             self.entries = Arc::new(Vec::new());
-            self.shell_parsing_names.clear();
+            self.shell_parsing_names = Arc::new(HashMap::new());
             self.file_list
                 .scroll_handle
                 .0
@@ -1120,13 +1149,13 @@ impl ExplorerWindow {
 
         match location {
             Location::ThisPc => {
-                self.shell_parsing_names.clear();
-                self.sidebar.refresh();
+                self.shell_parsing_names = Arc::new(HashMap::new());
+                Self::spawn_sidebar_refresh(window, cx);
                 self.is_loading = false;
                 cx.notify();
             }
             Location::Fs(path) => {
-                self.shell_parsing_names.clear();
+                self.shell_parsing_names = Arc::new(HashMap::new());
                 self.services.search_coordinator.notify_visited(&path);
                 self.is_loading = true;
                 self.arm_watcher(&path, window, cx);
@@ -1146,7 +1175,7 @@ impl ExplorerWindow {
                 archive_path,
                 inner_dir,
             } => {
-                self.shell_parsing_names.clear();
+                self.shell_parsing_names = Arc::new(HashMap::new());
                 self.is_loading = true;
                 let interner = Arc::clone(&self.interner);
                 let scan_gen = Arc::clone(&self.scan_gen);
@@ -1180,44 +1209,121 @@ impl ExplorerWindow {
             }
             Location::Shell { parsing_name, .. } => {
                 self.is_loading = true;
-                let interner = Arc::clone(&self.interner);
-                let scan_gen = Arc::clone(&self.scan_gen);
-                let bg_task = cx
-                    .background_executor()
-                    .spawn(async move { list_shell_namespace(&parsing_name, &interner) });
-                cx.spawn_in(window, async move |this, cx| {
-                    let result = bg_task.await;
-                    let _ = this.update(cx, |view, cx| {
-                        if view.scan_gen.load(Ordering::Acquire) != generation {
-                            return;
-                        }
-                        match result {
-                            Ok(shell_items) => {
-                                let mut map = HashMap::with_capacity(shell_items.len());
-                                let mut items = Vec::with_capacity(shell_items.len());
-                                for se in shell_items {
-                                    map.insert(se.file.name.clone(), se.parsing_name);
-                                    items.push(se.file);
-                                }
-                                sort_entries(&mut items, sort_col, sort_dir, true, &view.interner);
-                                view.shell_parsing_names = map;
-                                view.entries = Arc::new(items);
-                            }
-                            Err(err) => {
-                                tracing::warn!(?err, "failed to list shell namespace");
-                                view.load_error = Some(err.to_string());
-                            }
-                        }
-                        view.is_loading = false;
-                        view.sync_preview(cx);
-                        cx.notify();
-                    });
-                    let _ = scan_gen;
-                })
-                .detach();
+                self.spawn_shell_stream(parsing_name, generation, sort_col, sort_dir, window, cx);
                 cx.notify();
             }
         }
+    }
+
+    fn spawn_shell_stream(
+        &self,
+        parsing_name: String,
+        generation: u64,
+        sort_col: SortColumn,
+        sort_dir: SortDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (batch_tx, batch_rx) = unbounded::<Vec<ShellEntry>>();
+        let (err_tx, err_rx) = crossbeam_channel::bounded::<String>(1);
+        let interner = Arc::clone(&self.interner);
+        let scan_gen = Arc::clone(&self.scan_gen);
+
+        let interner_bg = Arc::clone(&interner);
+        let _ = std::thread::Builder::new()
+            .name(format!("explorer-shell-stream-{generation}"))
+            .spawn(move || {
+                if let Err(err) = stream_shell_namespace(
+                    &parsing_name,
+                    &interner_bg,
+                    generation,
+                    &scan_gen,
+                    &batch_tx,
+                ) && !matches!(err, explorer_fs::FsError::Cancelled)
+                {
+                    tracing::warn!(?err, %parsing_name, "failed to stream shell namespace");
+                    let _ = err_tx.send(err.to_string());
+                }
+            });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let mut staged_files: Vec<FileEntry> = Vec::new();
+            let mut staged_map: HashMap<CompactString, String> = HashMap::new();
+            loop {
+                let mut batches = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match batch_rx.try_recv() {
+                        Ok(batch) => batches.push(batch),
+                        Err(CrossbeamTryRecvError::Empty) => break,
+                        Err(CrossbeamTryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+
+                if !batches.is_empty() || disconnected {
+                    let mut received_any = false;
+                    for batch in batches {
+                        for se in batch {
+                            staged_map.insert(se.file.name.clone(), se.parsing_name);
+                            staged_files.push(se.file);
+                            received_any = true;
+                        }
+                    }
+
+                    let stream_err = if disconnected && staged_files.is_empty() {
+                        err_rx.try_recv().ok()
+                    } else {
+                        None
+                    };
+
+                    let snapshot_files = if received_any || disconnected {
+                        let mut sorted = staged_files.clone();
+                        sort_entries(&mut sorted, sort_col, sort_dir, true, &interner);
+                        Some(Arc::new(sorted))
+                    } else {
+                        None
+                    };
+                    let snapshot_map = if received_any || disconnected {
+                        Some(Arc::new(staged_map.clone()))
+                    } else {
+                        None
+                    };
+
+                    let ok = this
+                        .update(cx, |view, cx| {
+                            if view.scan_gen.load(Ordering::Acquire) != generation {
+                                return;
+                            }
+                            if let Some(map) = snapshot_map {
+                                view.shell_parsing_names = map;
+                            }
+                            if let Some(entries) = snapshot_files {
+                                view.entries = entries;
+                            }
+                            if disconnected {
+                                if let Some(err) = stream_err {
+                                    view.load_error = Some(err);
+                                }
+                                view.is_loading = false;
+                                view.sync_preview(cx);
+                            }
+                            cx.notify();
+                        })
+                        .is_ok();
+                    if !ok || disconnected {
+                        break;
+                    }
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(24))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     fn arm_watcher(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
@@ -2358,6 +2464,7 @@ impl ExplorerWindow {
                         .flex()
                         .flex_col()
                         .gap(px(14.0))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(|_, _, cx| cx.stop_propagation())
                         .child(
                             div()
@@ -2495,6 +2602,7 @@ impl ExplorerWindow {
         let is_unc = path.to_string_lossy().starts_with(r"\\");
         let already_pinned = self.sidebar.is_pinned_folder(&path);
 
+        let mut should_unpin_windows = None;
         let (next_pinned_folders, next_pinned_unc, settings_snapshot) = {
             let mut state = self.app_state.borrow_mut();
             let settings = state.settings_mut();
@@ -2514,15 +2622,8 @@ impl ExplorerWindow {
             };
 
             if already_pinned {
-                if !removed_local
-                    && !removed_unc
-                    && let Err(err) = unpin_from_windows_quick_access(&path)
-                {
-                    tracing::debug!(
-                        ?err,
-                        path = %path.display(),
-                        "failed to unpin folder from Windows Quick Access"
-                    );
+                if !removed_local && !removed_unc {
+                    should_unpin_windows = Some(path);
                 }
             } else if is_unc {
                 settings.pinned_unc_shares.push(path);
@@ -2537,6 +2638,21 @@ impl ExplorerWindow {
             )
         };
 
+        if let Some(win_unpin_path) = should_unpin_windows {
+            self.sidebar.remove_windows_pinned(&win_unpin_path);
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = unpin_from_windows_quick_access(&win_unpin_path) {
+                        tracing::debug!(
+                            ?err,
+                            path = %win_unpin_path.display(),
+                            "failed to unpin folder from Windows Quick Access"
+                        );
+                    }
+                })
+                .detach();
+        }
+
         if let Some(settings_path) = default_settings_path()
             && let Err(err) = save_settings_atomic(&settings_path, &settings_snapshot)
         {
@@ -2549,12 +2665,28 @@ impl ExplorerWindow {
     }
 
     fn open_properties_selected(&self, window: &Window) {
-        let paths = self.selected_paths();
-        let Some(first) = paths.first() else {
-            return;
-        };
         let hwnd = window_hwnd(window);
-        open_properties_dialog_async(first.clone(), hwnd);
+        let paths = self.selected_paths();
+        if let Some(first) = paths.first() {
+            open_properties_dialog_async(first.clone(), hwnd);
+            return;
+        }
+        if matches!(self.active_location(), Some(Location::Shell { .. })) {
+            let first_idx = {
+                let state = self.app_state.borrow();
+                state
+                    .window(self.window_id)
+                    .and_then(|w| w.active_tab())
+                    .and_then(|t| t.selection().first().copied())
+            };
+            if let Some(idx) = first_idx
+                && let Some(entry) = self.entries.get(idx)
+                && let Some(parsing) = self.shell_parsing_names.get(&entry.name).cloned()
+                && !parsing.is_empty()
+            {
+                invoke_shell_item_verb_async(parsing, "properties".to_owned(), hwnd);
+            }
+        }
     }
 
     fn open_context_menu(
@@ -2626,13 +2758,17 @@ impl ExplorerWindow {
             paths,
         };
         cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .spawn(async move { run_shell_menu_helper(&payload) })
+            let snap = cx
+                .background_executor()
+                .spawn(async move {
+                    run_shell_menu_helper(&payload);
+                    collect_sidebar_snapshot()
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 // Refresh Quick Access / pinned folders in case the user pinned a folder via the
                 // classic Windows Shell Menu.
-                view.sidebar.refresh();
+                view.sidebar.apply_snapshot(snap);
                 cx.notify();
             });
         })
@@ -2703,13 +2839,38 @@ impl ExplorerWindow {
 
         match action {
             ContextMenuAction::Open => {
-                if let Some(idx) = menu.and_then(|m| m.target_index) {
+                let target_idx = menu.and_then(|m| m.target_index).or_else(|| {
+                    let state = self.app_state.borrow();
+                    state
+                        .window(self.window_id)
+                        .and_then(|w| w.active_tab())
+                        .and_then(|t| t.selection().first().copied())
+                });
+                if let Some(idx) = target_idx {
                     self.handle_open_index(idx, window, cx);
                 }
             }
             ContextMenuAction::OpenInNewTab => {
                 if let Some(folder) = self.context_menu_target_folder(menu.as_ref()) {
                     self.open_tab_at(Location::Fs(folder), window, cx);
+                } else if matches!(self.active_location(), Some(Location::Shell { .. }))
+                    && let Some(idx) = menu.and_then(|m| m.target_index)
+                    && let Some(entry) = self.entries.get(idx).cloned()
+                    && entry.flags.is_dir()
+                    && let Some(parsing) = self.shell_parsing_names.get(&entry.name).cloned()
+                    && !parsing.is_empty()
+                {
+                    let loc = if parsing.starts_with(r"\\")
+                        || (parsing.len() >= 3 && parsing.as_bytes()[1] == b':')
+                    {
+                        Location::Fs(PathBuf::from(parsing))
+                    } else {
+                        Location::Shell {
+                            parsing_name: parsing,
+                            display_name: entry.name,
+                        }
+                    };
+                    self.open_tab_at(loc, window, cx);
                 }
             }
             ContextMenuAction::OpenFileLocation => {
@@ -3175,6 +3336,7 @@ impl ExplorerWindow {
         let e_act = entity.clone();
         let e_close = entity.clone();
         let e_new = entity.clone();
+        let e_reorder = entity.clone();
         render_titlebar(
             tabs,
             active_tab_index,
@@ -3190,6 +3352,9 @@ impl ExplorerWindow {
                 }),
                 create: Box::new(move |window, cx| {
                     e_new.update(cx, |this, cx| this.open_new_tab(window, cx));
+                }),
+                reorder: Box::new(move |from_index, to_index, _, cx| {
+                    e_reorder.update(cx, |this, cx| this.reorder_tab(from_index, to_index, cx));
                 }),
             },
         )
@@ -3351,6 +3516,7 @@ impl ExplorerWindow {
             let e_icon = entity.clone();
             let e_large_icon = entity.clone();
             let e_path_icon = entity.clone();
+            let e_shell_icon = entity.clone();
             let e_thumb = entity.clone();
             let e_drag = entity.clone();
             let generation = self.active_generation();
@@ -3369,6 +3535,7 @@ impl ExplorerWindow {
                 &FileListRenderProps {
                     location,
                     entries: &self.entries,
+                    shell_parsing_names: &self.shell_parsing_names,
                     interner: &self.interner,
                     selection,
                     view_mode,
@@ -3425,6 +3592,15 @@ impl ExplorerWindow {
                         e_path_icon.update(cx, |this, cx| {
                             this.file_list
                                 .ensure_path_icon_requested(path, flags, generation, cx);
+                        });
+                    }),
+                    on_request_shell_icon: Box::new(move |parsing_name, cx| {
+                        e_shell_icon.update(cx, |this, cx| {
+                            this.file_list.ensure_shell_icon_requested(
+                                parsing_name,
+                                generation,
+                                cx,
+                            );
                         });
                     }),
                     on_request_thumbnail: Box::new(move |path, flags, cx| {

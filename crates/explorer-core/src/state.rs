@@ -371,6 +371,25 @@ impl WindowState {
         Ok(())
     }
 
+    /// Reorders the tab at `from_index` to `to_index`, keeping the same active tab selected.
+    ///
+    /// Returns `true` if the tab order changed, or `false` if either index is out of bounds or
+    /// `from_index == to_index`.
+    pub fn move_tab(&mut self, from_index: usize, to_index: usize) -> bool {
+        if from_index >= self.tabs.len() || to_index >= self.tabs.len() || from_index == to_index {
+            return false;
+        }
+        let active_id = self.tabs.get(self.active_tab).map(TabState::id);
+        let tab = self.tabs.remove(from_index);
+        self.tabs.insert(to_index, tab);
+        if let Some(id) = active_id
+            && let Some(new_active) = self.tabs.iter().position(|t| t.id == id)
+        {
+            self.active_tab = new_active;
+        }
+        true
+    }
+
     /// Returns a shared reference to the active tab, or `None` if all tabs have been closed.
     #[must_use]
     pub fn active_tab(&self) -> Option<&TabState> {
@@ -1236,6 +1255,59 @@ mod tests {
             );
             assert!(CoreError::InvalidTab(TabId(7)).to_string().contains('7'));
             assert_ne!(CoreError::NoActiveWindow.to_string(), "");
+        }
+
+        #[test]
+        fn move_tab_reorders_tabs_and_preserves_active_tab_selection() {
+            let mut app = AppState::new(AppSettings::default());
+            let win_id = app.open_window(Location::ThisPc);
+            let t1 = app.window(win_id).unwrap().tabs()[0].id();
+            let t2 = app
+                .open_tab_in_window(win_id, Location::Fs(PathBuf::from(r"C:\")))
+                .unwrap();
+            let t3 = app
+                .open_tab_in_window(win_id, Location::Fs(PathBuf::from(r"F:\")))
+                .unwrap();
+            let win = app.window_mut(win_id).unwrap();
+
+            // Active tab starts at t3 (index 2).
+            assert_eq!(win.active_tab_index(), 2);
+            assert_eq!(
+                win.tabs()
+                    .iter()
+                    .map(super::super::TabState::id)
+                    .collect::<Vec<_>>(),
+                vec![t1, t2, t3]
+            );
+
+            // Moving active tab t3 from index 2 to index 0 keeps t3 active.
+            assert!(win.move_tab(2, 0));
+            assert_eq!(
+                win.tabs()
+                    .iter()
+                    .map(super::super::TabState::id)
+                    .collect::<Vec<_>>(),
+                vec![t3, t1, t2]
+            );
+            assert_eq!(win.active_tab_index(), 0);
+            assert_eq!(win.active_tab().unwrap().id(), t3);
+
+            // Moving inactive tab t2 from index 2 to index 0 shifts active tab t3 to index 1.
+            assert!(win.move_tab(2, 0));
+            assert_eq!(
+                win.tabs()
+                    .iter()
+                    .map(super::super::TabState::id)
+                    .collect::<Vec<_>>(),
+                vec![t2, t3, t1]
+            );
+            assert_eq!(win.active_tab_index(), 1);
+            assert_eq!(win.active_tab().unwrap().id(), t3);
+
+            // No-op and out-of-bounds moves return false without mutating order.
+            assert!(!win.move_tab(1, 1));
+            assert!(!win.move_tab(0, 99));
+            assert!(!win.move_tab(99, 0));
         }
     }
 }

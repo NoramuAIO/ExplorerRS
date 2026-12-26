@@ -16,17 +16,22 @@ use windows::Win32::Storage::FileSystem::{
     MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFUIObject, CMF_DEFAULTONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
     FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation,
-    IContextMenu, IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
-    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
-    SHERB_NOSOUND, SHEmptyRecycleBinW, ShellExecuteExW,
+    IContextMenu, IFileOperation, IShellItem, SEE_MASK_IDLIST, SEE_MASK_INVOKEIDLIST,
+    SEE_MASK_UNICODE, SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION,
+    SHERB_NOPROGRESSUI, SHERB_NOSOUND, SHEmptyRecycleBinW, SHParseDisplayName, ShellExecuteExW,
 };
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, GET_MENU_DEFAULT_ITEM_FLAGS, GetMenuDefaultItem, HMENU,
+    SW_SHOWNORMAL,
+};
 use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::{FsError, to_extended_win32_path};
@@ -545,48 +550,32 @@ pub fn open_path_default(path: &Path, owner_hwnd: Option<isize>) -> Result<(), F
     })
 }
 
-/// Opens a Windows Shell network location or URI target (such as a virtual `::{...}` media server
-/// under `This PC`, `shell:...` folder, `ftp://` / `https://` shortcut, or filesystem/UNC path).
+/// Opens a Windows Shell network location, virtual device, or URI target (such as a virtual
+/// `::{...}` SSDP/DLNA device, `shell:...` folder, `ftp://` / `https://` shortcut, or
+/// filesystem/UNC path).
 ///
-/// Filesystem and UNC paths delegate to [`open_path_default`]. Virtual `::{...}` shell namespace
-/// parsing names are launched via `explorer.exe`, while `shell:` and URI targets are passed
-/// directly to `ShellExecuteExW` without filesystem canonicalization.
+/// For virtual `::{...}` shell items (like Network TVs, renderers, printers, or devices), invokes
+/// the item's native Shell default context menu command first, falling back to `SHParseDisplayName`
+/// with `ShellExecuteExW(SEE_MASK_IDLIST)` and then the `"properties"` shell verb so double-clicking
+/// any Network device performs its native Windows action instead of silently failing.
 ///
 /// # Errors
 ///
 /// - Returns [`FsError::InvalidPath`] if `target` is empty or contains an interior NUL.
-/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+/// - Returns [`FsError::Win32`] if all Shell invocation paths fail.
 pub fn open_shell_target(target: &str, owner_hwnd: Option<isize>) -> Result<(), FsError> {
     if target.is_empty() || target.contains('\0') {
         return Err(FsError::InvalidPath(PathBuf::from(target)));
     }
 
     if target.starts_with("::") {
-        let mut params_wide: Vec<u16> = target.encode_utf16().collect();
-        params_wide.push(0);
-        let cb_size = shell_execute_info_size()?;
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: cb_size,
-            fMask: 0,
-            hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
-            lpVerb: w!("open"),
-            lpFile: w!("explorer.exe"),
-            lpParameters: PCWSTR(params_wide.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            ..SHELLEXECUTEINFOW::default()
-        };
-
-        #[expect(
-            unsafe_code,
-            reason = "Opening a virtual Windows Shell namespace item via explorer.exe and ShellExecuteExW"
-        )]
-        // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` and `lpFile` point to
-        // static UTF-16 literals and `lpParameters` points to `params_wide` for the call duration.
-        return unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
-            api: "ShellExecuteExW",
-            code: win32_code_from_error(&err),
-            path: Some(PathBuf::from(target)),
-        });
+        if invoke_shell_item_default_verb(target, owner_hwnd).is_ok() {
+            return Ok(());
+        }
+        if open_shell_target_by_pidl(target, owner_hwnd).is_ok() {
+            return Ok(());
+        }
+        return invoke_shell_item_verb(target, "properties", owner_hwnd);
     }
 
     if target.starts_with("shell:") || target.contains("://") {
@@ -617,6 +606,173 @@ pub fn open_shell_target(target: &str, owner_hwnd: Option<isize>) -> Result<(), 
     }
 
     open_path_default(Path::new(target), owner_hwnd)
+}
+
+struct PopupMenuGuard(HMENU);
+
+impl Drop for PopupMenuGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            #[expect(unsafe_code, reason = "Destroying temporary Win32 HMENU on drop")]
+            // SAFETY: `self.0` was created by `CreatePopupMenu` and is destroyed once.
+            let _ = unsafe { DestroyMenu(self.0) };
+        }
+    }
+}
+
+struct OpsPidlGuard(*mut ITEMIDLIST);
+
+impl Drop for OpsPidlGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            #[expect(
+                unsafe_code,
+                reason = "Freeing SHParseDisplayName PIDL via CoTaskMemFree"
+            )]
+            // SAFETY: `self.0` was allocated by `SHParseDisplayName` and is freed once.
+            unsafe {
+                CoTaskMemFree(Some(self.0.cast()));
+            }
+        }
+    }
+}
+
+fn invoke_shell_item_default_verb(
+    parsing_name: &str,
+    owner_hwnd: Option<isize>,
+) -> Result<(), FsError> {
+    let _com = ComStaGuard::init()?;
+    let mut wide_name: Vec<u16> = parsing_name.encode_utf16().collect();
+    wide_name.push(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Binding virtual Shell parsing name to IShellItem for default verb invocation"
+    )]
+    // SAFETY: `wide_name` is NUL-terminated UTF-16 and STA COM is initialized.
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide_name.as_ptr()), None) }
+        .map_err(|err| FsError::Win32 {
+            api: "SHCreateItemFromParsingName",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(parsing_name)),
+        })?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Binding IContextMenu via BHID_SFUIObject to query the default Shell action"
+    )]
+    // SAFETY: `item` is a valid `IShellItem` COM interface pointer.
+    let menu: IContextMenu =
+        unsafe { item.BindToHandler(None, &BHID_SFUIObject) }.map_err(|err| FsError::Win32 {
+            api: "IShellItem::BindToHandler(IContextMenu)",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(parsing_name)),
+        })?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Creating a temporary popup menu for IContextMenu::QueryContextMenu(CMF_DEFAULTONLY)"
+    )]
+    // SAFETY: `CreatePopupMenu` takes no pointers and the returned `HMENU` is owned by `PopupMenuGuard`.
+    let hmenu = unsafe { CreatePopupMenu() }.map_err(|err| FsError::Win32 {
+        api: "CreatePopupMenu",
+        code: win32_code_from_error(&err),
+        path: Some(PathBuf::from(parsing_name)),
+    })?;
+    let menu_guard = PopupMenuGuard(hmenu);
+
+    #[expect(
+        unsafe_code,
+        reason = "Populating default Shell verb into temporary menu via QueryContextMenu"
+    )]
+    // SAFETY: `menu` and `menu_guard.0` are valid handles.
+    let qhr = unsafe { menu.QueryContextMenu(menu_guard.0, 0, 1, 0x7FFF, CMF_DEFAULTONLY) };
+    if qhr.is_err() {
+        return Err(FsError::Win32 {
+            api: "IContextMenu::QueryContextMenu",
+            code: qhr.0.cast_unsigned(),
+            path: Some(PathBuf::from(parsing_name)),
+        });
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Reading default menu command ID via GetMenuDefaultItem"
+    )]
+    // SAFETY: `menu_guard.0` is a valid `HMENU`.
+    let default_cmd =
+        unsafe { GetMenuDefaultItem(menu_guard.0, 0, GET_MENU_DEFAULT_ITEM_FLAGS(0)) };
+    if default_cmd == u32::MAX || default_cmd == 0 {
+        return Err(FsError::Win32 {
+            api: "GetMenuDefaultItem",
+            code: 0,
+            path: Some(PathBuf::from(parsing_name)),
+        });
+    }
+
+    let offset = (default_cmd - 1) as usize;
+    let cb_size = u32::try_from(std::mem::size_of::<CMINVOKECOMMANDINFO>()).unwrap_or(0);
+    let info = CMINVOKECOMMANDINFO {
+        cbSize: cb_size,
+        fMask: 0,
+        hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+        lpVerb: PCSTR(offset as *const u8),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Invoking the default Shell menu command ID via IContextMenu::InvokeCommand"
+    )]
+    // SAFETY: `menu` is valid and `lpVerb` holds the integer command offset (`MAKEINTRESOURCEA`).
+    unsafe { menu.InvokeCommand(&raw const info) }.map_err(|err| FsError::Win32 {
+        api: "IContextMenu::InvokeCommand(default)",
+        code: win32_code_from_error(&err),
+        path: Some(PathBuf::from(parsing_name)),
+    })
+}
+
+fn open_shell_target_by_pidl(target: &str, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    let mut wide: Vec<u16> = target.encode_utf16().collect();
+    wide.push(0);
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+
+    #[expect(
+        unsafe_code,
+        reason = "Parsing virtual Shell target into a PIDL via SHParseDisplayName"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `pidl` receives an owned `ITEMIDLIST`.
+    unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &raw mut pidl, 0, None) }.map_err(
+        |err| FsError::Win32 {
+            api: "SHParseDisplayName",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(target)),
+        },
+    )?;
+    let pidl_guard = OpsPidlGuard(pidl);
+
+    let cb_size = shell_execute_info_size()?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: cb_size,
+        fMask: SEE_MASK_IDLIST,
+        hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+        lpVerb: PCWSTR::null(),
+        lpIDList: pidl_guard.0.cast(),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Invoking default action on a virtual Shell PIDL via ShellExecuteExW(SEE_MASK_IDLIST)"
+    )]
+    // SAFETY: `info` has valid `cbSize` and `lpIDList` points to `pidl_guard.0` alive for the call.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+        api: "ShellExecuteExW(SEE_MASK_IDLIST)",
+        code: win32_code_from_error(&err),
+        path: Some(PathBuf::from(target)),
+    })
 }
 
 /// Launches [`open_path_default`] asynchronously on a short-lived STA worker thread so Win32
@@ -652,6 +808,17 @@ pub fn open_shell_target_async(target: String, owner_hwnd: Option<isize>) {
             let _com = ComStaGuard::init();
             if let Err(err) = open_shell_target(&target, owner_hwnd) {
                 tracing::warn!(?err, %target, "async open_shell_target failed");
+            }
+        });
+}
+
+/// Launches [`invoke_shell_item_verb`] asynchronously on a short-lived STA worker thread.
+pub fn invoke_shell_item_verb_async(parsing_name: String, verb: String, owner_hwnd: Option<isize>) {
+    let _ = thread::Builder::new()
+        .name("explorer-shell-verb".to_owned())
+        .spawn(move || {
+            if let Err(err) = invoke_shell_item_verb(&parsing_name, &verb, owner_hwnd) {
+                tracing::warn!(?err, %parsing_name, %verb, "async invoke_shell_item_verb failed");
             }
         });
 }

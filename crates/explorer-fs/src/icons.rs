@@ -20,14 +20,15 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
 };
 use windows::Win32::System::Com::{
-    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE,
-    SHIL_JUMBO, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_INCACHEONLY,
-    SIIGBF_THUMBNAILONLY,
+    SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
+    SHIL_EXTRALARGE, SHIL_JUMBO, SHParseDisplayName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{HRESULT, PCWSTR};
@@ -150,6 +151,7 @@ enum IconKey {
     Ext(ExtId, bool),
     ExtLarge(ExtId, bool),
     Path(PathBuf),
+    Shell(String),
 }
 
 /// Byte-bounded cache of Win32 shell file-type, directory, and per-file (`.lnk`/`.exe`) icons.
@@ -241,6 +243,33 @@ impl IconCache {
         }
 
         let loaded = load_path_icon(path, flags)?;
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.get(&key) {
+            return Ok(cached);
+        }
+        inner.insert_bounded(key, loaded.clone(), self.max_bytes);
+        Ok(loaded)
+    }
+
+    /// Returns the cached Windows Shell icon for a virtual Shell parsing name (such as a Network
+    /// SSDP/DLNA device, Media Server folder, or Recycle Bin item), extracting it via
+    /// `IShellItemImageFactory` (falling back to `SHParseDisplayName` + `SHGetFileInfoW(SHGFI_PIDL)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidPath`] if `parsing_name` is empty or contains NUL, or
+    /// [`FsError::Win32`] if Win32 Shell icon extraction fails.
+    pub fn get_or_load_shell_icon(&self, parsing_name: &str) -> Result<RgbaImage, FsError> {
+        if parsing_name.is_empty() || parsing_name.contains('\0') {
+            return Err(FsError::InvalidPath(PathBuf::from(parsing_name)));
+        }
+
+        let key = IconKey::Shell(parsing_name.to_owned());
+        if let Some(cached) = self.inner.lock().get(&key) {
+            return Ok(cached);
+        }
+
+        let loaded = load_shell_icon(parsing_name)?;
         let mut inner = self.inner.lock();
         if let Some(cached) = inner.get(&key) {
             return Ok(cached);
@@ -404,6 +433,10 @@ enum ShellImageRequest {
         flags: EntryFlags,
         reply: Sender<Result<RgbaImage, FsError>>,
     },
+    ShellIcon {
+        parsing_name: String,
+        reply: Sender<Result<RgbaImage, FsError>>,
+    },
     Thumbnail {
         path: PathBuf,
         edge_px: u32,
@@ -433,6 +466,12 @@ fn shell_image_worker() -> &'static Sender<ShellImageRequest> {
                         }
                         ShellImageRequest::PathIcon { path, flags, reply } => {
                             let _ = reply.send(load_path_icon_on_sta(&path, flags));
+                        }
+                        ShellImageRequest::ShellIcon {
+                            parsing_name,
+                            reply,
+                        } => {
+                            let _ = reply.send(load_shell_icon_on_sta(&parsing_name));
                         }
                         ShellImageRequest::Thumbnail {
                             path,
@@ -578,6 +617,19 @@ fn load_path_icon(path: &Path, flags: EntryFlags) -> Result<RgbaImage, FsError> 
     reply_rx
         .recv()
         .map_err(|_| worker_unavailable_err(Some(path)))?
+}
+
+fn load_shell_icon(parsing_name: &str) -> Result<RgbaImage, FsError> {
+    let (reply_tx, reply_rx) = bounded(1);
+    shell_image_worker()
+        .send(ShellImageRequest::ShellIcon {
+            parsing_name: parsing_name.to_owned(),
+            reply: reply_tx,
+        })
+        .map_err(|_| worker_unavailable_err(Some(Path::new(parsing_name))))?;
+    reply_rx
+        .recv()
+        .map_err(|_| worker_unavailable_err(Some(Path::new(parsing_name))))?
 }
 
 fn load_shell_thumbnail(
@@ -799,6 +851,110 @@ fn load_path_hicon_on_sta(path: &Path) -> Result<RgbaImage, FsError> {
         });
     }
 
+    let icon = IconGuard(shfi.hIcon);
+    hicon_to_rgba(icon.0)
+}
+
+struct ShellPidlGuard(*mut ITEMIDLIST);
+
+impl Drop for ShellPidlGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            #[expect(
+                unsafe_code,
+                reason = "Freeing SHParseDisplayName PIDL via CoTaskMemFree"
+            )]
+            // SAFETY: `self.0` was allocated by `SHParseDisplayName` and is freed once.
+            unsafe {
+                CoTaskMemFree(Some(self.0.cast()));
+            }
+        }
+    }
+}
+
+fn load_shell_icon_on_sta(parsing_name: &str) -> Result<RgbaImage, FsError> {
+    let mut wide: Vec<u16> = parsing_name.encode_utf16().collect();
+    wide.push(0);
+
+    // Primary: `IShellItemImageFactory::GetImage` with `SIIGBF_ICONONLY` renders native high-res
+    // Windows 11 icons for Network devices, Media Servers, TVs, and Recycle Bin items.
+    #[expect(
+        unsafe_code,
+        reason = "Binding virtual Shell parsing name to IShellItemImageFactory for icon extraction"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and runs on the dedicated STA worker thread.
+    if let Ok(factory) = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(wide.as_ptr()), None)
+    } {
+        let edge_i32 = i32::try_from(PER_FILE_ICON_EDGE_PX).unwrap_or(64);
+        let size = SIZE {
+            cx: edge_i32,
+            cy: edge_i32,
+        };
+        let flags = SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0);
+        #[expect(
+            unsafe_code,
+            reason = "Extracting native Shell item icon via IShellItemImageFactory::GetImage"
+        )]
+        // SAFETY: `factory` is a valid COM interface pointer on this STA thread.
+        if let Ok(hbm) = unsafe { factory.GetImage(size, flags) }
+            && !hbm.is_invalid()
+        {
+            let guard = BitmapGuard(hbm);
+            if let Ok((width, height, pixels)) = hbitmap_to_rgba_vec(guard.0) {
+                return Ok(ensure_visible_alpha(RgbaImage {
+                    width,
+                    height,
+                    pixels: Arc::from(pixels),
+                }));
+            }
+        }
+    }
+
+    // Fallback: parse into a PIDL and query `SHGetFileInfoW(SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON)`.
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    #[expect(
+        unsafe_code,
+        reason = "Parsing virtual Shell parsing name into PIDL via SHParseDisplayName"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `pidl` receives an owned `ITEMIDLIST`.
+    unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &raw mut pidl, 0, None) }.map_err(
+        |err| FsError::Win32 {
+            api: "SHParseDisplayName",
+            code: err.code().0.cast_unsigned(),
+            path: Some(PathBuf::from(parsing_name)),
+        },
+    )?;
+    let pidl_guard = ShellPidlGuard(pidl);
+
+    let mut shfi = SHFILEINFOW::default();
+    let cb_size = u32::try_from(size_of::<SHFILEINFOW>()).unwrap_or(0);
+    #[expect(
+        unsafe_code,
+        reason = "Extracting virtual Shell item HICON by PIDL via SHGetFileInfoW(SHGFI_PIDL)"
+    )]
+    #[expect(
+        clippy::cast_ptr_alignment,
+        reason = "Win32 SHGetFileInfoW(SHGFI_PIDL) takes a COM ITEMIDLIST pointer cast to PCWSTR"
+    )]
+    // SAFETY: `pidl_guard.0` is a valid PIDL and `SHGFI_PIDL` instructs `SHGetFileInfoW` to treat
+    // `pszPath` as an `ITEMIDLIST` pointer without dereferencing it as aligned UTF-16.
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(pidl_guard.0.cast_const().cast::<u16>()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&raw mut shfi),
+            cb_size,
+            SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+    if res == 0 || shfi.hIcon.is_invalid() {
+        return Err(FsError::Win32 {
+            api: "SHGetFileInfoW(SHGFI_PIDL)",
+            code: last_win32_error(),
+            path: Some(PathBuf::from(parsing_name)),
+        });
+    }
     let icon = IconGuard(shfi.hIcon);
     hicon_to_rgba(icon.0)
 }

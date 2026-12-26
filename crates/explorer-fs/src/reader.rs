@@ -1,5 +1,6 @@
 //! Streaming Win32 directory enumeration, logical drive discovery, and known user folders.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
@@ -9,7 +10,8 @@ use std::time::Duration;
 use compact_str::CompactString;
 use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, MAX_PATH, RPC_E_CHANGED_MODE,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
@@ -17,7 +19,10 @@ use windows::Win32::Storage::FileSystem::{
     GetFileAttributesW, GetLogicalDrives, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES,
     WIN32_FIND_DATAW,
 };
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
+};
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
 };
@@ -25,14 +30,16 @@ use windows::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
-    FOLDERID_Videos, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
+    BHID_EnumItems, FOLDERID_ComputerFolder, FOLDERID_Desktop, FOLDERID_Documents,
+    FOLDERID_Downloads, FOLDERID_Music, FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_Videos,
+    IEnumShellItems, IShellItem, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
+    SHGetKnownFolderPath, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, ShellLink,
 };
-use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR};
 
 use crate::{
-    DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, FsError, QuickAccessKind,
-    to_extended_win32_path,
+    DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, FsError, NetworkLocation,
+    QuickAccessKind, to_extended_win32_path,
 };
 
 const BACKSLASH: u16 = b'\\' as u16;
@@ -374,30 +381,33 @@ pub fn known_quick_access_dirs() -> Vec<(QuickAccessKind, PathBuf)> {
 
     let mut result = Vec::with_capacity(KNOWN_FOLDERS.len());
     for (kind, folder_id) in KNOWN_FOLDERS {
-        #[expect(
-            unsafe_code,
-            reason = "Querying Windows known folder path via SHGetKnownFolderPath"
-        )]
-        // SAFETY: `&raw const folder_id` is a valid pointer to a `GUID` value; the returned
-        // `PWSTR` is immediately wrapped in `CoTaskMemGuard` so it is always freed via
-        // `CoTaskMemFree`.
-        match unsafe { SHGetKnownFolderPath(&raw const folder_id, KF_FLAG_DEFAULT, None) } {
-            Ok(raw_pwstr) => {
-                let guard = CoTaskMemGuard(raw_pwstr);
-                if let Some(path) = guard.to_path_buf() {
-                    result.push((kind, path));
-                }
-            }
-            Err(err) => {
-                tracing::debug!(
-                    ?kind,
-                    code = format_args!("0x{:08x}", win32_code_from_error(&err)),
-                    "SHGetKnownFolderPath skipped unavailable folder"
-                );
-            }
+        if let Some(path) = resolve_known_folder(&folder_id) {
+            result.push((kind, path));
         }
     }
     result
+}
+
+fn resolve_known_folder(folder_id: &GUID) -> Option<PathBuf> {
+    #[expect(
+        unsafe_code,
+        reason = "Querying Windows known folder path via SHGetKnownFolderPath"
+    )]
+    // SAFETY: `folder_id` is a valid pointer to a `GUID` value; the returned `PWSTR` is
+    // immediately wrapped in `CoTaskMemGuard` so it is always freed via `CoTaskMemFree`.
+    match unsafe { SHGetKnownFolderPath(folder_id, KF_FLAG_DEFAULT, None) } {
+        Ok(raw_pwstr) => {
+            let guard = CoTaskMemGuard(raw_pwstr);
+            guard.to_path_buf()
+        }
+        Err(err) => {
+            tracing::debug!(
+                code = format_args!("0x{:08x}", win32_code_from_error(&err)),
+                "SHGetKnownFolderPath skipped unavailable folder"
+            );
+            None
+        }
+    }
 }
 
 fn is_cancelled(generation: u64, current_gen: &AtomicU64) -> bool {
@@ -695,6 +705,238 @@ fn probe_drive(letter: u8) -> DriveInfo {
     }
 }
 
+/// Discovers Windows "Network locations" (mapped network drives, Windows Explorer Network
+/// Shortcuts in `NetHood`, and shell network/media locations under "This PC").
+#[must_use]
+pub fn list_network_locations() -> Vec<NetworkLocation> {
+    let mut results = Vec::new();
+    let mut seen_targets: HashSet<String> = HashSet::new();
+
+    let com = ComApartmentGuard::init_sta();
+    if com.is_some() {
+        collect_computer_folder_network_locations(&mut results, &mut seen_targets);
+        collect_nethood_shortcuts(&mut results, &mut seen_targets);
+    }
+
+    results
+}
+
+struct ComApartmentGuard {
+    should_uninit: bool,
+}
+
+impl ComApartmentGuard {
+    fn init_sta() -> Option<Self> {
+        #[expect(
+            unsafe_code,
+            reason = "Initializing STA COM apartment for Windows Shell enumeration"
+        )]
+        // SAFETY: `CoInitializeEx` with `None` is safe on any thread and balanced in `Drop`.
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr.is_ok() {
+            Some(Self {
+                should_uninit: true,
+            })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Some(Self {
+                should_uninit: false,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ComApartmentGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            #[expect(
+                unsafe_code,
+                reason = "Balancing successful CoInitializeEx in ComApartmentGuard::drop"
+            )]
+            // SAFETY: `CoInitializeEx` succeeded on this thread and is uninitialized once.
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+fn collect_computer_folder_network_locations(
+    out: &mut Vec<NetworkLocation>,
+    seen: &mut HashSet<String>,
+) {
+    #[expect(
+        unsafe_code,
+        reason = "Querying FOLDERID_ComputerFolder shell item to discover Network locations"
+    )]
+    // SAFETY: `FOLDERID_ComputerFolder` is a valid known-folder GUID; no caller pointers escape.
+    let computer: IShellItem =
+        match unsafe { SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None) } {
+            Ok(item) => item,
+            Err(_) => return,
+        };
+
+    #[expect(
+        unsafe_code,
+        reason = "Enumerating child items of Windows ComputerFolder via BHID_EnumItems"
+    )]
+    // SAFETY: `computer` is a valid `IShellItem` COM pointer and `BHID_EnumItems` is a valid BHID.
+    let enum_items: IEnumShellItems = match unsafe { computer.BindToHandler(None, &BHID_EnumItems) }
+    {
+        Ok(e) => e,
+        Err(_) => return,
+    };
+
+    loop {
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0_u32;
+        #[expect(
+            unsafe_code,
+            reason = "Fetching next child IShellItem from IEnumShellItems"
+        )]
+        // SAFETY: `batch` has length 1 and `fetched` is a valid stack output pointer.
+        let hr = unsafe { enum_items.Next(&mut batch, Some(&raw mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = batch[0].take() else {
+            break;
+        };
+
+        let Some(name) = shell_item_display_name(&item, SIGDN_NORMALDISPLAY) else {
+            continue;
+        };
+        let Some(parsing) = shell_item_display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING) else {
+            continue;
+        };
+
+        if is_non_network_drive_root(&parsing) {
+            continue;
+        }
+
+        let is_fs_path = parsing.starts_with(r"\\") || is_drive_root_str(&parsing);
+        let dedup_key = parsing.to_ascii_lowercase();
+        if seen.insert(dedup_key) {
+            out.push(NetworkLocation {
+                name: CompactString::new(&name),
+                target: parsing,
+                is_fs_path,
+            });
+        }
+    }
+}
+
+fn collect_nethood_shortcuts(out: &mut Vec<NetworkLocation>, seen: &mut HashSet<String>) {
+    let Some(nethood_dir) = resolve_known_folder(&FOLDERID_NetHood) else {
+        return;
+    };
+    let Ok(read_dir) = std::fs::read_dir(&nethood_dir) else {
+        return;
+    };
+
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let display_name = entry.file_name().to_string_lossy().into_owned();
+        let lnk_path = if path.is_dir() {
+            let target_lnk = path.join("target.lnk");
+            if target_lnk.is_file() {
+                target_lnk
+            } else {
+                continue;
+            }
+        } else if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
+            path
+        } else {
+            continue;
+        };
+
+        if let Some(target) = resolve_shell_link_target(&lnk_path) {
+            let is_fs_path = target.starts_with(r"\\") || is_drive_root_str(&target);
+            let dedup_key = target.to_ascii_lowercase();
+            if seen.insert(dedup_key) {
+                let clean_name = display_name
+                    .strip_suffix(".lnk")
+                    .or_else(|| display_name.strip_suffix(".LNK"))
+                    .unwrap_or(&display_name);
+                out.push(NetworkLocation {
+                    name: CompactString::new(clean_name),
+                    target,
+                    is_fs_path,
+                });
+            }
+        }
+    }
+}
+
+fn shell_item_display_name(
+    item: &IShellItem,
+    sigdn: windows::Win32::UI::Shell::SIGDN,
+) -> Option<String> {
+    #[expect(
+        unsafe_code,
+        reason = "Querying display/parsing name from a valid IShellItem"
+    )]
+    // SAFETY: `item` is a valid `IShellItem`; the returned `PWSTR` is wrapped in `CoTaskMemGuard`.
+    let raw = unsafe { item.GetDisplayName(sigdn) }.ok()?;
+    let guard = CoTaskMemGuard(raw);
+    guard
+        .to_path_buf()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+fn resolve_shell_link_target(lnk_path: &Path) -> Option<String> {
+    let mut wide_lnk: Vec<u16> = lnk_path.as_os_str().encode_wide().collect();
+    wide_lnk.push(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Resolving Windows .lnk shortcut target via IShellLinkW and IPersistFile"
+    )]
+    // SAFETY: STA COM is initialized on this thread; `wide_lnk` is NUL-terminated UTF-16 and
+    // `target_buf` is a fixed stack buffer whose capacity is passed to `GetPath`.
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let persist: IPersistFile = link.cast().ok()?;
+        persist.Load(PCWSTR(wide_lnk.as_ptr()), STGM_READ).ok()?;
+
+        let mut target_buf = [0_u16; MAX_PATH as usize];
+        if link
+            .GetPath(&mut target_buf, std::ptr::null_mut(), 0)
+            .is_ok()
+        {
+            let target = decode_wide_nul_terminated(&target_buf);
+            if !target.is_empty() {
+                return Some(target.into_string());
+            }
+        }
+    }
+    None
+}
+
+fn is_drive_root_str(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() == 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\'
+}
+
+fn is_non_network_drive_root(parsing: &str) -> bool {
+    let bytes = parsing.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+        return false;
+    }
+    let root_wide = [u16::from(bytes[0]), u16::from(b':'), BACKSLASH, 0];
+    #[expect(
+        unsafe_code,
+        reason = "Checking whether a ComputerFolder drive path is a local drive or DRIVE_REMOTE"
+    )]
+    // SAFETY: `root_wide` is a stack-allocated NUL-terminated UTF-16 drive root string.
+    let drive_type = unsafe { GetDriveTypeW(PCWSTR(root_wide.as_ptr())) };
+    drive_type != DRIVE_REMOTE
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -816,5 +1058,16 @@ mod tests {
         assert_eq!(map_drive_kind(DRIVE_UNKNOWN), DriveKind::Unknown);
         assert_eq!(map_drive_kind(DRIVE_NO_ROOT_DIR), DriveKind::Unknown);
         assert_eq!(map_drive_kind(99), DriveKind::Unknown);
+    }
+
+    #[test]
+    fn list_network_locations_enumerates_without_error_and_excludes_local_c_drive() {
+        let locations = super::list_network_locations();
+        assert!(
+            !locations
+                .iter()
+                .any(|loc| loc.target.eq_ignore_ascii_case(r"C:\")),
+            "local C:\\ drive must not appear as a network location: {locations:?}"
+        );
     }
 }

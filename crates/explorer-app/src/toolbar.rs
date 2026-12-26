@@ -6,6 +6,7 @@ use compact_str::CompactString;
 use explorer_core::{Locale, RightDrawer, TextKey, ViewMode, tr};
 use explorer_fs::Location;
 use gpui_kit::base::StyledExt;
+use gpui_kit::component::Sizable;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
@@ -370,32 +371,46 @@ fn render_nav_row(
             scope_label,
             on_toggle_scope,
         ))
-        .child(
-            div()
-                .w(px(230.0))
-                .h(px(32.0))
-                .px(px(10.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(7.0))
-                .rounded(px(8.0))
-                .bg(theme.bg_input())
-                .border_1()
-                .border_color(rgb(theme.border))
-                .child(render_icon(AppIcon::Search, 14.0, theme.text_muted))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .child(Input::new(props.search_input).appearance(false)),
-                ),
-        )
+        .child(render_search_box(props.search_input, theme))
         .child(
             div()
                 .id("search-hint-sr")
                 .hidden()
                 .child(search_placeholder),
+        )
+}
+
+fn render_search_box(search_input: &Entity<InputState>, theme: FluentTheme) -> gpui_kit::Div {
+    div()
+        .w(px(230.0))
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(7.0))
+        .rounded(px(8.0))
+        .bg(theme.bg_input())
+        .border_1()
+        .border_color(rgb(theme.border))
+        .child(render_icon(AppIcon::Search, 14.0, theme.text_muted))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    Input::new(search_input)
+                        .small()
+                        .appearance(false)
+                        .px(px(0.0))
+                        .py(px(0.0))
+                        .h_full()
+                        .text_xs()
+                        .text_color(rgb(theme.text_primary)),
+                ),
         )
 }
 
@@ -494,7 +509,19 @@ fn render_address_box(
             div()
                 .flex_1()
                 .min_w(px(0.0))
-                .child(Input::new(address_input).appearance(false)),
+                .h_full()
+                .flex()
+                .items_center()
+                .child(
+                    Input::new(address_input)
+                        .small()
+                        .appearance(false)
+                        .px(px(0.0))
+                        .py(px(0.0))
+                        .h_full()
+                        .text_xs()
+                        .text_color(rgb(theme.text_primary)),
+                ),
         )
     } else {
         let seg_count = segments.len();

@@ -22,15 +22,20 @@ pub use drag_drop::{DropEffect, DropSink, DropTargetRegistration, OleDragDropBri
 pub use error::FsError;
 pub use icons::{
     DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, RgbaImage, ThumbnailCache,
-    thumbnail_flags_for,
+    is_per_file_icon_ext, thumbnail_flags_for,
 };
 pub use model::{
-    DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, Location, QuickAccessKind,
+    DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, Location, NetworkLocation,
+    QuickAccessKind,
 };
 pub use ops::{
     ShellOpKind, ShellOpWorker, move_cross_volume_safe, move_same_volume_atomic, open_path_default,
-    open_properties_dialog, open_system_recycle_bin, replace_file_atomic, system_ui_language_id,
+    open_properties_dialog, open_shell_target, open_system_recycle_bin, replace_file_atomic,
+    system_ui_language_id,
 };
 pub use path::{canonicalize_win32, to_extended_win32_path};
-pub use reader::{DirChunk, ReadOptions, known_quick_access_dirs, list_drives, stream_directory};
+pub use reader::{
+    DirChunk, ReadOptions, known_quick_access_dirs, list_drives, list_network_locations,
+    stream_directory,
+};
 pub use watcher::{DirWatcher, WatchEvent};

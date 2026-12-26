@@ -542,6 +542,80 @@ pub fn open_path_default(path: &Path, owner_hwnd: Option<isize>) -> Result<(), F
     })
 }
 
+/// Opens a Windows Shell network location or URI target (such as a virtual `::{...}` media server
+/// under `This PC`, `shell:...` folder, `ftp://` / `https://` shortcut, or filesystem/UNC path).
+///
+/// Filesystem and UNC paths delegate to [`open_path_default`]. Virtual `::{...}` shell namespace
+/// parsing names are launched via `explorer.exe`, while `shell:` and URI targets are passed
+/// directly to `ShellExecuteExW` without filesystem canonicalization.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `target` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+pub fn open_shell_target(target: &str, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    if target.is_empty() || target.contains('\0') {
+        return Err(FsError::InvalidPath(PathBuf::from(target)));
+    }
+
+    if target.starts_with("::") {
+        let mut params_wide: Vec<u16> = target.encode_utf16().collect();
+        params_wide.push(0);
+        let cb_size = shell_execute_info_size()?;
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: cb_size,
+            fMask: 0,
+            hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+            lpVerb: w!("open"),
+            lpFile: w!("explorer.exe"),
+            lpParameters: PCWSTR(params_wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..SHELLEXECUTEINFOW::default()
+        };
+
+        #[expect(
+            unsafe_code,
+            reason = "Opening a virtual Windows Shell namespace item via explorer.exe and ShellExecuteExW"
+        )]
+        // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` and `lpFile` point to
+        // static UTF-16 literals and `lpParameters` points to `params_wide` for the call duration.
+        return unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+            api: "ShellExecuteExW",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(target)),
+        });
+    }
+
+    if target.starts_with("shell:") || target.contains("://") {
+        let mut file_wide: Vec<u16> = target.encode_utf16().collect();
+        file_wide.push(0);
+        let cb_size = shell_execute_info_size()?;
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: cb_size,
+            fMask: 0,
+            hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+            lpVerb: w!("open"),
+            lpFile: PCWSTR(file_wide.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..SHELLEXECUTEINFOW::default()
+        };
+
+        #[expect(
+            unsafe_code,
+            reason = "Opening a shell: or URI network target via ShellExecuteExW"
+        )]
+        // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` is a static literal and
+        // `lpFile` points to NUL-terminated `file_wide` alive for the call duration.
+        return unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+            api: "ShellExecuteExW",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(target)),
+        });
+    }
+
+    open_path_default(Path::new(target), owner_hwnd)
+}
+
 /// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on
 /// `"shell:RecycleBinFolder"`).
 ///

@@ -26,7 +26,7 @@ use explorer_fs::{
     DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
     IconCache, Location, OleDragDropBridge, ReadOptions, ShellOpKind, ShellOpWorker,
     ThumbnailCache, WatchEvent, list_zip_dir, open_path_default, open_properties_dialog,
-    stream_directory,
+    open_shell_target, stream_directory,
 };
 use explorer_search::{SearchBackend, SearchCoordinator, SearchHit};
 use gpui_kit::base::StyledExt;
@@ -55,7 +55,9 @@ use crate::file_list::{
     find_vscode_executable, open_in_terminal, open_in_vscode, render_context_menu_overlay,
     render_file_list, spawn_shell_menu_helper, validate_windows_filename,
 };
-use crate::icons::{AppIcon, palette, quick_access_icon_and_color, render_tinted_badge};
+use crate::icons::{
+    AppIcon, palette, quick_access_icon_and_color, render_icon, render_tinted_badge,
+};
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::preview_drawer::{PreviewState, render_preview_drawer};
 use crate::settings_modal::{
@@ -369,9 +371,7 @@ impl ExplorerWindow {
         };
 
         let address_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(tr(locale, TextKey::AddressBarPlaceholder))
-                .clean_on_escape()
+            InputState::new(window, cx).placeholder(tr(locale, TextKey::AddressBarPlaceholder))
         });
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -516,6 +516,9 @@ impl ExplorerWindow {
             .ok()
             .and_then(|bytes| u32::try_from(bytes / (1024 * 1024)).ok());
 
+        let initial_theme = FluentTheme::for_preference(theme_pref);
+        initial_theme.sync_gpui_theme(cx);
+
         let interner = Arc::clone(&services.interner);
         let mut shell = Self {
             window_id,
@@ -545,7 +548,7 @@ impl ExplorerWindow {
             dismissed_recovery_banner: false,
             _drop_target: drop_target,
             has_vscode: find_vscode_executable().is_some(),
-            theme: FluentTheme::for_preference(theme_pref),
+            theme: initial_theme,
             locale,
             address_editing: false,
             address_input,
@@ -611,6 +614,7 @@ impl ExplorerWindow {
         let next = FluentTheme::for_preference(pref);
         if next != self.theme {
             self.theme = next;
+            next.sync_gpui_theme(cx);
             if let Err(err) = apply_mica_alt_to_window(window, next.dwm_dark) {
                 tracing::debug!(?err, "failed to update Mica Alt dark mode");
             }
@@ -1420,6 +1424,12 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.address_editing {
+            self.address_editing = false;
+            window.focus(&self.file_list.focus_handle, cx);
+            cx.notify();
+            return;
+        }
         if self.file_list.context_menu.is_some() {
             self.file_list.context_menu = None;
             cx.notify();
@@ -2557,6 +2567,7 @@ impl ExplorerWindow {
             let e_ctx = entity.clone();
             let e_sort = entity.clone();
             let e_icon = entity.clone();
+            let e_path_icon = entity.clone();
             let e_thumb = entity.clone();
             let e_drag = entity.clone();
             let generation = self.active_generation();
@@ -2613,6 +2624,12 @@ impl ExplorerWindow {
                         e_icon.update(cx, |this, cx| {
                             this.file_list
                                 .ensure_icon_requested(ext_id, ext, is_dir, generation, cx);
+                        });
+                    }),
+                    on_request_path_icon: Box::new(move |path, flags, cx| {
+                        e_path_icon.update(cx, |this, cx| {
+                            this.file_list
+                                .ensure_path_icon_requested(path, flags, generation, cx);
                         });
                     }),
                     on_request_thumbnail: Box::new(move |path, flags, cx| {
@@ -2923,49 +2940,79 @@ impl ExplorerWindow {
                 .child(drives_grid),
         );
 
-        if !self.sidebar.pinned_unc_shares.is_empty() {
-            let mut unc_grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
-            for (idx, share) in self.sidebar.pinned_unc_shares.iter().enumerate() {
-                let target = Location::Fs(share.clone());
-                let label = share.to_string_lossy().into_owned();
+        if !self.sidebar.network_locations.is_empty() {
+            let mut net_grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
+            for (idx, loc) in self.sidebar.network_locations.iter().enumerate() {
+                let is_fs = loc.is_fs_path;
+                let target_str = loc.target.clone();
+                let name_label = loc.name.to_string();
                 let e_nav = entity.clone();
-                unc_grid = unc_grid.child(
-                    div()
-                        .id(("this-pc-unc-card", idx))
-                        .w(px(260.0))
-                        .p(px(12.0))
-                        .rounded(px(10.0))
-                        .bg(theme.bg_card())
-                        .border_1()
-                        .border_color(rgb(theme.border_subtle))
-                        .cursor_pointer()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(12.0))
-                        .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
-                        .on_click(move |_, window, cx| {
+
+                let mut text_col = div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme.text_primary))
+                            .truncate()
+                            .child(name_label),
+                    );
+                if is_fs {
+                    text_col = text_col.child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(theme.text_muted))
+                            .truncate()
+                            .child(target_str.clone()),
+                    );
+                }
+
+                let mut card = div()
+                    .id(("this-pc-net-card", idx))
+                    .w(px(268.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_card())
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
+                    .on_click(move |_, window, cx| {
+                        if is_fs {
+                            let dest = Location::Fs(PathBuf::from(&target_str));
                             e_nav.update(cx, |this, cx| {
-                                this.navigate_active_tab(target.clone(), window, cx);
+                                this.navigate_active_tab(dest, window, cx);
                             });
-                        })
-                        .child(render_tinted_badge(
-                            AppIcon::Network,
-                            38.0,
-                            18.0,
-                            palette::NETWORK,
-                            theme.dwm_dark,
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(rgb(theme.text_primary))
-                                .truncate()
-                                .child(label),
-                        ),
-                );
+                        } else if let Err(err) = open_shell_target(&target_str, window_hwnd(window))
+                        {
+                            tracing::warn!(
+                                ?err,
+                                target = %target_str,
+                                "failed to open network location"
+                            );
+                        }
+                    })
+                    .child(render_tinted_badge(
+                        AppIcon::Network,
+                        38.0,
+                        18.0,
+                        palette::NETWORK,
+                        theme.dwm_dark,
+                    ))
+                    .child(text_col);
+                if !is_fs {
+                    card = card.child(render_icon(AppIcon::ExternalLink, 14.0, theme.text_muted));
+                }
+                net_grid = net_grid.child(card);
             }
             page = page.child(
                 div()
@@ -2977,9 +3024,9 @@ impl ExplorerWindow {
                             .text_sm()
                             .font_semibold()
                             .text_color(rgb(theme.text_primary))
-                            .child(tr(locale, TextKey::NetworkShares)),
+                            .child(tr(locale, TextKey::NetworkLocations)),
                     )
-                    .child(unc_grid),
+                    .child(net_grid),
             );
         }
 
@@ -3837,6 +3884,10 @@ impl ExplorerWindow {
         self.provider_store = self.settings_modal.provider_store.clone();
         self.locale = new_settings.locale.unwrap_or_else(detect_system_locale);
         self.theme = FluentTheme::for_preference(new_settings.theme);
+        self.theme.sync_gpui_theme(cx);
+        if let Err(err) = apply_mica_alt_to_window(window, self.theme.dwm_dark) {
+            tracing::debug!(?err, "failed to update Mica Alt dark mode");
+        }
         self.ai_drawer.seed_from_settings(&new_settings);
         {
             let mut state = self.app_state.borrow_mut();

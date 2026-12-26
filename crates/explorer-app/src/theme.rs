@@ -101,6 +101,18 @@ impl FluentTheme {
         Self::resolve(preference, crate::win32_chrome::detect_system_dark_mode())
     }
 
+    /// Synchronizes `gpui-component` and `gpui-base` global theme mode (`Dark` / `Light`) so
+    /// native inputs (address bar, search box, inline rename, settings) and scrollbars use
+    /// matching foreground, placeholder, caret, and selection colors.
+    pub fn sync_gpui_theme(self, cx: &mut gpui_kit::App) {
+        let mode = if self.dwm_dark {
+            gpui_kit::component::ThemeMode::Dark
+        } else {
+            gpui_kit::component::ThemeMode::Light
+        };
+        gpui_kit::component::Theme::change(mode, None, cx);
+    }
+
     /// Translucent window root background allowing Windows 11 Mica Alt backdrop to show through.
     #[must_use]
     pub fn bg_mica(self) -> Rgba {

@@ -121,6 +121,7 @@ fn main() -> Result<()> {
         .with_assets(ExplorerAssets)
         .run(move |cx: &mut App| {
         gpui_kit::init(cx);
+        crate::theme::FluentTheme::for_preference(settings.theme).sync_gpui_theme(cx);
         register_keybindings(cx);
         register_file_list_keybindings(cx);
 

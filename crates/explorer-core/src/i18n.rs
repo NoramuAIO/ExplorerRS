@@ -166,6 +166,8 @@ define_text_keys! {
     DriveFree => ("boş", "free"),
     /// Sidebar section header for pinned network shares.
     NetworkShares => ("Ağ Paylaşımları", "Network Shares"),
+    /// Section header for Windows Network Locations (mapped drives, `NetHood`, media/network servers).
+    NetworkLocations => ("Ağ Konumları", "Network locations"),
     /// System Recycle Bin shortcut label.
     RecycleBin => ("Geri Dönüşüm Kutusu", "Recycle Bin"),
 

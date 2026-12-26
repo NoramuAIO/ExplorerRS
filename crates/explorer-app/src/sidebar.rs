@@ -1,13 +1,15 @@
 //! Left navigation sidebar: Quick Access with Fluent 2 colored icon badges, This PC drives with
 //! capacity bars, Pinned UNC shares, and Recycle Bin shortcut.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use compact_str::CompactString;
 use explorer_core::{Locale, TextKey, format_bytes, tr};
 use explorer_fs::{
-    DriveInfo, Location, QuickAccessKind, known_quick_access_dirs, list_drives,
-    open_system_recycle_bin,
+    DriveInfo, DriveKind, Location, NetworkLocation, QuickAccessKind, known_quick_access_dirs,
+    list_drives, list_network_locations, open_shell_target, open_system_recycle_bin,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -22,34 +24,85 @@ use crate::theme::FluentTheme;
 
 type NavHandler = Rc<dyn Fn(Location, &mut Window, &mut App)>;
 
-/// Cached sidebar directory and drive metadata.
+/// Cached sidebar directory, drive, and Windows Network Location metadata.
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
     /// Known Windows user folders (`Desktop`, `Downloads`, `Documents`, etc.).
     pub quick_access: Vec<(QuickAccessKind, PathBuf)>,
-    /// Mounted logical drives with volume labels and capacity stats.
+    /// Mounted local/removable/optical drives with volume labels and capacity stats.
     pub drives: Vec<DriveInfo>,
     /// User-pinned UNC network shares (`\\server\share`).
     pub pinned_unc_shares: Vec<PathBuf>,
+    /// Discovered Windows Network Locations (mapped network drives, `NetHood` shortcuts,
+    /// media/network servers under `This PC`) merged with user-pinned UNC shares.
+    pub network_locations: Vec<NetworkLocation>,
 }
 
 impl SidebarState {
-    /// Queries Windows known folders and logical drives from `explorer-fs`.
+    /// Queries Windows known folders, logical drives, and network locations from `explorer-fs`.
     #[must_use]
     pub fn load(pinned_unc_shares: Vec<PathBuf>) -> Self {
         let mut state = Self {
             quick_access: Vec::new(),
             drives: Vec::new(),
             pinned_unc_shares,
+            network_locations: Vec::new(),
         };
         state.refresh();
         state
     }
 
-    /// Refreshes Quick Access folders and logical drive capacity information.
+    /// Refreshes Quick Access folders, logical drive capacity information, and Network Locations.
     pub fn refresh(&mut self) {
         self.quick_access = known_quick_access_dirs();
-        self.drives = list_drives().unwrap_or_default();
+        let all_drives = list_drives().unwrap_or_default();
+
+        let mut local_drives = Vec::with_capacity(all_drives.len());
+        let mut mapped_network_drives = Vec::new();
+        for drive in all_drives {
+            if drive.kind == DriveKind::Network {
+                mapped_network_drives.push(drive);
+            } else {
+                local_drives.push(drive);
+            }
+        }
+        self.drives = local_drives;
+
+        let mut network = list_network_locations();
+        let mut seen: HashSet<String> = network
+            .iter()
+            .map(|loc| loc.target.to_ascii_lowercase())
+            .collect();
+
+        for drive in mapped_network_drives {
+            let target = drive.root.to_string_lossy().into_owned();
+            if seen.insert(target.to_ascii_lowercase()) {
+                let short_root = target.trim_end_matches('\\');
+                let name = if drive.label.is_empty() {
+                    CompactString::from(short_root)
+                } else {
+                    CompactString::from(format!("{} ({short_root})", drive.label))
+                };
+                network.push(NetworkLocation {
+                    name,
+                    target,
+                    is_fs_path: true,
+                });
+            }
+        }
+
+        for share in &self.pinned_unc_shares {
+            let target = share.to_string_lossy().into_owned();
+            if seen.insert(target.to_ascii_lowercase()) {
+                network.push(NetworkLocation {
+                    name: CompactString::from(target.as_str()),
+                    target,
+                    is_fs_path: true,
+                });
+            }
+        }
+
+        self.network_locations = network;
     }
 }
 
@@ -101,10 +154,10 @@ pub fn render_sidebar(
         locale,
         &on_nav,
     );
-    if !state.pinned_unc_shares.is_empty() {
-        top_sections = render_unc_section(
+    if !state.network_locations.is_empty() {
+        top_sections = render_network_locations_section(
             top_sections,
-            &state.pinned_unc_shares,
+            &state.network_locations,
             current_location,
             theme,
             locale,
@@ -353,9 +406,9 @@ fn render_drive_card(
     )
 }
 
-fn render_unc_section(
+fn render_network_locations_section(
     mut container: gpui_kit::Div,
-    pinned_unc_shares: &[PathBuf],
+    locations: &[NetworkLocation],
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
@@ -369,26 +422,49 @@ fn render_unc_section(
                 .my(px(8.0))
                 .bg(rgb(theme.border_subtle)),
         )
-        .child(section_header(tr(locale, TextKey::NetworkShares), theme));
-    for (idx, share) in pinned_unc_shares.iter().enumerate() {
-        let target = Location::Fs(share.clone());
-        let is_active = *current_location == target;
-        let nav_cb = Rc::clone(on_nav);
-        let label = share.to_string_lossy().into_owned();
+        .child(section_header(tr(locale, TextKey::NetworkLocations), theme));
+    for (idx, loc) in locations.iter().enumerate() {
+        if loc.is_fs_path {
+            let target = Location::Fs(PathBuf::from(&loc.target));
+            let is_active = *current_location == target;
+            let nav_cb = Rc::clone(on_nav);
 
-        container = container.child(
-            sidebar_nav_item(
-                ("unc-item", idx),
-                AppIcon::Network,
-                palette::NETWORK,
-                label,
-                is_active,
-                theme,
-            )
-            .on_click(move |_, window, cx| {
-                nav_cb(target.clone(), window, cx);
-            }),
-        );
+            container = container.child(
+                sidebar_nav_item(
+                    ("net-loc-item", idx),
+                    AppIcon::Network,
+                    palette::NETWORK,
+                    loc.name.to_string(),
+                    is_active,
+                    theme,
+                )
+                .on_click(move |_, window, cx| {
+                    nav_cb(target.clone(), window, cx);
+                }),
+            );
+        } else {
+            let shell_target = loc.target.clone();
+            container = container.child(
+                sidebar_nav_item(
+                    ("net-loc-item", idx),
+                    AppIcon::Network,
+                    palette::NETWORK,
+                    loc.name.to_string(),
+                    false,
+                    theme,
+                )
+                .child(render_icon(AppIcon::ExternalLink, 12.0, theme.text_muted))
+                .on_click(move |_, _, _| {
+                    if let Err(err) = open_shell_target(&shell_target, None) {
+                        tracing::warn!(
+                            ?err,
+                            target = %shell_target,
+                            "failed to open network location"
+                        );
+                    }
+                }),
+            );
+        }
     }
     container
 }

@@ -2,11 +2,13 @@
 
 use std::ffi::c_void;
 use std::hash::Hash;
+use std::io;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
+use crossbeam_channel::{Sender, bounded, unbounded};
 use lru::LruCache;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{GetLastError, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SIZE};
@@ -14,12 +16,16 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ,
 };
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES,
+};
+use windows::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_INCACHEONLY,
-    SIIGBF_THUMBNAILONLY,
+    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{HRESULT, PCWSTR};
@@ -119,11 +125,35 @@ impl<K: Hash + Eq> BoundedImageCache<K> {
     }
 }
 
-/// Byte-bounded cache of Win32 shell file-type and directory icons keyed by `(ExtId, is_dir)`.
+/// Default edge size in pixels when extracting per-file shell icons (`.lnk`, `.exe`, `.ico`).
+const PER_FILE_ICON_EDGE_PX: u32 = 64;
+
+/// Returns `true` when files with `ext` carry unique per-file icons rather than a single shared
+/// extension icon (for example Windows `.lnk` shortcuts, executables, icons, and web shortcuts).
+#[must_use]
+pub fn is_per_file_icon_ext(ext: &str) -> bool {
+    let trimmed = ext.trim_start_matches('.');
+    trimmed.eq_ignore_ascii_case("lnk")
+        || trimmed.eq_ignore_ascii_case("exe")
+        || trimmed.eq_ignore_ascii_case("ico")
+        || trimmed.eq_ignore_ascii_case("url")
+        || trimmed.eq_ignore_ascii_case("cur")
+        || trimmed.eq_ignore_ascii_case("scr")
+        || trimmed.eq_ignore_ascii_case("msi")
+        || trimmed.eq_ignore_ascii_case("appref-ms")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum IconKey {
+    Ext(ExtId, bool),
+    Path(PathBuf),
+}
+
+/// Byte-bounded cache of Win32 shell file-type, directory, and per-file (`.lnk`/`.exe`) icons.
 #[derive(Debug)]
 pub struct IconCache {
     max_bytes: usize,
-    inner: Mutex<BoundedImageCache<(ExtId, bool)>>,
+    inner: Mutex<BoundedImageCache<IconKey>>,
 }
 
 impl IconCache {
@@ -147,12 +177,41 @@ impl IconCache {
         ext: &str,
         is_dir: bool,
     ) -> Result<RgbaImage, FsError> {
-        let key = (ext_id, is_dir);
+        let key = IconKey::Ext(ext_id, is_dir);
         if let Some(cached) = self.inner.lock().get(&key) {
             return Ok(cached);
         }
 
         let loaded = load_ext_icon(ext, is_dir)?;
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.get(&key) {
+            return Ok(cached);
+        }
+        inner.insert_bounded(key, loaded.clone(), self.max_bytes);
+        Ok(loaded)
+    }
+
+    /// Returns the cached per-file icon for `path` (such as a `.lnk` shortcut or `.exe` binary),
+    /// loading it from the Windows Shell on miss.
+    ///
+    /// Cloud-only placeholders (`EntryFlags::CLOUD_PLACEHOLDER`) are queried with
+    /// `SIIGBF_INCACHEONLY` and fall back to a generic extension icon without hydrating the file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL, or
+    /// [`FsError::Win32`] if all Win32 icon extraction paths fail.
+    pub fn get_or_load_path(&self, path: &Path, flags: EntryFlags) -> Result<RgbaImage, FsError> {
+        if path.as_os_str().is_empty() || path.as_os_str().encode_wide().any(|unit| unit == 0) {
+            return Err(FsError::InvalidPath(path.to_path_buf()));
+        }
+
+        let key = IconKey::Path(path.to_path_buf());
+        if let Some(cached) = self.inner.lock().get(&key) {
+            return Ok(cached);
+        }
+
+        let loaded = load_path_icon(path, flags)?;
         let mut inner = self.inner.lock();
         if let Some(cached) = inner.get(&key) {
             return Ok(cached);
@@ -281,7 +340,7 @@ impl ComGuard {
         // SAFETY: `CoInitializeEx` with `None` reserved pointer and `COINIT_APARTMENTTHREADED`
         // is safe on any thread; `should_uninit` records whether this guard incremented the COM
         // initialization count so `Drop` only uninitializes matching calls.
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
         if hr == S_OK || hr == S_FALSE {
             Ok(Self {
                 should_uninit: true,
@@ -297,6 +356,75 @@ impl ComGuard {
                 path: None,
             })
         }
+    }
+}
+
+enum ShellImageRequest {
+    ExtIcon {
+        ext: String,
+        is_dir: bool,
+        reply: Sender<Result<RgbaImage, FsError>>,
+    },
+    PathIcon {
+        path: PathBuf,
+        flags: EntryFlags,
+        reply: Sender<Result<RgbaImage, FsError>>,
+    },
+    Thumbnail {
+        path: PathBuf,
+        edge_px: u32,
+        flags: SIIGBF,
+        reply: Sender<Result<Option<RgbaImage>, FsError>>,
+    },
+}
+
+static SHELL_IMAGE_WORKER: OnceLock<Sender<ShellImageRequest>> = OnceLock::new();
+
+fn shell_image_worker() -> &'static Sender<ShellImageRequest> {
+    SHELL_IMAGE_WORKER.get_or_init(|| {
+        let (tx, rx) = unbounded::<ShellImageRequest>();
+        if let Err(err) = std::thread::Builder::new()
+            .name("explorer-shell-img-sta".to_owned())
+            .spawn(move || {
+                // Keep a single STA COM apartment alive for all Win32 Shell icon/thumbnail calls
+                // so concurrent worker threads never race on `SHGetFileInfoW` or `CoUninitialize`.
+                let _com = ComGuard::init_sta();
+                while let Ok(req) = rx.recv() {
+                    match req {
+                        ShellImageRequest::ExtIcon { ext, is_dir, reply } => {
+                            let _ = reply.send(load_ext_icon_on_sta(&ext, is_dir));
+                        }
+                        ShellImageRequest::PathIcon { path, flags, reply } => {
+                            let _ = reply.send(load_path_icon_on_sta(&path, flags));
+                        }
+                        ShellImageRequest::Thumbnail {
+                            path,
+                            edge_px,
+                            flags,
+                            reply,
+                        } => {
+                            let _ = reply.send(load_shell_thumbnail_on_sta(&path, edge_px, flags));
+                        }
+                    }
+                }
+            })
+        {
+            tracing::error!(?err, "failed to spawn STA shell image worker thread");
+        }
+        tx
+    })
+}
+
+fn worker_unavailable_err(path: Option<&Path>) -> FsError {
+    FsError::Io {
+        path: path.map_or_else(
+            || PathBuf::from("explorer-shell-img-sta"),
+            Path::to_path_buf,
+        ),
+        source: io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "STA shell image worker unavailable",
+        ),
     }
 }
 
@@ -378,8 +506,51 @@ fn last_win32_error() -> u32 {
 }
 
 fn load_ext_icon(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
-    let _com = ComGuard::init_sta()?;
+    let (reply_tx, reply_rx) = bounded(1);
+    shell_image_worker()
+        .send(ShellImageRequest::ExtIcon {
+            ext: ext.to_owned(),
+            is_dir,
+            reply: reply_tx,
+        })
+        .map_err(|_| worker_unavailable_err(None))?;
+    reply_rx.recv().map_err(|_| worker_unavailable_err(None))?
+}
 
+fn load_path_icon(path: &Path, flags: EntryFlags) -> Result<RgbaImage, FsError> {
+    let (reply_tx, reply_rx) = bounded(1);
+    shell_image_worker()
+        .send(ShellImageRequest::PathIcon {
+            path: path.to_path_buf(),
+            flags,
+            reply: reply_tx,
+        })
+        .map_err(|_| worker_unavailable_err(Some(path)))?;
+    reply_rx
+        .recv()
+        .map_err(|_| worker_unavailable_err(Some(path)))?
+}
+
+fn load_shell_thumbnail(
+    path: &Path,
+    edge_px: u32,
+    flags: SIIGBF,
+) -> Result<Option<RgbaImage>, FsError> {
+    let (reply_tx, reply_rx) = bounded(1);
+    shell_image_worker()
+        .send(ShellImageRequest::Thumbnail {
+            path: path.to_path_buf(),
+            edge_px,
+            flags,
+            reply: reply_tx,
+        })
+        .map_err(|_| worker_unavailable_err(Some(path)))?;
+    reply_rx
+        .recv()
+        .map_err(|_| worker_unavailable_err(Some(path)))?
+}
+
+fn load_ext_icon_on_sta(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
     let (dummy_name, attrs) = if is_dir {
         ("folder".to_owned(), FILE_ATTRIBUTE_DIRECTORY)
     } else {
@@ -402,7 +573,7 @@ fn load_ext_icon(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
         reason = "Querying Shell file-type icon without touching disk via SHGFI_USEFILEATTRIBUTES"
     )]
     // SAFETY: `wide` is NUL-terminated UTF-16 and `shfi` is zero-initialized with its exact byte
-    // size passed in `cb_size`.
+    // size passed in `cb_size`. Runs on the dedicated STA shell image worker thread.
     let res = unsafe {
         SHGetFileInfoW(
             PCWSTR(wide.as_ptr()),
@@ -425,12 +596,85 @@ fn load_ext_icon(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
     hicon_to_rgba(icon.0)
 }
 
-fn load_shell_thumbnail(
+fn load_path_icon_on_sta(path: &Path, flags: EntryFlags) -> Result<RgbaImage, FsError> {
+    let siigbf = if flags.is_cloud_placeholder() {
+        SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_INCACHEONLY.0 | SIIGBF_BIGGERSIZEOK.0)
+    } else {
+        SIIGBF(SIIGBF_ICONONLY.0 | SIIGBF_BIGGERSIZEOK.0)
+    };
+
+    if let Ok(Some(img)) = load_shell_thumbnail_on_sta(path, PER_FILE_ICON_EDGE_PX, siigbf) {
+        return Ok(ensure_visible_alpha(img));
+    }
+
+    if !flags.is_cloud_placeholder()
+        && let Ok(img) = load_path_hicon_on_sta(path)
+    {
+        return Ok(img);
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    load_ext_icon_on_sta(ext, false)
+}
+
+fn load_path_hicon_on_sta(path: &Path) -> Result<RgbaImage, FsError> {
+    let wide = crate::ops::to_shell_wide_path(path)?;
+
+    let mut shfi = SHFILEINFOW::default();
+    let cb_size = u32::try_from(size_of::<SHFILEINFOW>()).unwrap_or(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Querying per-file Shell icon via SHGetFileInfoW for an existing local path"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `shfi` is zero-initialized with exact byte size.
+    // Runs on the dedicated STA shell image worker thread.
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&raw mut shfi),
+            cb_size,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        )
+    };
+
+    if res == 0 || shfi.hIcon.is_invalid() {
+        return Err(FsError::Win32 {
+            api: "SHGetFileInfoW",
+            code: last_win32_error(),
+            path: Some(path.to_path_buf()),
+        });
+    }
+
+    let icon = IconGuard(shfi.hIcon);
+    hicon_to_rgba(icon.0)
+}
+
+fn ensure_visible_alpha(img: RgbaImage) -> RgbaImage {
+    let has_alpha = img.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0);
+    if has_alpha {
+        return img;
+    }
+    let mut pixels = img.pixels.to_vec();
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    RgbaImage {
+        width: img.width,
+        height: img.height,
+        pixels: Arc::from(pixels),
+    }
+}
+
+fn load_shell_thumbnail_on_sta(
     path: &Path,
     edge_px: u32,
     flags: SIIGBF,
 ) -> Result<Option<RgbaImage>, FsError> {
-    let _com = ComGuard::init_sta()?;
     let wide = crate::ops::to_shell_wide_path(path)?;
 
     #[expect(
@@ -774,6 +1018,90 @@ mod tests {
 
             assert!(cache.current_bytes() > 0);
             assert!(cache.current_bytes() <= DEFAULT_ICON_CACHE_BYTES);
+        }
+
+        #[test]
+        fn recognizes_per_file_icon_extensions_case_insensitively() {
+            assert!(is_per_file_icon_ext("lnk"));
+            assert!(is_per_file_icon_ext(".LNK"));
+            assert!(is_per_file_icon_ext("EXE"));
+            assert!(is_per_file_icon_ext("ico"));
+            assert!(is_per_file_icon_ext("url"));
+            assert!(!is_per_file_icon_ext("txt"));
+            assert!(!is_per_file_icon_ext("pdf"));
+            assert!(!is_per_file_icon_ext(""));
+        }
+
+        #[test]
+        fn loads_per_file_icon_for_windows_executable() {
+            let cache = IconCache::default();
+            let exe = Path::new(r"C:\Windows\explorer.exe");
+            let icon = match cache.get_or_load_path(exe, EntryFlags::EMPTY) {
+                Ok(img) => img,
+                Err(err) => panic!("failed to load per-file icon: {err}"),
+            };
+            assert!(icon.width > 0 && icon.height > 0);
+            assert_eq!(
+                icon.byte_len(),
+                (icon.width as usize) * (icon.height as usize) * 4
+            );
+            assert!(
+                icon.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0),
+                "per-file icon must contain visible non-transparent pixels"
+            );
+        }
+
+        #[test]
+        fn loads_real_shortcut_icon_distinct_from_generic_extension_icon() {
+            let candidates = [
+                std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop")),
+                std::env::var_os("PUBLIC").map(|p| PathBuf::from(p).join("Desktop")),
+                Some(PathBuf::from(
+                    r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
+                )),
+            ];
+            let lnk_paths: Vec<PathBuf> = candidates
+                .into_iter()
+                .flatten()
+                .filter_map(|dir| std::fs::read_dir(dir).ok())
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")))
+                .take(5)
+                .collect();
+
+            if lnk_paths.is_empty() {
+                return;
+            }
+
+            let cache = IconCache::default();
+            let generic = match cache.get_or_load_ext(ExtId::NONE, "lnk", false) {
+                Ok(img) => img,
+                Err(err) => panic!("failed to load generic .lnk icon: {err}"),
+            };
+            let mut distinct_count = 0usize;
+            for lnk_path in &lnk_paths {
+                let icon = match cache.get_or_load_path(lnk_path, EntryFlags::EMPTY) {
+                    Ok(img) => img,
+                    Err(err) => {
+                        panic!("failed to load .lnk icon for {}: {err}", lnk_path.display())
+                    }
+                };
+                assert!(icon.width >= 32 && icon.height >= 32);
+                assert!(
+                    icon.pixels.as_chunks::<4>().0.iter().any(|px| px[3] != 0),
+                    "shortcut icon for {} must contain visible pixels",
+                    lnk_path.display()
+                );
+                if icon.pixels != generic.pixels {
+                    distinct_count += 1;
+                }
+            }
+            assert!(
+                distinct_count > 0,
+                "at least one .lnk shortcut should resolve a distinct per-file icon"
+            );
         }
     }
 }

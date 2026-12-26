@@ -364,6 +364,19 @@ pub enum QuickAccessKind {
     Videos,
 }
 
+/// Windows "Network locations" entry discovered from the Shell (`This PC` / `NetHood`) or
+/// user-pinned UNC shares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkLocation {
+    /// Human-readable display name (for example `"NAS (Z:)"` or `"MS(192.168.1.10)"`).
+    pub name: CompactString,
+    /// Filesystem path (`Z:\`, `\\server\share`) or Windows Shell parsing name (`::{...}`).
+    pub target: String,
+    /// `true` when `target` is a browsable filesystem path (`\\server\share` or mapped drive);
+    /// `false` for virtual shell, media server, or URI locations opened via Windows Shell.
+    pub is_fs_path: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

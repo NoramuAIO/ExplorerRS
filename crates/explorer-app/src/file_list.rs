@@ -14,6 +14,7 @@ use std::sync::Arc;
 use explorer_core::{Locale, SortColumn, SortDirection, TextKey, ViewMode, format_bytes, tr};
 use explorer_fs::{
     EntryFlags, ExtId, ExtInterner, FileEntry, IconCache, Location, RgbaImage, ThumbnailCache,
+    is_per_file_icon_ext,
 };
 use explorer_search::SearchHit;
 use gpui_kit::base::StyledExt;
@@ -37,6 +38,7 @@ const LARGE_ICON_ROW_HEIGHT: f32 = 128.0;
 const LARGE_ICON_COLUMNS: usize = 5;
 const THUMBNAIL_EDGE_PX: u32 = 96;
 const RENDER_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
+const RENDER_PATH_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_THUMB_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 
 const RESERVED_DEVICE_NAMES: [&str; 22] = [
@@ -77,6 +79,7 @@ pub fn register_file_list_keybindings(cx: &mut App) {
         KeyBinding::new("alt-enter", OpenProperties, Some("FileList")),
         KeyBinding::new("enter", OpenSelected, Some("FileList")),
         KeyBinding::new("escape", CancelInlineEdit, Some("FileList")),
+        KeyBinding::new("escape", CancelInlineEdit, Some("ExplorerWindow")),
     ]);
 }
 
@@ -331,6 +334,7 @@ pub struct ContextMenuState {
 }
 
 type RenderIconLru = Rc<RefCell<LruCache<(ExtId, bool), Arc<RenderImage>>>>;
+type RenderPathIconLru = Rc<RefCell<LruCache<PathBuf, Arc<RenderImage>>>>;
 type RenderThumbLru = Rc<RefCell<LruCache<(PathBuf, u32), Arc<RenderImage>>>>;
 
 /// Shared icon and thumbnail caches paired with bounded GPU-ready `RenderImage` LRU maps.
@@ -338,10 +342,13 @@ pub struct FileListRenderCaches {
     icon_cache: Arc<IconCache>,
     thumbnail_cache: Arc<ThumbnailCache>,
     render_icons: RenderIconLru,
+    render_path_icons: RenderPathIconLru,
     render_thumbs: RenderThumbLru,
     failed_icons: HashSet<(ExtId, bool)>,
+    failed_path_icons: HashSet<PathBuf>,
     failed_thumbs: HashSet<(PathBuf, u32)>,
     pending_icons: HashSet<(ExtId, bool)>,
+    pending_path_icons: HashSet<PathBuf>,
     pending_thumbs: HashSet<(PathBuf, u32)>,
 }
 
@@ -353,10 +360,13 @@ impl FileListRenderCaches {
             icon_cache,
             thumbnail_cache,
             render_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
+            render_path_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
             render_thumbs: Rc::new(RefCell::new(LruCache::new(RENDER_THUMB_CACHE_CAP))),
             failed_icons: HashSet::new(),
+            failed_path_icons: HashSet::new(),
             failed_thumbs: HashSet::new(),
             pending_icons: HashSet::new(),
+            pending_path_icons: HashSet::new(),
             pending_thumbs: HashSet::new(),
         }
     }
@@ -364,6 +374,7 @@ impl FileListRenderCaches {
     /// Clears negative-cache entries so a manual directory refresh can retry failed loads.
     pub fn clear_failed(&mut self) {
         self.failed_icons.clear();
+        self.failed_path_icons.clear();
         self.failed_thumbs.clear();
     }
 }
@@ -414,6 +425,8 @@ pub type OpenContextMenuCallback =
 pub type SortColumnCallback = Box<dyn Fn(SortColumn, &mut Window, &mut App)>;
 /// Callback invoked to lazily fetch an extension icon.
 pub type RequestIconCallback = Box<dyn Fn(ExtId, Option<String>, bool, &mut App)>;
+/// Callback invoked to lazily fetch a per-file icon (`.lnk`, `.exe`, `.ico`, `.url`).
+pub type RequestPathIconCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
 /// Callback invoked to lazily fetch a thumbnail.
 pub type RequestThumbnailCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
 /// Callback invoked to initiate an OLE drag from an entry index.
@@ -430,6 +443,7 @@ pub struct FileListCallbacks {
     pub on_open_context_menu: OpenContextMenuCallback,
     pub on_sort_column: SortColumnCallback,
     pub on_request_icon: RequestIconCallback,
+    pub on_request_path_icon: RequestPathIconCallback,
     pub on_request_thumbnail: RequestThumbnailCallback,
     pub on_drag_start: DragStartCallback,
 }
@@ -520,6 +534,50 @@ impl FileListState {
                     cx.notify();
                 } else {
                     win.file_list.caches.failed_icons.insert(key);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Requests a per-file icon (`.lnk`, `.exe`, `.ico`, `.url`) in the background if not already
+    /// cached, negative-cached, or pending.
+    pub fn ensure_path_icon_requested(
+        &mut self,
+        path: PathBuf,
+        flags: EntryFlags,
+        generation: u64,
+        cx: &mut Context<crate::shell::ExplorerWindow>,
+    ) {
+        if self.caches.render_path_icons.borrow().contains(&path)
+            || self.caches.failed_path_icons.contains(&path)
+            || !self.caches.pending_path_icons.insert(path.clone())
+        {
+            return;
+        }
+        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        let key = path.clone();
+        cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { icon_cache.get_or_load_path(&path, flags) })
+                .await;
+            let _ = weak.update(cx, |win, cx| {
+                win.file_list.caches.pending_path_icons.remove(&key);
+                if win.active_generation() != generation {
+                    return;
+                }
+                if let Ok(rgba) = loaded
+                    && let Some(render_img) = rgba_to_render_image(&rgba)
+                {
+                    win.file_list
+                        .caches
+                        .render_path_icons
+                        .borrow_mut()
+                        .put(key, render_img);
+                    cx.notify();
+                } else {
+                    win.file_list.caches.failed_path_icons.insert(key);
                 }
             });
         })
@@ -861,6 +919,7 @@ fn render_uniform_rows(
 ) -> AnyElement {
     let entries = Arc::clone(props.entries);
     let interner = Arc::clone(props.interner);
+    let location = props.location.clone();
     let theme = props.theme;
     let locale = props.locale;
     let renaming_index = state.renaming_index;
@@ -871,6 +930,7 @@ fn render_uniform_rows(
     let cb = Rc::clone(cb);
 
     let render_icons = Rc::clone(&state.caches.render_icons);
+    let render_path_icons = Rc::clone(&state.caches.render_path_icons);
 
     uniform_list(
         "file-list-rows",
@@ -884,13 +944,31 @@ fn render_uniform_rows(
                 let is_selected = selected_set.contains(&idx);
                 let is_renaming = renaming_index == Some(idx);
                 let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
-                let icon = render_icons
-                    .borrow_mut()
-                    .get(&(entry.ext_id, entry.flags.is_dir()))
-                    .cloned();
-                if icon.is_none() {
-                    (cb.on_request_icon)(entry.ext_id, ext_str.clone(), entry.flags.is_dir(), cx);
-                }
+                let icon = if !entry.flags.is_dir()
+                    && ext_str.as_deref().is_some_and(is_per_file_icon_ext)
+                    && let Location::Fs(dir) = &location
+                {
+                    let full_path = dir.join(entry.name.as_str());
+                    let cached = render_path_icons.borrow_mut().get(&full_path).cloned();
+                    if cached.is_none() {
+                        (cb.on_request_path_icon)(full_path, entry.flags, cx);
+                    }
+                    cached
+                } else {
+                    let cached = render_icons
+                        .borrow_mut()
+                        .get(&(entry.ext_id, entry.flags.is_dir()))
+                        .cloned();
+                    if cached.is_none() {
+                        (cb.on_request_icon)(
+                            entry.ext_id,
+                            ext_str.clone(),
+                            entry.flags.is_dir(),
+                            cx,
+                        );
+                    }
+                    cached
+                };
 
                 items.push(render_row_item(
                     idx,
@@ -1171,24 +1249,55 @@ fn render_search_rows(
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
     let hits = Arc::clone(props.search_hits);
+    let interner = Arc::clone(props.interner);
     let search_root = props.search_root.map(Path::to_path_buf);
     let theme = props.theme;
     let locale = props.locale;
     let selected_set = selected_set.clone();
     let cb = Rc::clone(cb);
+    let render_icons = Rc::clone(&state.caches.render_icons);
+    let render_path_icons = Rc::clone(&state.caches.render_path_icons);
 
     uniform_list(
         "search-results-rows",
         hits.len(),
-        move |range, _window, _cx| {
+        move |range, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
             for idx in range {
                 let Some(hit) = hits.get(idx) else {
                     continue;
                 };
+                let ext_opt = hit.path.extension().and_then(|e| e.to_str());
+                let icon = if !hit.flags.is_dir() && ext_opt.is_some_and(is_per_file_icon_ext) {
+                    let cached = render_path_icons.borrow_mut().get(&hit.path).cloned();
+                    if cached.is_none() {
+                        (cb.on_request_path_icon)(hit.path.clone(), hit.flags, cx);
+                    }
+                    cached
+                } else {
+                    let ext_id = if hit.flags.is_dir() {
+                        ExtId::NONE
+                    } else {
+                        ext_opt.map_or(ExtId::NONE, |e| interner.intern(e))
+                    };
+                    let cached = render_icons
+                        .borrow_mut()
+                        .get(&(ext_id, hit.flags.is_dir()))
+                        .cloned();
+                    if cached.is_none() {
+                        (cb.on_request_icon)(
+                            ext_id,
+                            ext_opt.map(str::to_owned),
+                            hit.flags.is_dir(),
+                            cx,
+                        );
+                    }
+                    cached
+                };
                 items.push(render_search_hit_row(
                     idx,
                     hit,
+                    icon,
                     search_root.as_deref(),
                     selected_set.contains(&idx),
                     theme,
@@ -1205,9 +1314,14 @@ fn render_search_rows(
     .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Search result row renders real shell icon, relative parent path, and metadata"
+)]
 fn render_search_hit_row(
     idx: usize,
     hit: &SearchHit,
+    icon: Option<Arc<RenderImage>>,
     search_root: Option<&Path>,
     is_selected: bool,
     theme: FluentTheme,
@@ -1223,6 +1337,18 @@ fn render_search_hit_row(
     };
     let cb_left = Rc::clone(cb);
     let cb_right = Rc::clone(cb);
+
+    let icon_el = if let Some(render_img) = icon {
+        img(ImageSource::Render(render_img))
+            .w(px(16.0))
+            .h(px(16.0))
+            .flex_shrink_0()
+            .into_any_element()
+    } else if hit.flags.is_dir() {
+        render_icon(AppIcon::Folder, 15.0, palette::FOLDER).into_any_element()
+    } else {
+        render_icon(AppIcon::File, 15.0, theme.text_muted).into_any_element()
+    };
 
     div()
         .id(("search-hit-row", idx))
@@ -1275,20 +1401,7 @@ fn render_search_hit_row(
                 );
             },
         )
-        .child(
-            div()
-                .w(px(16.0))
-                .h(px(16.0))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(if hit.flags.is_dir() {
-                    render_icon(AppIcon::Folder, 15.0, palette::FOLDER)
-                } else {
-                    render_icon(AppIcon::File, 15.0, theme.text_muted)
-                }),
-        )
+        .child(icon_el)
         .child(
             div()
                 .flex_1()
@@ -1345,6 +1458,7 @@ fn render_uniform_grid(
     let row_count = entries.len().div_ceil(LARGE_ICON_COLUMNS);
 
     let render_icons = Rc::clone(&state.caches.render_icons);
+    let render_path_icons = Rc::clone(&state.caches.render_path_icons);
     let render_thumbs = Rc::clone(&state.caches.render_thumbs);
 
     uniform_list("file-list-grid", row_count, move |range, _window, cx| {
@@ -1368,13 +1482,22 @@ fn render_uniform_grid(
                 let is_selected = selected_set.contains(&idx);
                 let is_renaming = renaming_index == Some(idx);
                 let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+                let uses_path_icon = matches!(&location, Location::Fs(_))
+                    && !entry.flags.is_dir()
+                    && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
 
                 let mut visual = None;
                 if !entry.flags.is_dir()
                     && let Location::Fs(dir) = &location
                 {
                     let full_path = dir.join(entry.name.as_str());
-                    if let Some(thumb) = render_thumbs
+                    if uses_path_icon {
+                        if let Some(icon) = render_path_icons.borrow_mut().get(&full_path) {
+                            visual = Some(Arc::clone(icon));
+                        } else {
+                            (cb.on_request_path_icon)(full_path, entry.flags, cx);
+                        }
+                    } else if let Some(thumb) = render_thumbs
                         .borrow_mut()
                         .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
                     {
@@ -1383,7 +1506,7 @@ fn render_uniform_grid(
                         (cb.on_request_thumbnail)(full_path, entry.flags, cx);
                     }
                 }
-                if visual.is_none() {
+                if visual.is_none() && !uses_path_icon {
                     visual = render_icons
                         .borrow_mut()
                         .get(&(entry.ext_id, entry.flags.is_dir()))

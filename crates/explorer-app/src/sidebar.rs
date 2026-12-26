@@ -1,5 +1,5 @@
-//! Left navigation sidebar: Quick Access, This PC drives with capacity bars, Pinned UNC shares,
-//! and Recycle Bin shortcut.
+//! Left navigation sidebar: Quick Access with Fluent 2 colored icon badges, This PC drives with
+//! capacity bars, Pinned UNC shares, and Recycle Bin shortcut.
 
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -15,6 +15,9 @@ use gpui_kit::{
     Styled, Window, div, px, relative, rgb,
 };
 
+use crate::icons::{
+    AppIcon, palette, quick_access_icon_and_color, render_icon, render_tinted_badge,
+};
 use crate::theme::FluentTheme;
 
 type NavHandler = Rc<dyn Fn(Location, &mut Window, &mut App)>;
@@ -74,7 +77,13 @@ pub fn render_sidebar(
 ) -> AnyElement {
     let on_nav: NavHandler = Rc::new(on_navigate);
 
-    let mut top_sections = div().w_full().p(px(8.0)).flex().flex_col().gap(px(4.0));
+    let mut top_sections = div()
+        .w_full()
+        .px(px(10.0))
+        .py(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(2.0));
 
     top_sections = render_quick_access_section(
         top_sections,
@@ -104,15 +113,13 @@ pub fn render_sidebar(
     }
 
     div()
-        .w(px(220.0))
+        .w(px(244.0))
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_col()
         .justify_between()
         .bg(theme.bg_chrome())
-        .border_r_1()
-        .border_color(rgb(theme.border))
         .child(
             div()
                 .id("sidebar-scroll")
@@ -139,9 +146,10 @@ fn render_quick_access_section(
         let is_active = *current_location == target;
         let nav_cb = Rc::clone(on_nav);
         let label = quick_access_label(*kind, locale);
+        let (icon, color) = quick_access_icon_and_color(*kind);
 
         container = container.child(
-            sidebar_item(("qa-item", idx), label, is_active, theme).on_click(
+            sidebar_nav_item(("qa-item", idx), icon, color, label, is_active, theme).on_click(
                 move |_, window, cx| {
                     nav_cb(target.clone(), window, cx);
                 },
@@ -161,32 +169,27 @@ fn render_drives_section(
 ) -> gpui_kit::Div {
     let this_pc_active = *current_location == Location::ThisPc;
     let nav_this_pc = Rc::clone(on_nav);
-    container = container.child(
-        div()
-            .id("sidebar-this-pc-header")
-            .mt(px(8.0))
-            .px(px(8.0))
-            .py(px(5.0))
-            .rounded(px(4.0))
-            .cursor_pointer()
-            .text_xs()
-            .font_semibold()
-            .text_color(rgb(if this_pc_active {
-                theme.accent
-            } else {
-                theme.text_muted
-            }))
-            .bg(rgb(if this_pc_active {
-                theme.surface
-            } else {
-                theme.background
-            }))
-            .hover(|s| s.bg(rgb(theme.surface)))
+    container = container
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(8.0))
+                .bg(rgb(theme.border_subtle)),
+        )
+        .child(
+            sidebar_nav_item(
+                ("sidebar-this-pc", 0),
+                AppIcon::Pc,
+                palette::THIS_PC,
+                tr(locale, TextKey::ThisPc),
+                this_pc_active,
+                theme,
+            )
             .on_click(move |_, window, cx| {
                 nav_this_pc(Location::ThisPc, window, cx);
-            })
-            .child(tr(locale, TextKey::ThisPc)),
-    );
+            }),
+        );
 
     for (idx, drive) in drives.iter().enumerate() {
         container = container.child(render_drive_card(
@@ -201,6 +204,10 @@ fn render_drives_section(
     container
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Sidebar drive card renders icon badge, percentage, usage bar, and free space subtitle"
+)]
 fn render_drive_card(
     idx: usize,
     drive: &DriveInfo,
@@ -227,10 +234,13 @@ fn render_drive_card(
     } else {
         0.0
     };
-    let bar_color = if used_ratio > 0.90 {
-        0x00E8_1123
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let used_pct = (used_ratio * 100.0).round() as u32;
+    let is_low_space = used_ratio > 0.88;
+    let bar_color = if is_low_space {
+        palette::DRIVE_WARNING
     } else {
-        theme.accent
+        palette::DRIVE
     };
 
     let free_text = format_bytes(drive.free_bytes, locale);
@@ -242,49 +252,105 @@ fn render_drive_card(
 
     let mut card = div()
         .id(("drive-item", idx))
+        .relative()
         .w_full()
-        .px(px(8.0))
-        .py(px(6.0))
-        .rounded(px(4.0))
+        .mt(px(4.0))
+        .pl(px(10.0))
+        .pr(px(10.0))
+        .py(px(8.0))
+        .rounded(px(8.0))
         .cursor_pointer()
         .flex()
-        .flex_col()
-        .gap(px(3.0))
-        .hover(|s| s.bg(rgb(theme.surface)))
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
+        .hover(|s| s.bg(theme.hover_bg()))
         .on_click(move |_, window, cx| {
             on_nav(target.clone(), window, cx);
-        })
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme.text_primary))
-                .truncate()
-                .child(display_name),
-        )
-        .child(
-            div()
-                .w_full()
-                .h(px(4.0))
-                .rounded(px(2.0))
-                .bg(rgb(theme.border))
-                .overflow_hidden()
-                .child(div().h_full().w(relative(used_ratio)).bg(rgb(bar_color))),
-        )
-        .child(
-            div()
-                .text_xs()
-                .text_color(rgb(theme.text_muted))
-                .truncate()
-                .child(subtitle),
-        );
+        });
 
     if is_active {
         card = card
-            .bg(rgb(theme.surface))
+            .bg(theme.selection_bg())
             .border_1()
-            .border_color(rgb(theme.border));
+            .border_color(theme.selection_border())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(10.0))
+                    .bottom(px(10.0))
+                    .w(px(3.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(theme.accent)),
+            );
     }
-    card
+
+    card.child(render_tinted_badge(
+        AppIcon::HardDrive,
+        28.0,
+        15.0,
+        bar_color,
+        theme.dwm_dark,
+    ))
+    .child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(rgb(theme.text_primary))
+                            .truncate()
+                            .child(display_name),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(if is_low_space {
+                                palette::DRIVE_WARNING
+                            } else {
+                                theme.text_muted
+                            }))
+                            .child(format!("{used_pct}%")),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(4.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(theme.border))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(used_ratio))
+                            .rounded(px(2.0))
+                            .bg(rgb(bar_color)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .truncate()
+                    .child(subtitle),
+            ),
+    )
 }
 
 fn render_unc_section(
@@ -295,11 +361,15 @@ fn render_unc_section(
     locale: Locale,
     on_nav: &NavHandler,
 ) -> gpui_kit::Div {
-    container = container.child(
-        div()
-            .mt(px(8.0))
-            .child(section_header(tr(locale, TextKey::NetworkShares), theme)),
-    );
+    container = container
+        .child(
+            div()
+                .w_full()
+                .h(px(1.0))
+                .my(px(8.0))
+                .bg(rgb(theme.border_subtle)),
+        )
+        .child(section_header(tr(locale, TextKey::NetworkShares), theme));
     for (idx, share) in pinned_unc_shares.iter().enumerate() {
         let target = Location::Fs(share.clone());
         let is_active = *current_location == target;
@@ -307,77 +377,136 @@ fn render_unc_section(
         let label = share.to_string_lossy().into_owned();
 
         container = container.child(
-            sidebar_item(("unc-item", idx), label, is_active, theme).on_click(
-                move |_, window, cx| {
-                    nav_cb(target.clone(), window, cx);
-                },
-            ),
+            sidebar_nav_item(
+                ("unc-item", idx),
+                AppIcon::Network,
+                palette::NETWORK,
+                label,
+                is_active,
+                theme,
+            )
+            .on_click(move |_, window, cx| {
+                nav_cb(target.clone(), window, cx);
+            }),
         );
     }
     container
 }
 
 fn render_recycle_bin_footer(theme: FluentTheme, locale: Locale) -> gpui_kit::Div {
-    let recycle_label = format!("{} ↗", tr(locale, TextKey::RecycleBin));
     div()
         .w_full()
-        .p(px(8.0))
+        .px(px(10.0))
+        .py(px(8.0))
         .border_t_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.border_subtle))
         .child(
             div()
                 .id("sidebar-recycle-bin")
                 .w_full()
                 .px(px(8.0))
                 .py(px(6.0))
-                .rounded(px(4.0))
+                .rounded(px(7.0))
                 .cursor_pointer()
-                .text_xs()
-                .text_color(rgb(theme.text_primary))
-                .hover(|s| s.bg(rgb(theme.surface)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .hover(|s| s.bg(theme.hover_bg()))
                 .on_click(|_, _, _| {
                     if let Err(err) = open_system_recycle_bin() {
                         tracing::warn!(?err, "failed to open system Recycle Bin");
                     }
                 })
-                .child(recycle_label),
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(render_tinted_badge(
+                            AppIcon::Recycle,
+                            24.0,
+                            13.0,
+                            palette::RECYCLE,
+                            theme.dwm_dark,
+                        ))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(theme.text_secondary))
+                                .child(tr(locale, TextKey::RecycleBin)),
+                        ),
+                )
+                .child(render_icon(AppIcon::ExternalLink, 12.0, theme.text_muted)),
         )
 }
 
 fn section_header(title: &'static str, theme: FluentTheme) -> gpui_kit::Div {
     div()
-        .px(px(8.0))
-        .py(px(4.0))
+        .px(px(10.0))
+        .pt(px(2.0))
+        .pb(px(6.0))
         .text_xs()
         .font_semibold()
         .text_color(rgb(theme.text_muted))
         .child(title)
 }
 
-fn sidebar_item(
+fn sidebar_nav_item(
     id: (&'static str, usize),
+    icon: AppIcon,
+    icon_color: u32,
     label: impl Into<gpui_kit::SharedString>,
     is_active: bool,
     theme: FluentTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let mut el = div()
         .id(id)
+        .relative()
         .w_full()
-        .px(px(8.0))
-        .py(px(5.0))
-        .rounded(px(4.0))
+        .pl(px(10.0))
+        .pr(px(10.0))
+        .py(px(6.0))
+        .rounded(px(7.0))
         .cursor_pointer()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(10.0))
         .text_xs()
-        .text_color(rgb(theme.text_primary))
-        .truncate()
-        .hover(|s| s.bg(rgb(theme.surface)))
-        .child(label.into());
+        .text_color(rgb(if is_active {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        }))
+        .hover(|s| s.bg(theme.hover_bg()));
 
     if is_active {
         el = el
-            .bg(rgb(theme.surface))
+            .font_semibold()
+            .bg(theme.selection_bg())
             .border_1()
-            .border_color(rgb(theme.border));
+            .border_color(theme.selection_border())
+            .child(
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .top(px(8.0))
+                    .bottom(px(8.0))
+                    .w(px(3.0))
+                    .rounded(px(2.0))
+                    .bg(rgb(theme.accent)),
+            );
     }
-    el
+
+    el.child(render_tinted_badge(
+        icon,
+        24.0,
+        13.0,
+        icon_color,
+        theme.dwm_dark,
+    ))
+    .child(div().flex_1().truncate().child(label.into()))
 }

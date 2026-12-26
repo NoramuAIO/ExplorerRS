@@ -5,12 +5,14 @@ use std::path::{Component, PathBuf, Prefix};
 use compact_str::CompactString;
 use explorer_core::{Locale, RightDrawer, TextKey, ViewMode, tr};
 use explorer_fs::Location;
+use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     AnyElement, Entity, InteractiveElement, IntoElement, ParentElement, StatefulInteractiveElement,
     Styled, div, px, rgb,
 };
 
+use crate::icons::{AppIcon, location_icon_and_color, palette, render_icon};
 use crate::theme::FluentTheme;
 
 /// Single clickable segment inside the breadcrumb address bar.
@@ -307,20 +309,22 @@ fn render_nav_row(
     let on_begin_edit = std::rc::Rc::new(begin_address_edit);
     let on_toggle_scope = std::rc::Rc::new(toggle_search_scope);
 
+    let (loc_icon, loc_color) = location_icon_and_color(props.location);
+
     div()
-        .h(px(40.0))
+        .h(px(46.0))
         .w_full()
-        .px(px(8.0))
+        .px(px(12.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .bg(theme.bg_chrome())
+        .bg(theme.bg_toolbar())
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.border_subtle))
         .child(nav_icon_btn(
             "nav-back",
-            "←",
+            AppIcon::ArrowLeft,
             tr(locale, TextKey::Back),
             props.can_go_back,
             theme,
@@ -328,7 +332,7 @@ fn render_nav_row(
         ))
         .child(nav_icon_btn(
             "nav-forward",
-            "→",
+            AppIcon::ArrowRight,
             tr(locale, TextKey::Forward),
             props.can_go_forward,
             theme,
@@ -336,7 +340,7 @@ fn render_nav_row(
         ))
         .child(nav_icon_btn(
             "nav-up",
-            "↑",
+            AppIcon::ArrowUp,
             tr(locale, TextKey::Up),
             props.can_go_up,
             theme,
@@ -344,7 +348,7 @@ fn render_nav_row(
         ))
         .child(nav_icon_btn(
             "nav-refresh",
-            "↻",
+            AppIcon::Refresh,
             tr(locale, TextKey::Refresh),
             true,
             theme,
@@ -354,6 +358,8 @@ fn render_nav_row(
             props.address_editing,
             props.address_input,
             segments,
+            loc_icon,
+            loc_color,
             theme,
             &on_navigate,
             on_begin_edit,
@@ -366,18 +372,22 @@ fn render_nav_row(
         ))
         .child(
             div()
-                .w(px(200.0))
-                .h(px(28.0))
-                .px(px(8.0))
+                .w(px(230.0))
+                .h(px(32.0))
+                .px(px(10.0))
                 .flex()
+                .flex_row()
                 .items_center()
-                .rounded(px(4.0))
-                .bg(rgb(theme.surface))
+                .gap(px(7.0))
+                .rounded(px(8.0))
+                .bg(theme.bg_input())
                 .border_1()
                 .border_color(rgb(theme.border))
+                .child(render_icon(AppIcon::Search, 14.0, theme.text_muted))
                 .child(
                     div()
-                        .w_full()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .child(Input::new(props.search_input).appearance(false)),
                 ),
         )
@@ -396,44 +406,59 @@ fn render_search_scope_pill(
     on_toggle_scope: std::rc::Rc<ActionCallback>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let is_pinned = scope == SearchScope::PinnedFolders;
-    div()
+    let icon = if is_pinned {
+        AppIcon::Pin
+    } else {
+        AppIcon::Folder
+    };
+    let fg = if is_pinned {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    let mut pill = div()
         .id("search-scope-pill")
-        .h(px(28.0))
-        .px(px(8.0))
+        .h(px(32.0))
+        .px(px(10.0))
         .flex()
+        .flex_row()
         .items_center()
-        .rounded(px(4.0))
-        .bg(rgb(if is_pinned {
-            theme.accent
-        } else {
-            theme.surface
-        }))
+        .gap(px(6.0))
+        .rounded(px(8.0))
         .border_1()
-        .border_color(rgb(theme.border))
         .text_xs()
-        .text_color(rgb(if is_pinned {
-            0x00FF_FFFF
-        } else {
-            theme.text_primary
-        }))
+        .font_medium()
+        .text_color(rgb(fg))
         .cursor_pointer()
-        .hover(move |s| {
-            if is_pinned {
-                s
-            } else {
-                s.bg(rgb(theme.border))
-            }
-        })
         .on_click(move |_, window, cx| {
             on_toggle_scope(window, cx);
         })
-        .child(scope_label)
+        .child(render_icon(icon, 13.0, fg))
+        .child(scope_label);
+
+    if is_pinned {
+        pill = pill
+            .bg(theme.selection_bg())
+            .border_color(theme.selection_border());
+    } else {
+        pill = pill
+            .bg(theme.bg_input())
+            .border_color(rgb(theme.border))
+            .hover(|s| s.bg(theme.bg_card_hover()));
+    }
+    pill
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Address bar renders location icon, editable input, or clickable breadcrumbs"
+)]
 fn render_address_box(
     address_editing: bool,
     address_input: &Entity<InputState>,
     segments: Vec<BreadcrumbSegment>,
+    loc_icon: AppIcon,
+    loc_color: u32,
     theme: FluentTheme,
     on_navigate: &std::rc::Rc<NavigateCallback>,
     on_begin_edit: std::rc::Rc<ActionCallback>,
@@ -441,60 +466,74 @@ fn render_address_box(
     let address_box = div()
         .id("address-bar-container")
         .flex_1()
-        .h(px(28.0))
-        .px(px(8.0))
+        .h(px(32.0))
+        .px(px(10.0))
         .flex()
         .flex_row()
         .items_center()
         .gap(px(4.0))
-        .rounded(px(4.0))
-        .bg(rgb(theme.surface))
+        .rounded(px(8.0))
+        .bg(theme.bg_input())
         .border_1()
         .border_color(rgb(if address_editing {
             theme.accent
         } else {
             theme.border
         }))
-        .overflow_hidden();
+        .overflow_hidden()
+        .child(
+            div()
+                .mr(px(4.0))
+                .flex()
+                .items_center()
+                .child(render_icon(loc_icon, 15.0, loc_color)),
+        );
 
     if address_editing {
         address_box.child(
             div()
-                .w_full()
+                .flex_1()
+                .min_w(px(0.0))
                 .child(Input::new(address_input).appearance(false)),
         )
     } else {
+        let seg_count = segments.len();
         let mut row = address_box.on_click(move |_, window, cx| {
             on_begin_edit(window, cx);
         });
         for (idx, seg) in segments.into_iter().enumerate() {
             if idx > 0 {
-                row = row.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(theme.text_muted))
-                        .px(px(2.0))
-                        .child("›"),
-                );
+                row = row.child(div().flex().items_center().child(render_icon(
+                    AppIcon::ChevronRight,
+                    13.0,
+                    theme.text_muted,
+                )));
             }
+            let is_leaf = idx + 1 == seg_count;
             let target = seg.location;
             let nav_cb = std::rc::Rc::clone(on_navigate);
-            row = row.child(
-                div()
-                    .id(("breadcrumb-seg", idx))
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(3.0))
-                    .text_xs()
-                    .text_color(rgb(theme.text_primary))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.border)))
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        nav_cb(target.clone(), window, cx);
-                    })
-                    .child(seg.label),
-            );
+            let mut seg_pill = div()
+                .id(("breadcrumb-seg", idx))
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .text_xs()
+                .text_color(rgb(if is_leaf {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                }))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.bg_card_hover()))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    nav_cb(target.clone(), window, cx);
+                })
+                .child(seg.label);
+            if is_leaf {
+                seg_pill = seg_pill.font_medium();
+            }
+            row = row.child(seg_pill);
         }
         row
     }
@@ -522,16 +561,16 @@ fn render_command_row(
         props, new_folder, cut, copy, paste, rename, delete, cycle_sort, cycle_view,
     );
     div()
-        .h(px(36.0))
+        .h(px(44.0))
         .w_full()
-        .px(px(8.0))
+        .px(px(12.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .bg(theme.bg_chrome())
+        .bg(theme.bg_toolbar())
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.border_subtle))
         .child(actions)
         .child(render_drawer_toggles(
             props.right_drawer,
@@ -544,6 +583,7 @@ fn render_command_row(
 
 #[expect(
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     reason = "Command bar action group wires each toolbar button callback"
 )]
 fn render_command_actions(
@@ -559,24 +599,36 @@ fn render_command_actions(
 ) -> gpui_kit::Div {
     let theme = props.theme;
     let locale = props.locale;
-    let view_label = match props.view_mode {
-        ViewMode::Details => tr(locale, TextKey::ViewDetails),
-        ViewMode::List => tr(locale, TextKey::ViewList),
-        ViewMode::LargeIcons => tr(locale, TextKey::ViewLargeIcons),
+    let (view_icon, view_label) = match props.view_mode {
+        ViewMode::Details => (AppIcon::LayoutList, tr(locale, TextKey::ViewDetails)),
+        ViewMode::List => (AppIcon::List, tr(locale, TextKey::ViewList)),
+        ViewMode::LargeIcons => (AppIcon::LayoutGrid, tr(locale, TextKey::ViewLargeIcons)),
     };
 
-    let btn_new = cmd_btn(
-        "cmd-new",
-        tr(locale, TextKey::NewFolder),
-        true,
-        false,
-        theme,
-    )
-    .on_click(move |_, window, cx| new_folder(window, cx));
+    let btn_new = div()
+        .id("cmd-new")
+        .h(px(30.0))
+        .px(px(11.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(7.0))
+        .bg(theme.bg_card())
+        .border_1()
+        .border_color(rgb(theme.border))
+        .cursor_pointer()
+        .text_xs()
+        .font_medium()
+        .text_color(rgb(theme.text_primary))
+        .hover(|s| s.bg(theme.bg_card_hover()))
+        .on_click(move |_, window, cx| new_folder(window, cx))
+        .child(render_icon(AppIcon::FolderPlus, 15.0, palette::FOLDER))
+        .child(tr(locale, TextKey::NewFolder));
 
-    let mut btn_cut = cmd_btn(
+    let mut btn_cut = cmd_icon_btn(
         "cmd-cut",
-        tr(locale, TextKey::Cut),
+        AppIcon::Scissors,
         props.has_selection,
         false,
         theme,
@@ -585,20 +637,14 @@ fn render_command_actions(
         btn_cut = btn_cut.on_click(move |_, window, cx| cut(window, cx));
     }
 
-    let mut btn_copy = cmd_btn(
-        "cmd-copy",
-        tr(locale, TextKey::Copy),
-        props.has_selection,
-        false,
-        theme,
-    );
+    let mut btn_copy = cmd_icon_btn("cmd-copy", AppIcon::Copy, props.has_selection, false, theme);
     if props.has_selection {
         btn_copy = btn_copy.on_click(move |_, window, cx| copy(window, cx));
     }
 
-    let mut btn_paste = cmd_btn(
+    let mut btn_paste = cmd_icon_btn(
         "cmd-paste",
-        tr(locale, TextKey::Paste),
+        AppIcon::Clipboard,
         props.has_clipboard,
         false,
         theme,
@@ -607,9 +653,9 @@ fn render_command_actions(
         btn_paste = btn_paste.on_click(move |_, window, cx| paste(window, cx));
     }
 
-    let mut btn_rename = cmd_btn(
+    let mut btn_rename = cmd_icon_btn(
         "cmd-rename",
-        tr(locale, TextKey::Rename),
+        AppIcon::Pencil,
         props.has_selection,
         false,
         theme,
@@ -618,11 +664,11 @@ fn render_command_actions(
         btn_rename = btn_rename.on_click(move |_, window, cx| rename(window, cx));
     }
 
-    let mut btn_delete = cmd_btn(
+    let mut btn_delete = cmd_icon_btn(
         "cmd-delete",
-        tr(locale, TextKey::Delete),
+        AppIcon::Trash,
         props.has_selection,
-        false,
+        true,
         theme,
     );
     if props.has_selection {
@@ -635,30 +681,41 @@ fn render_command_actions(
         .items_center()
         .gap(px(4.0))
         .child(btn_new)
+        .child(cmd_divider(theme))
         .child(btn_cut)
         .child(btn_copy)
         .child(btn_paste)
         .child(btn_rename)
         .child(btn_delete)
+        .child(cmd_divider(theme))
         .child(
-            div()
-                .w(px(1.0))
-                .h(px(18.0))
-                .mx(px(4.0))
-                .bg(rgb(theme.border)),
+            cmd_btn(
+                "cmd-sort",
+                AppIcon::ArrowUpDown,
+                tr(locale, TextKey::Sort),
+                true,
+                false,
+                theme,
+            )
+            .on_click(move |_, window, cx| {
+                cycle_sort(window, cx);
+            }),
         )
         .child(
-            cmd_btn("cmd-sort", tr(locale, TextKey::Sort), true, false, theme).on_click(
+            cmd_btn("cmd-view", view_icon, view_label, true, false, theme).on_click(
                 move |_, window, cx| {
-                    cycle_sort(window, cx);
+                    cycle_view(window, cx);
                 },
             ),
         )
-        .child(
-            cmd_btn("cmd-view", view_label, true, false, theme).on_click(move |_, window, cx| {
-                cycle_view(window, cx);
-            }),
-        )
+}
+
+fn cmd_divider(theme: FluentTheme) -> gpui_kit::Div {
+    div()
+        .w(px(1.0))
+        .h(px(20.0))
+        .mx(px(6.0))
+        .bg(rgb(theme.border))
 }
 
 fn render_drawer_toggles(
@@ -670,31 +727,53 @@ fn render_drawer_toggles(
 ) -> gpui_kit::Div {
     let toggle_ai = std::rc::Rc::new(toggle_drawer);
     let toggle_preview = std::rc::Rc::clone(&toggle_ai);
-    let ai_label = format!("✨ {}", tr(locale, TextKey::AiOrganizer));
-    let settings_label = format!("⚙ {}", tr(locale, TextKey::Settings));
+    let ai_active = right_drawer == RightDrawer::AiOrganizer;
+    let preview_active = right_drawer == RightDrawer::Preview;
+
+    let ai_btn = div()
+        .id("cmd-ai-organizer")
+        .h(px(30.0))
+        .px(px(12.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(7.0))
+        .bg(theme.ai_pill_bg(ai_active))
+        .border_1()
+        .border_color(if ai_active {
+            rgb(theme.accent)
+        } else {
+            theme.selection_border()
+        })
+        .cursor_pointer()
+        .text_xs()
+        .font_semibold()
+        .text_color(rgb(if ai_active {
+            theme.text_primary
+        } else {
+            palette::AI
+        }))
+        .hover(|s| s.bg(theme.ai_pill_bg(true)))
+        .on_click(move |_, window, cx| {
+            toggle_ai(RightDrawer::AiOrganizer, window, cx);
+        })
+        .child(render_icon(AppIcon::Sparkles, 14.0, palette::AI))
+        .child(tr(locale, TextKey::AiOrganizer));
+
     div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
-        .child(
-            cmd_btn(
-                "cmd-ai-organizer",
-                &ai_label,
-                true,
-                right_drawer == RightDrawer::AiOrganizer,
-                theme,
-            )
-            .on_click(move |_, window, cx| {
-                toggle_ai(RightDrawer::AiOrganizer, window, cx);
-            }),
-        )
+        .gap(px(6.0))
+        .child(ai_btn)
         .child(
             cmd_btn(
                 "cmd-preview",
+                AppIcon::PanelRight,
                 tr(locale, TextKey::Preview),
                 true,
-                right_drawer == RightDrawer::Preview,
+                preview_active,
                 theme,
             )
             .on_click(move |_, window, cx| {
@@ -702,42 +781,87 @@ fn render_drawer_toggles(
             }),
         )
         .child(
-            cmd_btn("cmd-settings", &settings_label, true, false, theme).on_click(
-                move |_, window, cx| {
+            div()
+                .id("cmd-settings")
+                .w(px(30.0))
+                .h(px(30.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(7.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.hover_bg()))
+                .on_click(move |_, window, cx| {
                     open_settings(window, cx);
-                },
-            ),
+                })
+                .child(render_icon(AppIcon::Settings, 15.0, theme.text_secondary)),
         )
 }
 
 fn nav_icon_btn(
     id: &'static str,
-    glyph: &'static str,
+    icon: AppIcon,
     _label: &'static str,
     enabled: bool,
     theme: FluentTheme,
     on_click: impl Fn(&mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let icon_color = if enabled {
+        theme.text_primary
+    } else {
+        theme.border
+    };
     let base = div()
         .id(id)
-        .w(px(28.0))
-        .h(px(28.0))
+        .w(px(32.0))
+        .h(px(32.0))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.0))
-        .text_sm()
-        .text_color(rgb(if enabled {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        }))
-        .child(glyph);
+        .rounded(px(6.0))
+        .child(render_icon(icon, 15.0, icon_color));
 
     if enabled {
         base.cursor_pointer()
-            .hover(|s| s.bg(rgb(theme.surface)))
+            .hover(|s| s.bg(theme.hover_bg()))
             .on_click(move |_, window, cx| on_click(window, cx))
+    } else {
+        base
+    }
+}
+
+fn cmd_icon_btn(
+    id: &'static str,
+    icon: AppIcon,
+    enabled: bool,
+    danger: bool,
+    theme: FluentTheme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let icon_color = if !enabled {
+        theme.border
+    } else if danger {
+        theme.danger
+    } else {
+        theme.text_secondary
+    };
+    let base = div()
+        .id(id)
+        .w(px(32.0))
+        .h(px(30.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.0))
+        .child(render_icon(icon, 15.0, icon_color));
+
+    if enabled {
+        base.cursor_pointer().hover(move |s| {
+            if danger {
+                s.bg(theme.danger_hover_bg())
+            } else {
+                s.bg(theme.hover_bg())
+            }
+        })
     } else {
         base
     }
@@ -745,38 +869,44 @@ fn nav_icon_btn(
 
 fn cmd_btn(
     id: &'static str,
+    icon: AppIcon,
     label: &str,
     enabled: bool,
     active: bool,
     theme: FluentTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let label_owned = label.to_owned();
+    let fg = if active {
+        theme.accent
+    } else if enabled {
+        theme.text_primary
+    } else {
+        theme.text_muted
+    };
     let mut el = div()
         .id(id)
-        .h(px(26.0))
-        .px(px(8.0))
+        .h(px(30.0))
+        .px(px(10.0))
         .flex()
+        .flex_row()
         .items_center()
         .justify_center()
-        .rounded(px(4.0))
+        .gap(px(6.0))
+        .rounded(px(7.0))
         .text_xs()
-        .text_color(rgb(if active {
-            theme.accent
-        } else if enabled {
-            theme.text_primary
-        } else {
-            theme.text_muted
-        }))
+        .font_medium()
+        .text_color(rgb(fg))
+        .child(render_icon(icon, 14.0, fg))
         .child(label_owned);
 
     if active {
         el = el
-            .bg(rgb(theme.surface))
+            .bg(theme.selection_bg())
             .border_1()
-            .border_color(rgb(theme.accent));
+            .border_color(theme.selection_border());
     }
     if enabled {
-        el = el.cursor_pointer().hover(|s| s.bg(rgb(theme.surface)));
+        el = el.cursor_pointer().hover(|s| s.bg(theme.hover_bg()));
     }
     el
 }

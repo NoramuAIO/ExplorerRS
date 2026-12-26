@@ -32,10 +32,10 @@ use explorer_search::{SearchBackend, SearchCoordinator, SearchHit};
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    AnyElement, AnyWindowHandle, App, AppContext, Context, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ParentElement, Pixels, Point, Render, StatefulInteractiveElement, Styled,
-    Subscription, Task, TaskExt, WeakEntity, Window, WindowBackgroundAppearance, div, px, relative,
-    rgb,
+    AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    StatefulInteractiveElement, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
+    WindowBackgroundAppearance, WindowBounds, div, px, relative, rgb, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use uuid::Uuid;
@@ -55,6 +55,7 @@ use crate::file_list::{
     find_vscode_executable, open_in_terminal, open_in_vscode, render_context_menu_overlay,
     render_file_list, spawn_shell_menu_helper, validate_windows_filename,
 };
+use crate::icons::{AppIcon, palette, quick_access_icon_and_color, render_tinted_badge};
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::preview_drawer::{PreviewState, render_preview_drawer};
 use crate::settings_modal::{
@@ -62,7 +63,7 @@ use crate::settings_modal::{
     load_provider_profiles, read_provider_api_key, render_settings_modal,
     save_provider_profiles_atomic,
 };
-use crate::sidebar::{SidebarState, render_sidebar};
+use crate::sidebar::{SidebarState, quick_access_label, render_sidebar};
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
 use crate::titlebar::{
@@ -74,7 +75,7 @@ use crate::toolbar::{
     SearchScope, ToolbarCallbacks, ToolbarProps, location_display_string, parse_address_input,
     render_toolbar,
 };
-use crate::win32_chrome::apply_mica_alt_to_window;
+use crate::win32_chrome::{apply_mica_alt_to_window, query_private_working_set_bytes};
 
 /// Shared application-wide caches and background shell operation worker.
 #[derive(Clone)]
@@ -149,6 +150,12 @@ pub fn open_explorer_window(
     let active_theme = FluentTheme::for_preference(theme_pref);
     let mut options = gpui_kit::component::TitleBar::window_options();
     options.window_background = WindowBackgroundAppearance::MicaBackdrop;
+    options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(1280.0), px(820.0)),
+        cx,
+    )));
+    options.window_min_size = Some(size(px(860.0), px(540.0)));
 
     gpui_kit::open_window(options, cx, move |window, cx| {
         if let Err(err) = apply_mica_alt_to_window(window, active_theme.dwm_dark) {
@@ -319,6 +326,7 @@ pub struct ExplorerWindow {
     search_gen: Arc<AtomicU64>,
     search_results: SearchResultsBuffer,
     search_cancel: Option<Arc<AtomicBool>>,
+    ram_mb: Option<u32>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -504,6 +512,10 @@ impl ExplorerWindow {
             cx.focus_handle(),
         );
 
+        let initial_ram_mb = query_private_working_set_bytes()
+            .ok()
+            .and_then(|bytes| u32::try_from(bytes / (1024 * 1024)).ok());
+
         let interner = Arc::clone(&services.interner);
         let mut shell = Self {
             window_id,
@@ -545,9 +557,31 @@ impl ExplorerWindow {
             search_gen: Arc::new(AtomicU64::new(0)),
             search_results: SearchResultsBuffer::new(),
             search_cancel: None,
+            ram_mb: initial_ram_mb,
             focus_handle: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let mb = query_private_working_set_bytes()
+                    .ok()
+                    .and_then(|bytes| u32::try_from(bytes / (1024 * 1024)).ok());
+                let ok = this
+                    .update(cx, |view, cx| {
+                        if view.ram_mb != mb {
+                            view.ram_mb = mb;
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !ok {
+                    break;
+                }
+            }
+        })
+        .detach();
 
         window.focus(&shell.focus_handle, cx);
         shell.start_directory_load(window, cx);
@@ -784,6 +818,24 @@ impl ExplorerWindow {
     }
 
     fn cycle_view_mode(&mut self, cx: &mut Context<Self>) {
+        let next = {
+            let state = self.app_state.borrow();
+            let Some(tab) = state
+                .window(self.window_id)
+                .and_then(explorer_core::WindowState::active_tab)
+            else {
+                return;
+            };
+            match tab.view_mode {
+                ViewMode::Details => ViewMode::List,
+                ViewMode::List => ViewMode::LargeIcons,
+                ViewMode::LargeIcons => ViewMode::Details,
+            }
+        };
+        self.set_view_mode(next, cx);
+    }
+
+    fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
         {
             let mut state = self.app_state.borrow_mut();
             let Some(tab) = state
@@ -792,11 +844,10 @@ impl ExplorerWindow {
             else {
                 return;
             };
-            tab.view_mode = match tab.view_mode {
-                ViewMode::Details => ViewMode::List,
-                ViewMode::List => ViewMode::LargeIcons,
-                ViewMode::LargeIcons => ViewMode::Details,
-            };
+            if tab.view_mode == mode {
+                return;
+            }
+            tab.view_mode = mode;
         }
         cx.notify();
     }
@@ -2251,14 +2302,19 @@ impl Render for ExplorerWindow {
                 .supports_scope(path),
             Location::ThisPc | Location::ZipArchive { .. } => true,
         };
+        let e_status_view = entity.clone();
         let status_bar = render_status_bar(
             total_items,
             selected_count,
             self.is_loading || self.search_loading,
             view_mode,
             index_ready,
+            self.ram_mb,
             self.theme,
             self.locale,
+            move |mode, _, cx| {
+                e_status_view.update(cx, |this, cx| this.set_view_mode(mode, cx));
+            },
         );
 
         let mut root = div()
@@ -2477,7 +2533,11 @@ impl ExplorerWindow {
             },
         )
     }
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "Body layout wires sidebar, rounded content canvas, file list callbacks, and right drawer"
+    )]
     fn render_body(
         &self,
         entity: &Entity<Self>,
@@ -2570,6 +2630,20 @@ impl ExplorerWindow {
             )
         };
 
+        let content_canvas = div()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.0))
+            .rounded_tl(px(10.0))
+            .border_t_1()
+            .border_l_1()
+            .border_color(rgb(self.theme.border))
+            .bg(self.theme.bg_canvas())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(main_pane);
+
         let mut body = div()
             .flex_1()
             .w_full()
@@ -2577,7 +2651,7 @@ impl ExplorerWindow {
             .flex_row()
             .overflow_hidden()
             .child(sidebar)
-            .child(main_pane);
+            .child(content_canvas);
 
         match right_drawer {
             RightDrawer::Preview => {
@@ -2596,19 +2670,83 @@ impl ExplorerWindow {
         body
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Home / This PC dashboard renders Quick Access cards, Drive cards, and Network cards"
+    )]
     fn render_this_pc_view(&self, entity: &Entity<Self>) -> AnyElement {
         let theme = self.theme;
         let locale = self.locale;
-        let mut grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
 
+        // Section 1: Quick Access Folder Cards
+        let mut qa_grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
+        for (idx, (kind, path)) in self.sidebar.quick_access.iter().enumerate() {
+            let target = Location::Fs(path.clone());
+            let label = quick_access_label(*kind, locale);
+            let (icon, color) = quick_access_icon_and_color(*kind);
+            let path_caption = path.file_name().map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let e_nav = entity.clone();
+
+            qa_grid = qa_grid.child(
+                div()
+                    .id(("this-pc-qa-card", idx))
+                    .w(px(214.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_card())
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
+                    .on_click(move |_, window, cx| {
+                        e_nav.update(cx, |this, cx| {
+                            this.navigate_active_tab(target.clone(), window, cx);
+                        });
+                    })
+                    .child(render_tinted_badge(icon, 38.0, 19.0, color, theme.dwm_dark))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(rgb(theme.text_primary))
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .truncate()
+                                    .child(path_caption),
+                            ),
+                    ),
+            );
+        }
+
+        // Section 2: Devices & Drives Cards
+        let mut drives_grid = div().flex().flex_row().flex_wrap().gap(px(14.0));
         for (idx, drive) in self.sidebar.drives.iter().enumerate() {
             let target = Location::Fs(drive.root.clone());
             let root_str = drive.root.to_string_lossy();
-            let short_root = root_str.trim_end_matches('\\');
+            let short_root = root_str.trim_end_matches('\\').to_owned();
             let display_name = if drive.label.is_empty() {
-                format!("{} ({short_root})", tr(locale, TextKey::DriveLocal))
+                tr(locale, TextKey::DriveLocal).to_owned()
             } else {
-                format!("{} ({short_root})", drive.label)
+                drive.label.to_string()
             };
 
             #[allow(clippy::cast_precision_loss)]
@@ -2618,10 +2756,13 @@ impl ExplorerWindow {
             } else {
                 0.0
             };
-            let bar_color = if used_ratio > 0.90 {
-                0x00E8_1123
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let used_pct = (used_ratio * 100.0).round() as u32;
+            let is_low_space = used_ratio > 0.88;
+            let bar_color = if is_low_space {
+                palette::DRIVE_WARNING
             } else {
-                theme.accent
+                palette::DRIVE
             };
 
             let free_text = format_bytes(drive.free_bytes, locale);
@@ -2632,70 +2773,217 @@ impl ExplorerWindow {
             );
             let e_nav = entity.clone();
 
-            grid = grid.child(
+            drives_grid = drives_grid.child(
                 div()
                     .id(("this-pc-drive-card", idx))
-                    .w(px(240.0))
-                    .p(px(12.0))
-                    .rounded(px(8.0))
-                    .bg(theme.bg_chrome())
+                    .w(px(286.0))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_card())
                     .border_1()
-                    .border_color(rgb(theme.border))
+                    .border_color(rgb(theme.border_subtle))
                     .cursor_pointer()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .hover(|s| s.bg(theme.hover_bg()))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(14.0))
+                    .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
                     .on_click(move |_, window, cx| {
                         e_nav.update(cx, |this, cx| {
                             this.navigate_active_tab(target.clone(), window, cx);
                         });
                     })
+                    .child(render_tinted_badge(
+                        AppIcon::HardDrive,
+                        44.0,
+                        22.0,
+                        bar_color,
+                        theme.dwm_dark,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.0))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(rgb(theme.text_primary))
+                                                    .truncate()
+                                                    .child(display_name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(theme.bg_input())
+                                                    .border_1()
+                                                    .border_color(rgb(theme.border_subtle))
+                                                    .text_xs()
+                                                    .text_color(rgb(theme.text_secondary))
+                                                    .child(short_root),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(rgb(if is_low_space {
+                                                palette::DRIVE_WARNING
+                                            } else {
+                                                theme.text_muted
+                                            }))
+                                            .child(format!("{used_pct}%")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(6.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(theme.border))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(used_ratio))
+                                            .rounded(px(3.0))
+                                            .bg(rgb(bar_color)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .child(subtitle),
+                            ),
+                    ),
+            );
+        }
+
+        let mut page = div()
+            .id("this-pc-landing")
+            .flex_1()
+            .h_full()
+            .p(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(24.0))
+            .overflow_y_scroll();
+
+        if !self.sidebar.quick_access.is_empty() {
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
                     .child(
                         div()
                             .text_sm()
                             .font_semibold()
                             .text_color(rgb(theme.text_primary))
-                            .truncate()
-                            .child(display_name),
+                            .child(tr(locale, TextKey::QuickAccess)),
                     )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded(px(3.0))
-                            .bg(rgb(theme.border))
-                            .overflow_hidden()
-                            .child(div().h_full().w(relative(used_ratio)).bg(rgb(bar_color))),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(theme.text_muted))
-                            .child(subtitle),
-                    ),
+                    .child(qa_grid),
             );
         }
 
-        div()
-            .id("this-pc-landing")
-            .flex_1()
-            .h_full()
-            .p(px(20.0))
-            .bg(theme.surface_translucent())
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .overflow_y_scroll()
-            .child(
+        page = page.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .text_color(rgb(theme.text_primary))
+                        .child(tr(locale, TextKey::ThisPc)),
+                )
+                .child(drives_grid),
+        );
+
+        if !self.sidebar.pinned_unc_shares.is_empty() {
+            let mut unc_grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
+            for (idx, share) in self.sidebar.pinned_unc_shares.iter().enumerate() {
+                let target = Location::Fs(share.clone());
+                let label = share.to_string_lossy().into_owned();
+                let e_nav = entity.clone();
+                unc_grid = unc_grid.child(
+                    div()
+                        .id(("this-pc-unc-card", idx))
+                        .w(px(260.0))
+                        .p(px(12.0))
+                        .rounded(px(10.0))
+                        .bg(theme.bg_card())
+                        .border_1()
+                        .border_color(rgb(theme.border_subtle))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
+                        .on_click(move |_, window, cx| {
+                            e_nav.update(cx, |this, cx| {
+                                this.navigate_active_tab(target.clone(), window, cx);
+                            });
+                        })
+                        .child(render_tinted_badge(
+                            AppIcon::Network,
+                            38.0,
+                            18.0,
+                            palette::NETWORK,
+                            theme.dwm_dark,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(theme.text_primary))
+                                .truncate()
+                                .child(label),
+                        ),
+                );
+            }
+            page = page.child(
                 div()
-                    .text_sm()
-                    .font_semibold()
-                    .text_color(rgb(theme.text_primary))
-                    .child(tr(locale, TextKey::ThisPc)),
-            )
-            .child(grid)
-            .into_any_element()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme.text_primary))
+                            .child(tr(locale, TextKey::NetworkShares)),
+                    )
+                    .child(unc_grid),
+            );
+        }
+
+        page.into_any_element()
     }
 
     fn clear_search_state(&mut self) {

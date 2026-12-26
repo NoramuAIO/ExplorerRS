@@ -2,6 +2,7 @@
 
 mod ai_drawer;
 mod file_list;
+mod icons;
 mod ipc;
 mod preview_drawer;
 mod settings_modal;
@@ -30,6 +31,7 @@ use explorer_search::{DEFAULT_HOT_INDEX_MAX_BYTES, SearchCoordinator};
 use gpui_kit::{App, TaskExt};
 
 use crate::file_list::register_file_list_keybindings;
+use crate::icons::ExplorerAssets;
 use crate::ipc::{InstanceRole, IpcCommand, acquire_or_forward, default_pipe_name};
 use crate::shell::{SharedServices, WindowRegistry, open_explorer_window, spawn_ipc_listener};
 use crate::titlebar::register_keybindings;
@@ -115,7 +117,9 @@ fn main() -> Result<()> {
         DEFAULT_HOT_INDEX_MAX_BYTES,
     )?);
 
-    gpui_kit::application().run(move |cx: &mut App| {
+    gpui_kit::application()
+        .with_assets(ExplorerAssets)
+        .run(move |cx: &mut App| {
         gpui_kit::init(cx);
         register_keybindings(cx);
         register_file_list_keybindings(cx);

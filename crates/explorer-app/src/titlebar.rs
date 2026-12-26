@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use explorer_core::{Locale, TabId, TabState, TextKey, tr};
 use explorer_fs::Location;
+use gpui_kit::base::StyledExt;
 use gpui_kit::{
     AnyElement, App, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
     RenderImage, StatefulInteractiveElement, Styled, Window, WindowControlArea, actions, div, img,
@@ -12,6 +13,7 @@ use gpui_kit::{
 };
 use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
 
+use crate::icons::{AppIcon, location_icon_and_color, render_icon};
 use crate::theme::FluentTheme;
 
 actions!(
@@ -112,19 +114,19 @@ pub fn render_titlebar(
         .flex_row()
         .items_end()
         .gap(px(4.0))
-        .pl(px(8.0))
-        .pt(px(4.0));
+        .pl(px(14.0))
+        .pt(px(6.0));
 
     if let Some(logo) = app_logo_image() {
         tab_strip = tab_strip.child(
             div()
-                .h(px(28.0))
+                .h(px(32.0))
                 .mb(px(2.0))
-                .px(px(4.0))
+                .pr(px(8.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(img(logo).w(px(20.0)).h(px(20.0)).rounded(px(4.0))),
+                .child(img(logo).w(px(22.0)).h(px(22.0)).rounded(px(4.0))),
         );
     }
 
@@ -145,19 +147,18 @@ pub fn render_titlebar(
             .id("tab-new-btn")
             .w(px(28.0))
             .h(px(28.0))
-            .mb(px(2.0))
+            .mb(px(4.0))
+            .ml(px(2.0))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(4.0))
+            .rounded(px(6.0))
             .cursor_pointer()
-            .text_sm()
-            .text_color(rgb(theme.text_primary))
-            .hover(|s| s.bg(rgb(theme.surface)))
+            .hover(|s| s.bg(theme.hover_bg()))
             .on_click(move |_, window, cx| {
                 on_new(window, cx);
             })
-            .child("+"),
+            .child(render_icon(AppIcon::Plus, 14.0, theme.text_secondary)),
     );
 
     let drag_region = div()
@@ -172,14 +173,14 @@ pub fn render_titlebar(
         });
 
     div()
-        .h(px(38.0))
+        .h(px(42.0))
         .w_full()
         .flex()
         .flex_row()
         .items_center()
         .bg(theme.bg_chrome())
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.border_subtle))
         .child(tab_strip)
         .child(drag_region)
         .child(render_window_controls(window.is_maximized(), theme))
@@ -218,20 +219,21 @@ fn render_tab_pill(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let tab_id = tab.id();
     let title = tab_title(tab.location(), locale);
+    let (tab_icon, tab_icon_color) = location_icon_and_color(tab.location());
     let _close_label = tr(locale, TextKey::CloseTab);
 
     let mut pill = div()
         .id(("tab-pill", tab_id.0))
-        .h(px(30.0))
-        .min_w(px(110.0))
-        .max_w(px(210.0))
+        .h(px(34.0))
+        .min_w(px(140.0))
+        .max_w(px(230.0))
         .px(px(10.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(6.0))
-        .rounded_t(px(6.0))
+        .gap(px(8.0))
+        .rounded_t(px(8.0))
         .cursor_pointer()
         .text_xs()
         .text_color(rgb(if is_active {
@@ -245,26 +247,45 @@ fn render_tab_pill(
 
     if is_active {
         pill = pill
-            .bg(rgb(theme.surface))
+            .font_medium()
+            .bg(theme.bg_toolbar())
             .border_1()
             .border_b_0()
             .border_color(rgb(theme.border));
     } else {
-        pill = pill.hover(|s| s.bg(rgb(theme.surface)));
+        pill = pill.hover(|s| s.bg(theme.hover_bg()));
     }
 
-    pill.child(div().flex_1().truncate().child(title)).child(
+    pill.child(
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .child(render_icon(
+                tab_icon,
+                14.0,
+                if is_active {
+                    tab_icon_color
+                } else {
+                    theme.text_muted
+                },
+            ))
+            .child(div().flex_1().truncate().child(title)),
+    )
+    .child(
         div()
             .id(("tab-close", tab_id.0))
-            .w(px(18.0))
-            .h(px(18.0))
+            .w(px(20.0))
+            .h(px(20.0))
+            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(3.0))
-            .text_xs()
-            .text_color(rgb(theme.text_muted))
-            .hover(|s| s.bg(rgb(theme.border)).text_color(rgb(theme.text_primary)))
+            .rounded(px(5.0))
+            .hover(|s| s.bg(theme.bg_card_hover()))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -273,7 +294,7 @@ fn render_tab_pill(
                 cx.stop_propagation();
                 on_close(tab_id, window, cx);
             })
-            .child("×"),
+            .child(render_icon(AppIcon::Close, 11.0, theme.text_muted)),
     )
 }
 
@@ -285,21 +306,25 @@ fn render_window_controls(is_maximized: bool, theme: FluentTheme) -> gpui_kit::D
         .items_center()
         .child(win_control_btn(
             "win-min",
-            "─",
+            AppIcon::Minimize,
             WindowControlArea::Min,
             false,
             theme,
         ))
         .child(win_control_btn(
             "win-max",
-            if is_maximized { "❐" } else { "□" },
+            if is_maximized {
+                AppIcon::Restore
+            } else {
+                AppIcon::Maximize
+            },
             WindowControlArea::Max,
             false,
             theme,
         ))
         .child(win_control_btn(
             "win-close",
-            "✕",
+            AppIcon::Close,
             WindowControlArea::Close,
             true,
             theme,
@@ -308,7 +333,7 @@ fn render_window_controls(is_maximized: bool, theme: FluentTheme) -> gpui_kit::D
 
 fn win_control_btn(
     id: &'static str,
-    glyph: &'static str,
+    icon: AppIcon,
     area: WindowControlArea,
     is_close: bool,
     theme: FluentTheme,
@@ -320,15 +345,13 @@ fn win_control_btn(
         .flex()
         .items_center()
         .justify_center()
-        .text_xs()
-        .text_color(rgb(theme.text_primary))
         .window_control_area(area)
         .hover(move |s| {
             if is_close {
-                s.bg(rgb(0x00C4_2B1C)).text_color(rgb(0x00FF_FFFF))
+                s.bg(rgb(0x00C4_2B1C))
             } else {
-                s.bg(rgb(theme.surface))
+                s.bg(theme.hover_bg())
             }
         })
-        .child(glyph)
+        .child(render_icon(icon, 13.0, theme.text_secondary))
 }

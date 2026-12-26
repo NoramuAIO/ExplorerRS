@@ -28,6 +28,7 @@ use image::{Frame, ImageBuffer, Rgba};
 use lru::LruCache;
 use serde::Serialize;
 
+use crate::icons::{AppIcon, palette, render_icon, render_tinted_badge};
 use crate::theme::FluentTheme;
 
 const DETAILS_ROW_HEIGHT: f32 = 28.0;
@@ -617,7 +618,7 @@ pub fn render_file_list(
         .flex()
         .flex_col()
         .overflow_hidden()
-        .bg(props.theme.surface_translucent())
+        .bg(props.theme.bg_canvas())
         .key_context("FileList")
         .track_focus(&state.focus_handle)
         .on_mouse_down(
@@ -660,11 +661,23 @@ pub fn render_file_list(
                     .flex_1()
                     .size_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .text_sm()
-                    .text_color(rgb(props.theme.text_muted))
-                    .child(tr(props.locale, TextKey::SearchNoResults)),
+                    .gap(px(12.0))
+                    .child(render_tinted_badge(
+                        AppIcon::Search,
+                        48.0,
+                        22.0,
+                        props.theme.accent,
+                        props.theme.dwm_dark,
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(rgb(props.theme.text_muted))
+                            .child(tr(props.locale, TextKey::SearchNoResults)),
+                    ),
             );
         } else {
             container = container
@@ -679,22 +692,46 @@ pub fn render_file_list(
                 .size_full()
                 .px(px(24.0))
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_sm()
-                .text_color(rgb(0x00E8_5D5D))
-                .child(err.to_owned())
+                .gap(px(10.0))
+                .child(render_tinted_badge(
+                    AppIcon::Info,
+                    44.0,
+                    20.0,
+                    props.theme.danger,
+                    props.theme.dwm_dark,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(props.theme.danger))
+                        .child(err.to_owned()),
+                )
         } else {
             div()
                 .id("file-list-empty")
                 .flex_1()
                 .size_full()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_sm()
-                .text_color(rgb(props.theme.text_muted))
-                .child(tr(props.locale, TextKey::EmptyFolder))
+                .gap(px(12.0))
+                .child(render_tinted_badge(
+                    AppIcon::Folder,
+                    48.0,
+                    22.0,
+                    palette::FOLDER,
+                    props.theme.dwm_dark,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(props.theme.text_muted))
+                        .child(tr(props.locale, TextKey::EmptyFolder)),
+                )
         };
         container = container.child(empty_or_err);
     } else {
@@ -912,18 +949,10 @@ fn render_row_item(
             .h(px(16.0))
             .flex_shrink_0()
             .into_any_element()
+    } else if entry.flags.is_dir() {
+        render_icon(AppIcon::Folder, 15.0, palette::FOLDER).into_any_element()
     } else {
-        div()
-            .w(px(16.0))
-            .h(px(16.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_xs()
-            .text_color(rgb(theme.text_muted))
-            .child(if entry.flags.is_dir() { "📁" } else { "📄" })
-            .into_any_element()
+        render_icon(AppIcon::File, 15.0, theme.text_muted).into_any_element()
     };
 
     let name_el = if is_renaming {
@@ -966,16 +995,17 @@ fn render_row_item(
         .id(("file-row", idx))
         .h(px(row_height))
         .w_full()
-        .px(px(12.0))
+        .px(px(14.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(8.0))
+        .gap(px(10.0))
+        .rounded(px(6.0))
         .cursor_pointer()
         .bg(if is_selected {
             theme.selection_bg()
         } else {
-            theme.surface_translucent()
+            theme.bg_canvas()
         })
         .hover(|s| {
             if is_selected {
@@ -984,6 +1014,9 @@ fn render_row_item(
                 s.bg(theme.hover_bg())
             }
         });
+    if is_selected {
+        row = row.border_1().border_color(theme.selection_border());
+    }
 
     if !is_renaming {
         row = row
@@ -1021,6 +1054,9 @@ fn render_row_item(
     }
 
     row = row.child(icon_el).child(name_el);
+    if entry.flags.is_cloud_placeholder() {
+        row = row.child(render_icon(AppIcon::Cloud, 13.0, palette::THIS_PC));
+    }
 
     if !compact_list {
         let modified_text = format_modified_ns(entry.modified_ns);
@@ -1247,9 +1283,11 @@ fn render_search_hit_row(
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_xs()
-                .text_color(rgb(theme.text_muted))
-                .child(if hit.flags.is_dir() { "📁" } else { "📄" }),
+                .child(if hit.flags.is_dir() {
+                    render_icon(AppIcon::Folder, 15.0, palette::FOLDER)
+                } else {
+                    render_icon(AppIcon::File, 15.0, theme.text_muted)
+                }),
         )
         .child(
             div()
@@ -1405,17 +1443,13 @@ fn render_grid_tile(
         img(ImageSource::Render(render_img))
             .w(px(64.0))
             .h(px(64.0))
+            .rounded(px(6.0))
+            .into_any_element()
+    } else if entry.flags.is_dir() {
+        render_tinted_badge(AppIcon::Folder, 60.0, 28.0, palette::FOLDER, theme.dwm_dark)
             .into_any_element()
     } else {
-        div()
-            .w(px(64.0))
-            .h(px(64.0))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_lg()
-            .text_color(rgb(theme.text_muted))
-            .child(if entry.flags.is_dir() { "📁" } else { "📄" })
+        render_tinted_badge(AppIcon::File, 60.0, 26.0, theme.accent, theme.dwm_dark)
             .into_any_element()
     };
 
@@ -1449,20 +1483,20 @@ fn render_grid_tile(
 
     let mut tile = div()
         .id(("file-tile", idx))
-        .w(px(116.0))
-        .h(px(112.0))
-        .p(px(6.0))
+        .w(px(118.0))
+        .h(px(114.0))
+        .p(px(8.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_start()
         .gap(px(6.0))
-        .rounded(px(6.0))
+        .rounded(px(10.0))
         .cursor_pointer()
         .bg(if is_selected {
             theme.selection_bg()
         } else {
-            theme.surface_translucent()
+            theme.bg_canvas()
         })
         .hover(|s| {
             if is_selected {
@@ -1471,6 +1505,9 @@ fn render_grid_tile(
                 s.bg(theme.hover_bg())
             }
         });
+    if is_selected {
+        tile = tile.border_1().border_color(theme.selection_border());
+    }
 
     if !is_renaming {
         tile = tile
@@ -1532,26 +1569,47 @@ pub fn render_context_menu_overlay(
     let on_dismiss = Rc::new(on_dismiss);
     let on_dismiss_bg = Rc::clone(&on_dismiss);
 
-    let item = |id: &'static str, key: TextKey, action: ContextMenuAction, enabled: bool| {
+    let item = |id: &'static str,
+                icon: AppIcon,
+                icon_color: u32,
+                key: TextKey,
+                action: ContextMenuAction,
+                enabled: bool,
+                danger: bool| {
         let on_act = Rc::clone(&on_action);
+        let fg = if !enabled {
+            theme.text_muted
+        } else if danger {
+            theme.danger
+        } else {
+            theme.text_primary
+        };
+        let ic = if enabled { icon_color } else { theme.border };
         let mut row = div()
             .id(id)
             .w_full()
-            .px(px(12.0))
+            .px(px(10.0))
             .py(px(6.0))
-            .rounded(px(4.0))
+            .rounded(px(6.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(9.0))
             .text_xs()
-            .text_color(rgb(if enabled {
-                theme.text_primary
-            } else {
-                theme.text_muted
-            }))
+            .text_color(rgb(fg))
+            .child(render_icon(icon, 14.0, ic))
             .child(tr(locale, key));
 
         if enabled {
             row = row
                 .cursor_pointer()
-                .hover(|s| s.bg(theme.selection_bg()))
+                .hover(move |s| {
+                    if danger {
+                        s.bg(theme.danger_hover_bg())
+                    } else {
+                        s.bg(theme.hover_bg())
+                    }
+                })
                 .on_click(move |_, window, cx| {
                     on_act(action, window, cx);
                 });
@@ -1564,97 +1622,145 @@ pub fn render_context_menu_overlay(
         .absolute()
         .left(menu.position.x)
         .top(menu.position.y)
-        .w(px(230.0))
-        .p(px(4.0))
+        .w(px(244.0))
+        .p(px(5.0))
         .flex()
         .flex_col()
         .gap(px(2.0))
-        .rounded(px(8.0))
-        .bg(rgb(theme.background))
+        .rounded(px(10.0))
+        .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
         .shadow_lg()
         .child(item(
             "ctx-open",
+            AppIcon::FolderOpen,
+            palette::FOLDER,
             TextKey::Open,
             ContextMenuAction::Open,
             has_selection,
+            false,
         ));
     if search_active && menu.target_index.is_some() {
         panel = panel.child(item(
             "ctx-open-location",
+            AppIcon::ExternalLink,
+            theme.accent,
             TextKey::OpenFileLocation,
             ContextMenuAction::OpenFileLocation,
             has_selection,
+            false,
         ));
     }
     panel = panel
         .child(item(
             "ctx-cut",
+            AppIcon::Scissors,
+            theme.text_secondary,
             TextKey::Cut,
             ContextMenuAction::Cut,
             has_selection,
+            false,
         ))
         .child(item(
             "ctx-copy",
+            AppIcon::Copy,
+            theme.text_secondary,
             TextKey::Copy,
             ContextMenuAction::Copy,
             has_selection,
+            false,
         ))
         .child(item(
             "ctx-paste",
+            AppIcon::Clipboard,
+            theme.text_secondary,
             TextKey::Paste,
             ContextMenuAction::Paste,
             has_clipboard,
+            false,
         ))
         .child(item(
             "ctx-rename",
+            AppIcon::Pencil,
+            theme.text_secondary,
             TextKey::Rename,
             ContextMenuAction::Rename,
             has_selection && !search_active,
+            false,
         ))
         .child(item(
             "ctx-delete",
+            AppIcon::Trash,
+            theme.danger,
             TextKey::Delete,
             ContextMenuAction::Delete,
             has_selection,
+            true,
         ))
-        .child(div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(theme.border)))
+        .child(
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(3.0))
+                .bg(rgb(theme.border_subtle)),
+        )
         .child(item(
             "ctx-term",
+            AppIcon::Terminal,
+            theme.text_secondary,
             TextKey::OpenInTerminal,
             ContextMenuAction::OpenInTerminal,
             true,
+            false,
         ));
 
     if has_vscode {
         panel = panel.child(item(
             "ctx-vscode",
+            AppIcon::Code,
+            palette::THIS_PC,
             TextKey::OpenInVsCode,
             ContextMenuAction::OpenInVsCode,
             true,
+            false,
         ));
     }
 
     panel = panel
         .child(item(
             "ctx-ai",
+            AppIcon::Sparkles,
+            palette::AI,
             TextKey::AiOrganizeWithAi,
             ContextMenuAction::AiOrganize,
             true,
+            false,
         ))
-        .child(div().h(px(1.0)).w_full().my(px(2.0)).bg(rgb(theme.border)))
+        .child(
+            div()
+                .h(px(1.0))
+                .w_full()
+                .my(px(3.0))
+                .bg(rgb(theme.border_subtle)),
+        )
         .child(item(
             "ctx-props",
+            AppIcon::Info,
+            theme.text_secondary,
             TextKey::Properties,
             ContextMenuAction::Properties,
             has_selection,
+            false,
         ))
         .child(item(
             "ctx-win-menu",
+            AppIcon::Layers,
+            theme.text_secondary,
             TextKey::WindowsShellMenu,
             ContextMenuAction::WindowsShellMenu,
             has_selection,
+            false,
         ));
 
     deferred(

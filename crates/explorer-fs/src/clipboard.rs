@@ -17,11 +17,16 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
-use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE};
+use windows::Win32::System::Ole::{
+    CF_HDROP, DROPEFFECT_COPY, DROPEFFECT_MOVE, OleGetClipboard, OleInitialize, OleUninitialize,
+};
 use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
 use windows::core::{BOOL, w};
 
 use crate::FsError;
+use crate::drag_drop::{
+    extract_hdrop_paths, extract_virtual_files_from_data_object, file_group_descriptor_w_format,
+};
 
 /// File transfer mode recorded in the Windows Shell `Preferred DropEffect` clipboard format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,18 +165,24 @@ pub fn clipboard_sequence_number() -> u32 {
     }
 }
 
-/// Returns `true` if the Windows system clipboard currently contains file paths (`CF_HDROP`).
+/// Returns `true` if the Windows system clipboard currently contains real files (`CF_HDROP`) or
+/// virtual archive/shell files (`FileGroupDescriptorW`, e.g., from 7-Zip, `WinRAR`, Windows Explorer
+/// `.zip`, or Outlook).
 ///
 /// This is a lock-free Win32 check suitable for UI enablement checks (Paste button / menu).
 #[must_use]
 pub fn has_clipboard_files() -> bool {
     #[expect(
         unsafe_code,
-        reason = "Lock-free check for CF_HDROP availability on Windows system clipboard"
+        reason = "Lock-free check for CF_HDROP or FileGroupDescriptorW on Windows system clipboard"
     )]
     // SAFETY: `IsClipboardFormatAvailable` does not lock or modify the clipboard.
     unsafe {
-        IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_ok()
+        if IsClipboardFormatAvailable(u32::from(CF_HDROP.0)).is_ok() {
+            return true;
+        }
+        let fgd = u32::from(file_group_descriptor_w_format());
+        fgd != 0 && IsClipboardFormatAvailable(fgd).is_ok()
     }
 }
 
@@ -246,8 +257,10 @@ pub fn write_clipboard_files(
     Ok(clipboard_sequence_number())
 }
 
-/// Reads file paths (`CF_HDROP`) and the cut/copy transfer mode (`Preferred DropEffect`) from the
-/// Windows system clipboard.
+/// Reads file paths (`CF_HDROP`) or virtual shell/archive files (`FileGroupDescriptorW` +
+/// `FileContents` via `OleGetClipboard` — used by 7-Zip, `WinRAR`, Windows Explorer `.zip`, and
+/// Outlook) along with the cut/copy transfer mode (`Preferred DropEffect`) from the Windows system
+/// clipboard.
 ///
 /// Returns `None` if the clipboard does not currently contain files or cannot be opened.
 #[must_use]
@@ -256,14 +269,40 @@ pub fn read_clipboard_files(owner_hwnd: Option<isize>) -> Option<SystemClipboard
         return None;
     }
 
-    let _clip = ClipboardGuard::open(owner_hwnd).ok()?;
+    let mut fallback_op = SystemClipboardOp::Copy;
     let sequence = clipboard_sequence_number();
 
+    if let Ok(_clip) = ClipboardGuard::open(owner_hwnd) {
+        let open_seq = clipboard_sequence_number();
+        fallback_op = read_preferred_drop_effect_open().unwrap_or(SystemClipboardOp::Copy);
+        if let Some(paths) = read_open_hdrop_paths() {
+            return Some(SystemClipboardFiles {
+                op: fallback_op,
+                paths,
+                sequence: open_seq,
+            });
+        }
+    }
+
+    // Virtual files (`FileGroupDescriptorW` + `FileContents` from 7-Zip / WinRAR / Windows `.zip`)
+    // or COM-backed delayed `CF_HDROP` via `OleGetClipboard`.
+    let ole_paths = read_ole_clipboard_files();
+    if ole_paths.is_empty() {
+        return None;
+    }
+    Some(SystemClipboardFiles {
+        op: fallback_op,
+        paths: ole_paths,
+        sequence,
+    })
+}
+
+fn read_open_hdrop_paths() -> Option<Vec<PathBuf>> {
     #[expect(
         unsafe_code,
         reason = "Reading CF_HDROP handle from open Windows system clipboard"
     )]
-    // SAFETY: Clipboard is open via `_clip`; handle remains valid until `_clip` drops.
+    // SAFETY: Clipboard is open by caller; handle remains valid until `CloseClipboard`.
     let handle = unsafe { GetClipboardData(u32::from(CF_HDROP.0)) }.ok()?;
     if handle.0.is_null() {
         return None;
@@ -274,7 +313,7 @@ pub fn read_clipboard_files(owner_hwnd: Option<isize>) -> Option<SystemClipboard
         unsafe_code,
         reason = "Querying file count from CF_HDROP via DragQueryFileW"
     )]
-    // SAFETY: `hdrop` is owned by the open clipboard and valid while `_clip` is alive.
+    // SAFETY: `hdrop` is owned by the open clipboard.
     let count = unsafe { DragQueryFileW(hdrop, u32::MAX, None) };
     if count == 0 {
         return None;
@@ -286,7 +325,7 @@ pub fn read_clipboard_files(owner_hwnd: Option<isize>) -> Option<SystemClipboard
             unsafe_code,
             reason = "Querying UTF-16 path length from CF_HDROP via DragQueryFileW"
         )]
-        // SAFETY: `idx < count` and `hdrop` is valid while `_clip` is alive.
+        // SAFETY: `idx < count` and `hdrop` is valid while clipboard is open.
         let chars = unsafe { DragQueryFileW(hdrop, idx, None) };
         if chars == 0 {
             continue;
@@ -303,17 +342,45 @@ pub fn read_clipboard_files(owner_hwnd: Option<isize>) -> Option<SystemClipboard
             paths.push(PathBuf::from(os));
         }
     }
+    if paths.is_empty() { None } else { Some(paths) }
+}
 
-    if paths.is_empty() {
-        return None;
+fn read_ole_clipboard_files() -> Vec<PathBuf> {
+    struct OleGuard(bool);
+    impl Drop for OleGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                #[expect(unsafe_code, reason = "Balancing OleInitialize for OleGetClipboard")]
+                // SAFETY: `OleInitialize` succeeded on this thread.
+                unsafe {
+                    OleUninitialize();
+                }
+            }
+        }
     }
 
-    let op = read_preferred_drop_effect_open().unwrap_or(SystemClipboardOp::Copy);
-    Some(SystemClipboardFiles {
-        op,
-        paths,
-        sequence,
-    })
+    #[expect(
+        unsafe_code,
+        reason = "Initializing OLE on current STA thread for OleGetClipboard"
+    )]
+    // SAFETY: `OleInitialize(None)` is safe on any STA thread.
+    let ole_ok = unsafe { OleInitialize(None) }.is_ok();
+    let _guard = OleGuard(ole_ok);
+
+    #[expect(
+        unsafe_code,
+        reason = "Retrieving COM IDataObject from Windows clipboard via OleGetClipboard"
+    )]
+    // SAFETY: OLE/COM is active on this thread.
+    let Ok(data_obj) = (unsafe { OleGetClipboard() }) else {
+        return Vec::new();
+    };
+
+    let hdrop = extract_hdrop_paths(&data_obj);
+    if !hdrop.is_empty() {
+        return hdrop;
+    }
+    extract_virtual_files_from_data_object(&data_obj)
 }
 
 /// Empties the Windows system clipboard if its sequence number still matches `expected_sequence`
@@ -466,10 +533,11 @@ fn encode_dropfiles_utf16(paths: &[PathBuf]) -> Result<Vec<u8>, FsError> {
     Ok(bytes)
 }
 
-/// Strips extended-length Win32 prefixes (`\\?\` and `\\?\UNC\`) so external apps (Windows
-/// Explorer, Desktop, Discord, browsers, editors) receive standard Win32 paths in `CF_HDROP`.
+/// Strips extended-length Win32 prefixes (`\\?\` and `\\?\UNC\`) and normalizes `/` to `\` so
+/// external apps (Windows Explorer, Desktop, Discord, 7-Zip, `WinRAR`) receive standard Win32 paths
+/// in `CF_HDROP`.
 fn strip_extended_win32_prefix(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
+    let raw = path.to_string_lossy().replace('/', "\\");
     if let Some(rest) = raw
         .strip_prefix(r"\\?\UNC\")
         .or_else(|| raw.strip_prefix(r"\\?\unc\"))
@@ -479,7 +547,7 @@ fn strip_extended_win32_prefix(path: &Path) -> PathBuf {
     if let Some(rest) = raw.strip_prefix(r"\\?\") {
         return PathBuf::from(rest);
     }
-    path.to_path_buf()
+    PathBuf::from(raw)
 }
 
 fn hwnd_from_isize(raw: isize) -> HWND {

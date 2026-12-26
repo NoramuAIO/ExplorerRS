@@ -20,7 +20,7 @@ pub mod wsl;
 
 pub use archive::{
     extract_archive_all, extract_archive_entry_to_temp, extract_zip_entries,
-    is_supported_archive_ext, list_archive_dir, list_zip_dir,
+    is_supported_archive_ext, list_archive_dir, list_zip_dir, stage_archive_entries_for_transfer,
 };
 pub use clipboard::{
     SystemClipboardFiles, SystemClipboardOp, clear_clipboard_if_sequence,
@@ -30,7 +30,9 @@ pub use credentials::{
     CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
 };
 pub use default_explorer::{
-    is_default_file_explorer, restore_windows_default_explorer, set_as_default_file_explorer,
+    is_default_file_explorer, open_windows_default_apps_settings,
+    register_app_in_windows_default_apps, restore_windows_default_explorer,
+    set_as_default_file_explorer,
 };
 pub use drag_drop::{DropEffect, DropSink, DropTargetRegistration, OleDragDropBridge};
 pub use error::FsError;

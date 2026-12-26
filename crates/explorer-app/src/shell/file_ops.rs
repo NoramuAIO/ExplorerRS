@@ -23,7 +23,8 @@ use explorer_fs::{
     is_filesystem_parsing_name, is_supported_archive_ext, open_folder_as_admin,
     open_path_default_async, open_properties_dialog_async, open_shell_target_async,
     pin_to_windows_quick_access, read_clipboard_files, resolve_shortcut_target,
-    set_file_read_only_hidden, unpin_from_windows_quick_access, write_clipboard_files,
+    set_file_read_only_hidden, stage_archive_entries_for_transfer, unpin_from_windows_quick_access,
+    write_clipboard_files,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -39,7 +40,7 @@ use crate::access_denied_modal::{
     AccessDeniedContext, AccessDeniedModalState, render_access_denied_modal,
 };
 use crate::file_list::{
-    ContextMenuAction, ContextMenuState, ShellMenuRequestPayload, UndoAction,
+    ContextMenuAction, ContextMenuState, DraggedEntries, ShellMenuRequestPayload, UndoAction,
     filename_stem_selection_range, open_in_terminal, open_in_vscode, rgba_to_render_image,
     run_shell_menu_helper, validate_windows_filename,
 };
@@ -84,6 +85,38 @@ impl ExplorerWindow {
         sel.into_iter()
             .filter_map(|idx| entries.get(idx).map(|e| dir.join(e.name.as_str())))
             .collect()
+    }
+
+    pub(super) fn selected_archive_entries(&self) -> Option<(PathBuf, Vec<String>)> {
+        let pane_idx = self.active_pane;
+        if self.search_active {
+            return None;
+        }
+        let Location::ZipArchive {
+            archive_path,
+            inner_dir,
+        } = self.pane_location(pane_idx)?
+        else {
+            return None;
+        };
+        let sel = self.pane_selection(pane_idx);
+        let entries = self.pane_entries(pane_idx);
+        let inner_paths: Vec<String> = sel
+            .into_iter()
+            .filter_map(|idx| entries.get(idx))
+            .map(|e| {
+                if inner_dir.is_empty() {
+                    e.name.to_string()
+                } else {
+                    format!("{inner_dir}/{}", e.name)
+                }
+            })
+            .collect();
+        if inner_paths.is_empty() {
+            None
+        } else {
+            Some((archive_path, inner_paths))
+        }
     }
 
     /// Synchronizes our lightweight cached clipboard state with the Windows system clipboard
@@ -747,6 +780,65 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some((archive_path, inner_paths)) = self.selected_archive_entries() {
+            if op != ClipboardOp::Copy {
+                return;
+            }
+            let hwnd = window_hwnd(window);
+            let total = inner_paths.len();
+            let done = Arc::new(AtomicUsize::new(0));
+            self.busy_op = Some(BusyOperationState {
+                label_key: TextKey::ExtractingProgress,
+                done: Arc::clone(&done),
+                total,
+            });
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let staged = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let res = stage_archive_entries_for_transfer(&archive_path, &inner_paths);
+                        done.store(total, Ordering::Relaxed);
+                        res
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.busy_op = None;
+                    match staged {
+                        Ok(paths) if !paths.is_empty() => {
+                            match write_clipboard_files(&paths, SystemClipboardOp::Copy, hwnd) {
+                                Ok(seq) => {
+                                    view.clipboard_owned_seq = Some(seq);
+                                    view.cached_clipboard_seq = seq;
+                                    view.cached_has_clipboard_files = true;
+                                    view.cached_external_cut_paths.clear();
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        ?err,
+                                        "failed to publish staged archive entries to Windows clipboard"
+                                    );
+                                }
+                            }
+                            view.app_state
+                                .borrow_mut()
+                                .set_clipboard(Some(ClipboardIntent {
+                                    op: ClipboardOp::Copy,
+                                    paths,
+                                }));
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            tracing::warn!(?err, "failed to extract archive entries for copy");
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -780,6 +872,15 @@ impl ExplorerWindow {
         let Some(Location::Fs(dst_dir)) = self.active_location() else {
             return;
         };
+        self.paste_clipboard_into(dst_dir, window, cx);
+    }
+
+    pub(super) fn paste_clipboard_into(
+        &mut self,
+        dst_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let hwnd = window_hwnd(window);
         if let Some(sys_files) = read_clipboard_files(hwnd) {
             if sys_files.paths.is_empty() {
@@ -817,6 +918,56 @@ impl ExplorerWindow {
             self.app_state.borrow_mut().set_clipboard(None);
         }
         self.transfer_paths_to_folder(dst_dir, intent.paths, is_copy, window, cx);
+    }
+
+    /// Dispatches an in-app drop of either regular filesystem paths or browsed archive entries
+    /// (`.zip`, `.rar`, `.7z`, `.tar`) onto `dst_dir`.
+    pub(super) fn handle_dropped_entries(
+        &mut self,
+        dst_dir: PathBuf,
+        dragged: DraggedEntries,
+        is_copy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((archive_path, inner_paths)) = dragged.archive_source {
+            let total = inner_paths.len();
+            let done = Arc::new(AtomicUsize::new(0));
+            self.busy_op = Some(BusyOperationState {
+                label_key: TextKey::ExtractingProgress,
+                done: Arc::clone(&done),
+                total,
+            });
+            cx.notify();
+            cx.spawn_in(window, async move |this, cx| {
+                let staged = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let res = stage_archive_entries_for_transfer(&archive_path, &inner_paths);
+                        done.store(total, Ordering::Relaxed);
+                        res
+                    })
+                    .await;
+                let _ = this.update_in(cx, |view, window, cx| {
+                    view.busy_op = None;
+                    match staged {
+                        Ok(paths) if !paths.is_empty() => {
+                            // Move staged temp items directly into destination folder (fast atomic
+                            // rename on same volume, safe cross-volume fallback on different drive).
+                            view.transfer_paths_to_folder(dst_dir, paths, false, window, cx);
+                        }
+                        Ok(_) => cx.notify(),
+                        Err(err) => {
+                            tracing::warn!(?err, "failed to extract dragged archive entries");
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        } else {
+            self.transfer_paths_to_folder(dst_dir, dragged.paths, is_copy, window, cx);
+        }
     }
 
     /// High-speed file/folder move or copy used by Paste, sidebar drops (Downloads, Videos,
@@ -2148,7 +2299,13 @@ impl ExplorerWindow {
             }
             ContextMenuAction::Cut => self.copy_or_cut_selected(ClipboardOp::Cut, window, cx),
             ContextMenuAction::Copy => self.copy_or_cut_selected(ClipboardOp::Copy, window, cx),
-            ContextMenuAction::Paste => self.paste_clipboard(window, cx),
+            ContextMenuAction::Paste => {
+                if let Some(dst_dir) = self.context_menu_target_folder(menu.as_ref()) {
+                    self.paste_clipboard_into(dst_dir, window, cx);
+                } else {
+                    self.paste_clipboard(window, cx);
+                }
+            }
             ContextMenuAction::Rename => self.begin_inline_rename(window, cx),
             ContextMenuAction::Delete => self.delete_selected(false, window, cx),
             ContextMenuAction::DeletePermanent => self.delete_selected(true, window, cx),

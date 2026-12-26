@@ -5,13 +5,16 @@ use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HWND};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
     RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW, RegOpenKeyExW,
     RegSetValueExW,
 };
-use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
+use windows::Win32::UI::Shell::{
+    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
 
 use crate::FsError;
@@ -23,6 +26,13 @@ const CLASS_OPEN_SUBKEYS: [&str; 3] = [
 ];
 
 const DIRECTORY_COMMAND_KEY: &str = r"Software\Classes\Directory\shell\open\command";
+const REGISTERED_APPLICATIONS_KEY: &str = r"Software\RegisteredApplications";
+const CAPABILITIES_KEY: &str = r"Software\ExplorerRS\Capabilities";
+const CAPABILITIES_FILE_ASSOC_KEY: &str = r"Software\ExplorerRS\Capabilities\FileAssociations";
+const CAPABILITIES_URL_ASSOC_KEY: &str = r"Software\ExplorerRS\Capabilities\URLAssociations";
+const PROGID_ARCHIVE: &str = "ExplorerRS.Archive";
+const PROGID_FOLDER: &str = "ExplorerRS.Folder";
+const SUPPORTED_ARCHIVE_EXTS: [&str; 6] = [".zip", ".rar", ".7z", ".tar", ".gz", ".tgz"];
 
 struct RegKeyGuard(HKEY);
 
@@ -75,8 +85,176 @@ pub fn is_default_file_explorer() -> bool {
     command_matches_executable(&cmd, &exe)
 }
 
+/// Registers `ExplorerRS` under Windows 11's per-user `RegisteredApplications`, `Capabilities`,
+/// `ProgIDs` (`ExplorerRS.Archive`, `ExplorerRS.Folder`), `Applications\ExplorerRS.exe`, and
+/// `App Paths\ExplorerRS.exe` so it appears natively in **Windows Settings -> Apps -> Default apps**
+/// and the "Open With" picker without requiring administrator elevation or hijacking existing defaults.
+///
+/// # Errors
+///
+/// - Returns [`FsError::Io`] if the running executable path cannot be resolved.
+/// - Returns [`FsError::Win32`] if writing any per-user Registry key fails.
+pub fn register_app_in_windows_default_apps() -> Result<(), FsError> {
+    let exe = std::env::current_exe().map_err(|source| FsError::Io {
+        path: PathBuf::from("ExplorerRS.exe"),
+        source,
+    })?;
+    register_app_in_windows_default_apps_for_exe(&exe)?;
+    notify_shell_assoc_changed();
+    Ok(())
+}
+
+fn register_app_in_windows_default_apps_for_exe(exe: &Path) -> Result<(), FsError> {
+    let command = format_shell_open_command(exe);
+    let icon_val = format!("\"{}\",0", exe.display());
+    let exe_str = exe.to_string_lossy().into_owned();
+
+    // 1. Register under HKCU\Software\RegisteredApplications -> Capabilities path.
+    let reg_apps = open_or_create_hkcu_key(REGISTERED_APPLICATIONS_KEY)?;
+    write_reg_sz(
+        reg_apps.0,
+        w!("ExplorerRS"),
+        CAPABILITIES_KEY,
+        REGISTERED_APPLICATIONS_KEY,
+    )?;
+
+    // 2. Capabilities metadata (name, description, icon).
+    let caps = open_or_create_hkcu_key(CAPABILITIES_KEY)?;
+    write_reg_sz(
+        caps.0,
+        w!("ApplicationName"),
+        "ExplorerRS",
+        CAPABILITIES_KEY,
+    )?;
+    write_reg_sz(
+        caps.0,
+        w!("ApplicationDescription"),
+        "Fast, native Rust Windows 11 File Explorer",
+        CAPABILITIES_KEY,
+    )?;
+    write_reg_sz(caps.0, w!("ApplicationIcon"), &icon_val, CAPABILITIES_KEY)?;
+
+    // 3. Capabilities\FileAssociations & URLAssociations (required by Windows 11 Default Apps UI).
+    let file_assoc = open_or_create_hkcu_key(CAPABILITIES_FILE_ASSOC_KEY)?;
+    for ext in SUPPORTED_ARCHIVE_EXTS {
+        let ext_w = to_wide_nul(ext);
+        write_reg_sz(
+            file_assoc.0,
+            PCWSTR(ext_w.as_ptr()),
+            PROGID_ARCHIVE,
+            CAPABILITIES_FILE_ASSOC_KEY,
+        )?;
+    }
+
+    let url_assoc = open_or_create_hkcu_key(CAPABILITIES_URL_ASSOC_KEY)?;
+    write_reg_sz(
+        url_assoc.0,
+        w!("explorerrs"),
+        PROGID_FOLDER,
+        CAPABILITIES_URL_ASSOC_KEY,
+    )?;
+
+    // 4. ProgIDs under HKCU\Software\Classes.
+    register_progid(
+        PROGID_ARCHIVE,
+        "ExplorerRS Archive",
+        false,
+        &icon_val,
+        &command,
+    )?;
+    register_progid(
+        PROGID_FOLDER,
+        "ExplorerRS Folder",
+        true,
+        &icon_val,
+        &command,
+    )?;
+
+    // 5. HKCU\Software\Classes\Applications\ExplorerRS.exe (Open With + friendly name).
+    let app_cls = r"Software\Classes\Applications\ExplorerRS.exe";
+    let k_app = open_or_create_hkcu_key(app_cls)?;
+    write_reg_sz(k_app.0, w!("FriendlyAppName"), "ExplorerRS", app_cls)?;
+    let app_icon_key = format!(r"{app_cls}\DefaultIcon");
+    let k_app_icon = open_or_create_hkcu_key(&app_icon_key)?;
+    write_reg_sz(k_app_icon.0, PCWSTR::null(), &icon_val, &app_icon_key)?;
+    let app_cmd_key = format!(r"{app_cls}\shell\open\command");
+    let k_app_cmd = open_or_create_hkcu_key(&app_cmd_key)?;
+    write_reg_sz(k_app_cmd.0, PCWSTR::null(), &command, &app_cmd_key)?;
+    let app_types_key = format!(r"{app_cls}\SupportedTypes");
+    let k_app_types = open_or_create_hkcu_key(&app_types_key)?;
+    for ext in SUPPORTED_ARCHIVE_EXTS {
+        let ext_w = to_wide_nul(ext);
+        write_reg_sz(k_app_types.0, PCWSTR(ext_w.as_ptr()), "", &app_types_key)?;
+    }
+
+    // 6. App Paths registration for shell executable discovery.
+    let app_paths = r"Software\Microsoft\Windows\CurrentVersion\App Paths\ExplorerRS.exe";
+    let k_paths = open_or_create_hkcu_key(app_paths)?;
+    write_reg_sz(k_paths.0, PCWSTR::null(), &exe_str, app_paths)?;
+    if let Some(parent) = exe.parent() {
+        let dir_str = parent.to_string_lossy().into_owned();
+        write_reg_sz(k_paths.0, w!("Path"), &dir_str, app_paths)?;
+    }
+
+    Ok(())
+}
+
+fn register_progid(
+    progid: &str,
+    friendly_name: &str,
+    is_url_protocol: bool,
+    icon_val: &str,
+    command: &str,
+) -> Result<(), FsError> {
+    let base = format!(r"Software\Classes\{progid}");
+    let k_base = open_or_create_hkcu_key(&base)?;
+    write_reg_sz(k_base.0, PCWSTR::null(), friendly_name, &base)?;
+    if is_url_protocol {
+        write_reg_sz(k_base.0, w!("URL Protocol"), "", &base)?;
+    }
+    let icon_key = format!(r"{base}\DefaultIcon");
+    let k_icon = open_or_create_hkcu_key(&icon_key)?;
+    write_reg_sz(k_icon.0, PCWSTR::null(), icon_val, &icon_key)?;
+    let cmd_key = format!(r"{base}\shell\open\command");
+    let k_cmd = open_or_create_hkcu_key(&cmd_key)?;
+    write_reg_sz(k_cmd.0, PCWSTR::null(), command, &cmd_key)?;
+    Ok(())
+}
+
+/// Opens Windows 11 **Settings -> Apps -> Default apps** filtered directly to `ExplorerRS`
+/// (`ms-settings:defaultapps?registeredAppUser=ExplorerRS`).
+///
+/// # Errors
+///
+/// Returns [`FsError::Win32`] if `ShellExecuteExW` fails to launch the Settings URI.
+pub fn open_windows_default_apps_settings() -> Result<(), FsError> {
+    let _ = register_app_in_windows_default_apps();
+    let uri = to_wide_nul("ms-settings:defaultapps?registeredAppUser=ExplorerRS");
+    #[allow(clippy::cast_possible_truncation)]
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: 0,
+        hwnd: HWND::default(),
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(uri.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+    #[expect(
+        unsafe_code,
+        reason = "Opening Windows 11 Default Apps Settings page via ShellExecuteExW"
+    )]
+    // SAFETY: `info` has valid `cbSize` and `uri` is NUL-terminated UTF-16.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+        api: "ShellExecuteExW(ms-settings:defaultapps)",
+        code: err.code().0.cast_unsigned(),
+        path: None,
+    })
+}
+
 /// Registers the currently running `ExplorerRS` executable as the current user's default folder
-/// handler (`Directory`, `Drive`, and `Folder` under `HKCU\Software\Classes`).
+/// handler (`Directory`, `Drive`, and `Folder` under `HKCU\Software\Classes`) and ensures it is
+/// listed under Windows 11 Settings -> Apps -> Default apps.
 ///
 /// Requires no administrator elevation and immediately notifies Windows Shell via `SHChangeNotify`.
 ///
@@ -89,6 +267,7 @@ pub fn set_as_default_file_explorer() -> Result<(), FsError> {
         path: PathBuf::from("ExplorerRS.exe"),
         source,
     })?;
+    register_app_in_windows_default_apps_for_exe(&exe)?;
     let command = format_shell_open_command(&exe);
 
     for open_subkey in CLASS_OPEN_SUBKEYS {
@@ -129,12 +308,12 @@ pub fn restore_windows_default_explorer() -> Result<(), FsError> {
     Ok(())
 }
 
-fn write_hkcu_command_key(subkey: &str, command: &str) -> Result<(), FsError> {
+fn open_or_create_hkcu_key(subkey: &str) -> Result<RegKeyGuard, FsError> {
     let subkey_wide = to_wide_nul(subkey);
     let mut handle = HKEY::default();
     #[expect(
         unsafe_code,
-        reason = "Creating per-user HKCU shell\\open\\command registry key for default explorer"
+        reason = "Creating per-user HKCU registry key for ExplorerRS app registration"
     )]
     // SAFETY: `subkey_wide` is NUL-terminated UTF-16 and `handle` receives the opened key.
     let create_status = unsafe {
@@ -157,8 +336,11 @@ fn write_hkcu_command_key(subkey: &str, command: &str) -> Result<(), FsError> {
             path: Some(PathBuf::from(subkey)),
         });
     }
-    let guard = RegKeyGuard(handle);
+    Ok(RegKeyGuard(handle))
+}
 
+fn write_hkcu_command_key(subkey: &str, command: &str) -> Result<(), FsError> {
+    let guard = open_or_create_hkcu_key(subkey)?;
     write_reg_sz(guard.0, PCWSTR::null(), command, subkey)?;
     // Empty `DelegateExecute` overrides HKCR's explorer.exe COM handler so Windows invokes our
     // command line directly for the current user.

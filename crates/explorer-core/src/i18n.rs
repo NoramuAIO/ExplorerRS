@@ -583,6 +583,8 @@ define_text_keys! {
     SettingsSetDefaultExplorer => ("ExplorerRS'yi Varsayılan Yap", "Set ExplorerRS as Default"),
     /// Button to restore Windows File Explorer as default.
     SettingsRestoreWindowsExplorer => ("Windows Gezgini'ne Dön", "Restore Windows Explorer"),
+    /// Button to open Windows 11 Default Apps Settings directly on `ExplorerRS`.
+    SettingsOpenWindowsDefaultApps => ("Windows Varsayılan Uygulamalar", "Windows Default Apps"),
     /// Status badge when `ExplorerRS` is registered as default file explorer.
     SettingsDefaultExplorerActive => ("Varsayılan olarak etkin", "Active as default"),
     /// Status badge when standard Windows Explorer is the default handler.
@@ -651,6 +653,8 @@ define_text_keys! {
     TransferCopying => ("Kopyalanıyor", "Copying"),
     /// Live progress badge shown while files or Recycle Bin items are being deleted.
     DeletingProgress => ("Siliniyor", "Deleting"),
+    /// Live progress badge shown while extracting archive entries for copy or drag-and-drop.
+    ExtractingProgress => ("Çıkarılıyor", "Extracting"),
     /// Live progress badge shown while emptying the entire Recycle Bin.
     EmptyingRecycleBin => ("Geri Dönüşüm Kutusu boşaltılıyor...", "Emptying Recycle Bin..."),
 }

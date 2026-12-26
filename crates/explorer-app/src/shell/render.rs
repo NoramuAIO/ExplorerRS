@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use explorer_core::{ClipboardOp, TextKey, ViewMode, format_bytes, tr};
-use explorer_fs::Location;
+use explorer_fs::{DropEffect, Location, OleDragDropBridge, stage_archive_entries_for_transfer};
 use explorer_search::SearchBackend;
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -16,7 +16,7 @@ use gpui_kit::{
 };
 
 use crate::file_list::{
-    ContextMenuProps, FileListCallbacks, FileListRenderProps, ZOOM_STEP_DETAILS,
+    ContextMenuProps, DraggedEntries, FileListCallbacks, FileListRenderProps, ZOOM_STEP_DETAILS,
     render_context_menu_overlay, render_file_list, zoom_step_metrics,
 };
 use crate::icons::{
@@ -35,6 +35,9 @@ impl Render for ExplorerWindow {
     #[expect(clippy::too_many_lines, reason = "Root GPUI window layout composition")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_clipboard = self.sync_system_clipboard_cache();
+        if let Ok(mut dst_guard) = self.drop_target_dst.write() {
+            *dst_guard = self.current_fs_dir();
+        }
         let (tabs, active_tab_index, preview_open, ai_organizer_open) = {
             let state = self.app_state.borrow();
             let Some(win) = state.window(self.window_id) else {
@@ -101,9 +104,9 @@ impl Render for ExplorerWindow {
                 on_unpin: Box::new(move |path, _, cx| {
                     e_sidebar_unpin.update(cx, |this, cx| this.toggle_pin_folder(path, cx));
                 }),
-                on_drop_to_folder: Box::new(move |dst_dir, srcs, is_copy, window, cx| {
+                on_drop_to_folder: Box::new(move |dst_dir, dragged, is_copy, window, cx| {
                     e_sidebar_drop.update(cx, |this, cx| {
-                        this.transfer_paths_to_folder(dst_dir, srcs, is_copy, window, cx);
+                        this.handle_dropped_entries(dst_dir, dragged, is_copy, window, cx);
                     });
                 }),
                 on_pin_dropped_folder: Box::new(move |folder, _, cx| {
@@ -176,12 +179,78 @@ impl Render for ExplorerWindow {
 
         let e_mouse_back = entity.clone();
         let e_mouse_fwd = entity.clone();
+        let e_ext_drag = entity.clone();
 
         let mut root = div()
             .size_full()
             .relative()
             .key_context("ExplorerWindow")
             .track_focus(&self.focus_handle)
+            .on_drag_move::<DraggedEntries>(move |event, window, cx| {
+                let pos = event.event.position;
+                let vp = window.viewport_size();
+                let edge = px(2.0);
+                let left_window = pos.x < edge
+                    || pos.y < edge
+                    || pos.x > vp.width - edge
+                    || pos.y > vp.height - edge;
+                if !left_window {
+                    return;
+                }
+                let dragged = event.drag(cx).clone();
+                if dragged.paths.is_empty() && dragged.archive_source.is_none() {
+                    return;
+                }
+                let should_launch = e_ext_drag.update(cx, |this, _| {
+                    if this.ole_drag_in_progress {
+                        false
+                    } else {
+                        this.ole_drag_in_progress = true;
+                        true
+                    }
+                });
+                if !should_launch {
+                    return;
+                }
+                cx.stop_active_drag(window);
+                let e_after = e_ext_drag.clone();
+                window.defer(cx, move |window, cx| {
+                    let paths = if let Some((archive_path, inner_paths)) = dragged.archive_source {
+                        match stage_archive_entries_for_transfer(&archive_path, &inner_paths) {
+                            Ok(staged) => staged,
+                            Err(err) => {
+                                tracing::warn!(
+                                    ?err,
+                                    "failed to stage archive entries for outbound OLE drag"
+                                );
+                                Vec::new()
+                            }
+                        }
+                    } else {
+                        dragged.paths
+                    };
+                    let res = if paths.is_empty() {
+                        Ok(DropEffect::None)
+                    } else {
+                        OleDragDropBridge::start_file_drag(&paths)
+                    };
+                    e_after.update(cx, |this, cx| {
+                        this.ole_drag_in_progress = false;
+                        match res {
+                            Ok(DropEffect::Move | DropEffect::Copy | DropEffect::Link) => {
+                                this.refresh_all_panes(window, cx);
+                            }
+                            Ok(DropEffect::None) => {
+                                cx.notify();
+                            }
+                            Err(err) => {
+                                tracing::warn!(?err, "outbound OLE DoDragDrop failed");
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 move |_, window, cx| {
@@ -310,6 +379,7 @@ impl Render for ExplorerWindow {
                     is_folder_target,
                     can_split_pane: self.pane_count() < MAX_SPLIT_PANES,
                     is_archive_target,
+                    is_archive_view: matches!(location, Location::ZipArchive { .. }),
                     is_recycle_bin,
                     pin_state,
                     viewport: viewport_size,
@@ -831,9 +901,9 @@ impl ExplorerWindow {
                                 .ensure_thumbnail_requested(path, flags, cx);
                         });
                     }),
-                    on_drop_into_folder: Box::new(move |dst_dir, srcs, is_copy, window, cx| {
+                    on_drop_into_folder: Box::new(move |dst_dir, dragged, is_copy, window, cx| {
                         e_drop_folder.update(cx, |this, cx| {
-                            this.transfer_paths_to_folder(dst_dir, srcs, is_copy, window, cx);
+                            this.handle_dropped_entries(dst_dir, dragged, is_copy, window, cx);
                         });
                     }),
                     on_zoom_delta: Box::new(move |delta, _, cx| {

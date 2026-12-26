@@ -28,7 +28,7 @@ use crate::workspaces_modal::workspace_app_icon;
 
 type NavHandler = Rc<dyn Fn(Location, &mut Window, &mut App)>;
 type UnpinHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
-type DropFilesHandler = Rc<dyn Fn(PathBuf, Vec<PathBuf>, bool, &mut Window, &mut App)>;
+type DropFilesHandler = Rc<dyn Fn(PathBuf, DraggedEntries, bool, &mut Window, &mut App)>;
 type PinFolderHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 type WorkspaceActionHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 type UnpinWsBookmarkHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
@@ -283,8 +283,8 @@ pub const fn quick_access_label(kind: QuickAccessKind, locale: Locale) -> &'stat
 pub type SidebarNavCallback = Box<dyn Fn(Location, &mut Window, &mut App)>;
 /// Sidebar folder-path callback (unpin, drag-pin, or workspace bookmark removal).
 pub type SidebarPathCallback = Box<dyn Fn(PathBuf, &mut Window, &mut App)>;
-/// Sidebar drag-and-drop transfer callback (`dst_dir`, `srcs`, `is_copy`).
-pub type SidebarDropCallback = Box<dyn Fn(PathBuf, Vec<PathBuf>, bool, &mut Window, &mut App)>;
+/// Sidebar drag-and-drop transfer callback (`dst_dir`, `dragged`, `is_copy`).
+pub type SidebarDropCallback = Box<dyn Fn(PathBuf, DraggedEntries, bool, &mut Window, &mut App)>;
 /// Parameterless sidebar action callback.
 pub type SidebarActionCallback = Box<dyn Fn(&mut Window, &mut App)>;
 
@@ -910,7 +910,7 @@ fn attach_folder_drop_target(
     })
     .on_drop::<DraggedEntries>(move |dragged, window, cx| {
         let is_copy = window.modifiers().control;
-        drop_cb(dst_dir.clone(), dragged.paths.clone(), is_copy, window, cx);
+        drop_cb(dst_dir.clone(), dragged.clone(), is_copy, window, cx);
     })
 }
 

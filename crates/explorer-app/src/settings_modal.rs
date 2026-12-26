@@ -312,6 +312,7 @@ pub struct SettingsModalCallbacks {
     pub on_adjust_journal_retention: UiCallback<isize>,
     pub on_set_default_explorer: UiAction,
     pub on_restore_windows_explorer: UiAction,
+    pub on_open_windows_default_apps: UiAction,
     pub on_begin_record_shortcut: UiCallback<ShortcutAction>,
     pub on_capture_shortcut_key: ShortcutKeyCallback,
     pub on_reset_shortcut: UiCallback<ShortcutAction>,
@@ -396,6 +397,7 @@ pub fn render_settings_modal(
             cb.on_adjust_journal_retention,
             cb.on_set_default_explorer,
             cb.on_restore_windows_explorer,
+            cb.on_open_windows_default_apps,
         ),
         SettingsTab::Shortcuts => render_shortcuts_tab(
             state,
@@ -590,6 +592,7 @@ fn render_general_tab(
     on_adjust_journal_retention: UiCallback<isize>,
     on_set_default_explorer: UiAction,
     on_restore_windows_explorer: UiAction,
+    on_open_windows_default_apps: UiAction,
 ) -> gpui_kit::Div {
     let draft_locale = state.draft_settings.locale.unwrap_or(locale);
     let on_locale = Rc::new(on_set_locale);
@@ -768,6 +771,7 @@ fn render_general_tab(
                     div()
                         .flex()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
                         .gap(px(8.0))
                         .child(
@@ -787,6 +791,15 @@ fn render_general_tab(
                                 theme,
                             )
                             .on_click(move |_, w, cx| on_restore_windows_explorer(w, cx)),
+                        )
+                        .child(
+                            pill_btn(
+                                "set-open-win-default-apps",
+                                tr(locale, TextKey::SettingsOpenWindowsDefaultApps),
+                                false,
+                                theme,
+                            )
+                            .on_click(move |_, w, cx| on_open_windows_default_apps(w, cx)),
                         ),
                 ),
         )

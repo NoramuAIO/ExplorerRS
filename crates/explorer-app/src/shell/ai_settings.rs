@@ -16,8 +16,8 @@ use explorer_core::{
     save_settings_atomic, tr,
 };
 use explorer_fs::{
-    Location, is_default_file_explorer, restore_windows_default_explorer,
-    set_as_default_file_explorer,
+    Location, is_default_file_explorer, open_windows_default_apps_settings,
+    restore_windows_default_explorer, set_as_default_file_explorer,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -848,6 +848,11 @@ impl ExplorerWindow {
                         }
                         cx.notify();
                     });
+                }),
+                on_open_windows_default_apps: Box::new(move |_, _| {
+                    if let Err(err) = open_windows_default_apps_settings() {
+                        tracing::warn!(?err, "failed to open Windows Default Apps settings");
+                    }
                 }),
                 on_begin_record_shortcut: Box::new(move |action, window, cx| {
                     e_rec.update(cx, |this, cx| {

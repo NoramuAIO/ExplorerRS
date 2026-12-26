@@ -123,10 +123,29 @@ pub(crate) fn location_from_cli_path(path: Option<PathBuf>) -> Location {
             display_name: CompactString::const_new("Recycle Bin"),
         };
     }
-    if p.is_file()
-        && let Some(parent) = p.parent()
+    if let Some(rest) = raw
+        .strip_prefix("explorerrs://")
+        .or_else(|| raw.strip_prefix("EXPLORERRS://"))
     {
-        return Location::Fs(parent.to_path_buf());
+        let decoded = rest.trim_matches(['/', '"']);
+        if !decoded.is_empty() {
+            return Location::Fs(PathBuf::from(decoded));
+        }
+        return Location::ThisPc;
+    }
+    if p.is_file() {
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(explorer_fs::is_supported_archive_ext)
+        {
+            return Location::ZipArchive {
+                archive_path: p,
+                inner_dir: CompactString::default(),
+            };
+        }
+        if let Some(parent) = p.parent() {
+            return Location::Fs(parent.to_path_buf());
+        }
     }
     Location::Fs(p)
 }
@@ -135,6 +154,8 @@ fn main() -> Result<()> {
     let cli = CliArgs::parse();
     if cli.measure_idle_ram {
         crate::win32_chrome::attach_parent_console_if_available();
+    } else if let Err(err) = explorer_fs::register_app_in_windows_default_apps() {
+        tracing::debug!(?err, "failed to refresh Windows Default Apps registration");
     }
     let settings = if let Some(settings_path) = default_settings_path() {
         match load_settings(&settings_path) {

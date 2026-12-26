@@ -288,6 +288,7 @@ pub(super) struct BusyOperationState {
 
 struct WindowDropSink {
     tx: Sender<OleDropEvent>,
+    active_dst: Arc<std::sync::RwLock<Option<PathBuf>>>,
 }
 
 impl DropSink for WindowDropSink {
@@ -297,6 +298,10 @@ impl DropSink for WindowDropSink {
 
     fn on_drop(&self, paths: Vec<PathBuf>, effect: DropEffect) {
         let _ = self.tx.send(OleDropEvent::Drop(paths, effect));
+    }
+
+    fn active_destination(&self) -> Option<PathBuf> {
+        self.active_dst.read().ok().and_then(|g| g.clone())
     }
 }
 
@@ -366,6 +371,8 @@ pub struct ExplorerWindow {
     incomplete_txs: Vec<TransactionSummary>,
     dismissed_recovery_banner: bool,
     _drop_target: Option<DropTargetRegistration>,
+    drop_target_dst: Arc<std::sync::RwLock<Option<PathBuf>>>,
+    ole_drag_in_progress: bool,
     has_vscode: bool,
     theme: FluentTheme,
     locale: Locale,
@@ -550,10 +557,15 @@ impl ExplorerWindow {
         }));
 
         let (drop_tx, drop_rx) = crossbeam_channel::bounded::<OleDropEvent>(16);
+        let drop_target_dst: Arc<std::sync::RwLock<Option<PathBuf>>> =
+            Arc::new(std::sync::RwLock::new(None));
         let drop_target = window_hwnd(window).and_then(|hwnd| {
             match OleDragDropBridge::register_drop_target(
                 hwnd,
-                Arc::new(WindowDropSink { tx: drop_tx }),
+                Arc::new(WindowDropSink {
+                    tx: drop_tx,
+                    active_dst: Arc::clone(&drop_target_dst),
+                }),
             ) {
                 Ok(reg) => Some(reg),
                 Err(err) => {
@@ -660,6 +672,8 @@ impl ExplorerWindow {
             incomplete_txs,
             dismissed_recovery_banner: false,
             _drop_target: drop_target,
+            drop_target_dst,
+            ole_drag_in_progress: false,
             has_vscode: find_vscode_executable().is_some(),
             theme: initial_theme,
             locale,

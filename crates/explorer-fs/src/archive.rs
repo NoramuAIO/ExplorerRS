@@ -265,6 +265,117 @@ pub fn extract_archive_all(archive_path: &Path, dest_dir: &Path) -> Result<(), F
     Ok(())
 }
 
+/// Extracts selected `inner_paths` (files and/or folders) from any supported archive (`.zip`,
+/// `.rar`, `.7z`, `.tar`, `.tgz`, `.gz`, `.bz2`, `.xz`, `.zst`) into a clean temporary staging
+/// directory so they can be placed on the Windows clipboard (`CF_HDROP`) or dragged out via OLE
+/// `DoDragDrop`.
+///
+/// All returned paths share the same staging parent directory and preserve their exact entry
+/// names so pasting or dropping them into `ExplorerRS`, Windows Explorer, Desktop, Discord,
+/// 7-Zip, or `WinRAR` works natively.
+///
+/// # Errors
+///
+/// Returns [`FsError::InvalidPath`], [`FsError::Io`], or [`FsError::Zip`] if extraction fails.
+pub fn stage_archive_entries_for_transfer(
+    archive_path: &Path,
+    inner_paths: &[String],
+) -> Result<Vec<PathBuf>, FsError> {
+    validate_host_path(archive_path)?;
+    if inner_paths.is_empty() {
+        return Err(FsError::InvalidPath(archive_path.to_path_buf()));
+    }
+
+    let mut normalized_list = Vec::with_capacity(inner_paths.len());
+    let mut rel_paths = Vec::with_capacity(inner_paths.len());
+    for raw in inner_paths {
+        let segs = normalize_inner_dir(raw)?;
+        if segs.is_empty() {
+            continue;
+        }
+        rel_paths.push(path_from_segments(&segs));
+        normalized_list.push(segs.join("/"));
+    }
+    if normalized_list.is_empty() {
+        return Err(FsError::InvalidPath(archive_path.to_path_buf()));
+    }
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let temp_root = std::env::temp_dir().join(format!("ExplorerRS_clip_{pid}_{stamp:x}"));
+    fs::create_dir_all(&temp_root).map_err(|source| FsError::Io {
+        path: temp_root.clone(),
+        source,
+    })?;
+
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let refs: Vec<&str> = normalized_list.iter().map(String::as_str).collect();
+
+    let zip_ok = is_zip && extract_zip_entries(archive_path, Some(&refs), &temp_root).is_ok();
+    if !zip_ok {
+        let mut cmd = Command::new("tar.exe");
+        cmd.arg("-xf")
+            .arg(archive_path)
+            .arg("-C")
+            .arg(&temp_root)
+            .creation_flags(CREATE_NO_WINDOW);
+        for sel in &normalized_list {
+            cmd.arg(sel);
+        }
+        let output = cmd.output().map_err(|source| FsError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        })?;
+        // Some tarballs store entries with a leading `./` prefix; retry if direct paths missed.
+        let any_present = rel_paths.iter().any(|r| temp_root.join(r).exists());
+        if !output.status.success() || !any_present {
+            let mut retry = Command::new("tar.exe");
+            retry
+                .arg("-xf")
+                .arg(archive_path)
+                .arg("-C")
+                .arg(&temp_root)
+                .creation_flags(CREATE_NO_WINDOW);
+            for sel in &normalized_list {
+                retry.arg(format!("./{sel}"));
+            }
+            let retry_out = retry.output().map_err(|source| FsError::Io {
+                path: archive_path.to_path_buf(),
+                source,
+            })?;
+            let retry_present = rel_paths.iter().any(|r| temp_root.join(r).exists());
+            if !retry_present && !retry_out.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(FsError::Io {
+                    path: archive_path.to_path_buf(),
+                    source: io::Error::other(format!("tar.exe extract failed: {}", stderr.trim())),
+                });
+            }
+        }
+    }
+
+    let extracted: Vec<PathBuf> = rel_paths
+        .into_iter()
+        .map(|rel| temp_root.join(rel))
+        .filter(|p| p.exists())
+        .collect();
+    if extracted.is_empty() {
+        return Err(FsError::Io {
+            path: temp_root,
+            source: io::Error::new(
+                io::ErrorKind::NotFound,
+                "no requested archive entries were extracted",
+            ),
+        });
+    }
+    Ok(extracted)
+}
+
 /// Lists the immediate child directories and files at `inner_dir` inside a `.zip` archive.
 ///
 /// Every entry in the archive is validated against Zip Slip path traversal (`../`, `..\`, leading

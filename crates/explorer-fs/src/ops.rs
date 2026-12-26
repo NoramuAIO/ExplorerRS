@@ -13,7 +13,9 @@ use crossbeam_channel::{Sender, bounded, unbounded};
 use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, WIN32_ERROR};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{
-    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
+    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    MoveFileExW, SetFileAttributesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -924,6 +926,61 @@ pub fn invoke_shell_item_verb(
             path: Some(PathBuf::from(parsing_name)),
         }
     })
+}
+
+/// Updates the Windows `FILE_ATTRIBUTE_READONLY` and `FILE_ATTRIBUTE_HIDDEN` attributes on `path`
+/// while preserving all other existing Win32 file attributes.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `GetFileAttributesW` or `SetFileAttributesW` fails.
+pub fn set_file_read_only_hidden(
+    path: &Path,
+    read_only: bool,
+    hidden: bool,
+) -> Result<(), FsError> {
+    validate_win32_path(path)?;
+    let wide = to_extended_win32_path(path);
+
+    #[expect(
+        unsafe_code,
+        reason = "Reading existing Win32 file attributes via GetFileAttributesW"
+    )]
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer produced by `to_extended_win32_path`.
+    let current = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
+    if current == INVALID_FILE_ATTRIBUTES {
+        return Err(FsError::Win32 {
+            api: "GetFileAttributesW",
+            code: 0,
+            path: Some(path.to_path_buf()),
+        });
+    }
+
+    let mut next = current;
+    if read_only {
+        next |= FILE_ATTRIBUTE_READONLY.0;
+    } else {
+        next &= !FILE_ATTRIBUTE_READONLY.0;
+    }
+    if hidden {
+        next |= FILE_ATTRIBUTE_HIDDEN.0;
+    } else {
+        next &= !FILE_ATTRIBUTE_HIDDEN.0;
+    }
+
+    #[expect(
+        unsafe_code,
+        reason = "Updating Win32 Read-Only and Hidden attributes via SetFileAttributesW"
+    )]
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer alive for the call duration.
+    unsafe { SetFileAttributesW(PCWSTR(wide.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(next)) }.map_err(
+        |err| FsError::Win32 {
+            api: "SetFileAttributesW",
+            code: win32_code_from_error(&err),
+            path: Some(path.to_path_buf()),
+        },
+    )
 }
 
 /// Unpins `path` from Windows Quick Access using the `"unpinfromhome"` Shell verb.

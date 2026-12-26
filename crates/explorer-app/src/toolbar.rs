@@ -255,6 +255,8 @@ pub struct ToolbarProps<'a> {
     pub has_selection: bool,
     pub has_clipboard: bool,
     pub view_mode: ViewMode,
+    pub pane_count: usize,
+    pub max_panes: usize,
     pub right_drawer: RightDrawer,
 }
 
@@ -276,6 +278,7 @@ pub struct ToolbarCallbacks {
     pub delete: ActionCallback,
     pub cycle_sort: ActionCallback,
     pub cycle_view: ActionCallback,
+    pub add_split_pane: ActionCallback,
     pub toggle_drawer: DrawerCallback,
     pub open_settings: ActionCallback,
 }
@@ -307,6 +310,7 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
             cb.delete,
             cb.cycle_sort,
             cb.cycle_view,
+            cb.add_split_pane,
             cb.toggle_drawer,
             cb.open_settings,
         ))
@@ -666,12 +670,22 @@ fn render_command_row(
     delete: ActionCallback,
     cycle_sort: ActionCallback,
     cycle_view: ActionCallback,
+    add_split_pane: ActionCallback,
     toggle_drawer: DrawerCallback,
     open_settings: ActionCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
     let actions = render_command_actions(
-        props, new_folder, cut, copy, paste, rename, delete, cycle_sort, cycle_view,
+        props,
+        new_folder,
+        cut,
+        copy,
+        paste,
+        rename,
+        delete,
+        cycle_sort,
+        cycle_view,
+        add_split_pane,
     );
     div()
         .h(px(44.0))
@@ -709,6 +723,7 @@ fn render_command_actions(
     delete: ActionCallback,
     cycle_sort: ActionCallback,
     cycle_view: ActionCallback,
+    add_split_pane: ActionCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
     let locale = props.locale;
@@ -821,6 +836,35 @@ fn render_command_actions(
                 },
             ),
         )
+        .child(cmd_divider(theme))
+        .child({
+            let can_add = props.pane_count < props.max_panes;
+            let split_active = props.pane_count > 1;
+            let split_label = if split_active {
+                format!(
+                    "{} ({}/{})",
+                    tr(locale, TextKey::SplitPane),
+                    props.pane_count,
+                    props.max_panes
+                )
+            } else {
+                tr(locale, TextKey::SplitPane).to_owned()
+            };
+            let mut btn = cmd_btn(
+                "cmd-split-pane",
+                AppIcon::Columns,
+                &split_label,
+                can_add,
+                split_active,
+                theme,
+            );
+            if can_add {
+                btn = btn.on_click(move |_, window, cx| {
+                    add_split_pane(window, cx);
+                });
+            }
+            btn
+        })
 }
 
 fn cmd_divider(theme: FluentTheme) -> gpui_kit::Div {

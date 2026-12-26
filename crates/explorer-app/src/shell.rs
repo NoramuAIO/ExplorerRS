@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::TryRecvError;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError, unbounded};
@@ -20,8 +20,9 @@ use explorer_ai::{
 };
 use explorer_core::{
     AiLanguageMode, AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, Locale, RightDrawer,
-    SortColumn, SortDirection, TextKey, ThemePreference, ViewMode, WindowId, default_settings_path,
-    detect_system_locale, format_bytes, save_settings_atomic, sort_entries, tr,
+    SortColumn, SortDirection, TabId, TabState, TextKey, ThemePreference, ViewMode, WindowId,
+    default_settings_path, detect_system_locale, format_bytes, save_settings_atomic, sort_entries,
+    tr,
 };
 use explorer_fs::{
     DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
@@ -30,16 +31,18 @@ use explorer_fs::{
     extract_archive_entry_to_temp, invoke_shell_item_verb, invoke_shell_item_verb_async,
     is_supported_archive_ext, list_archive_dir, open_path_default_async,
     open_properties_dialog_async, open_shell_target_async, resolve_shortcut_target,
-    stream_directory, stream_shell_namespace, unpin_from_windows_quick_access,
+    set_file_read_only_hidden, stream_directory, stream_shell_namespace,
+    unpin_from_windows_quick_access,
 };
 use explorer_search::{SearchBackend, SearchCoordinator, SearchHit};
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, ClipboardItem, Context, Entity,
-    FocusHandle, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    Render, StatefulInteractiveElement, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, div, point, px, relative, rgb, rgba, size,
+    FocusHandle, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Pixels,
+    Point, Render, ScrollStrategy, StatefulInteractiveElement, Styled, Subscription, Task, TaskExt,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, div, point, px, relative, rgb,
+    rgba, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use uuid::Uuid;
@@ -53,17 +56,23 @@ use crate::ai_drawer::{
 };
 use crate::file_list::{
     CancelInlineEdit, ContextMenuAction, ContextMenuProps, ContextMenuState, CopySelected,
-    CutSelected, DeletePermanentSelected, DeleteSelected, FileListCallbacks, FileListRenderProps,
-    FileListState, NewFolder, OpenProperties, OpenSelected, PasteClipboard, RenameSelected,
-    SelectAll, ShellMenuRequestPayload, UndoAction, UndoFileOp, filename_stem_selection_range,
-    find_vscode_executable, open_in_terminal, open_in_vscode, render_context_menu_overlay,
-    render_file_list, run_shell_menu_helper, validate_windows_filename,
+    CutSelected, DeletePermanentSelected, DeleteSelected, FileListCallbacks, FileListRenderCaches,
+    FileListRenderProps, FileListState, NewFolder, OpenProperties, OpenSelected, PasteClipboard,
+    RenameSelected, SelectAll, ShellMenuRequestPayload, UndoAction, UndoFileOp,
+    compute_grid_columns, filename_stem_selection_range, find_vscode_executable, open_in_terminal,
+    open_in_vscode, render_context_menu_overlay, render_file_list, rgba_to_render_image,
+    run_shell_menu_helper, validate_windows_filename,
 };
 use crate::icons::{
-    AppIcon, palette, quick_access_icon_and_color, render_icon, render_tinted_badge,
+    AppIcon, location_icon_and_color, palette, quick_access_icon_and_color, render_icon,
+    render_tinted_badge,
 };
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::preview_drawer::{PreviewState, render_preview_drawer};
+use crate::properties_modal::{
+    PropertiesModalCallbacks, PropertiesModalState, SizeProgress, compute_recursive_size,
+    render_properties_modal,
+};
 use crate::settings_modal::{
     ProviderProfileStore, SettingsModalCallbacks, SettingsModalState, default_providers_path,
     load_provider_profiles, read_provider_api_key, render_settings_modal,
@@ -75,9 +84,10 @@ use crate::sidebar::{
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
 use crate::titlebar::{
-    CloseTab, FocusAddressBar, FocusSearch, NavigateBack, NavigateForward, NavigateUp, NewTab,
-    NewWindow, NextTab, Refresh, TitlebarCallbacks, ToggleAiOrganizer, TogglePreview,
-    render_titlebar,
+    CloseSplitPane, CloseTab, FocusAddressBar, FocusNextPane, FocusPane1, FocusPane2, FocusPane3,
+    FocusPane4, FocusPane5, FocusPane6, FocusSearch, NavigateBack, NavigateForward, NavigateUp,
+    NewTab, NewWindow, NextTab, Refresh, SplitPane as SplitPaneAction, TitlebarCallbacks,
+    ToggleAiOrganizer, TogglePreview, render_titlebar, tab_title,
 };
 use crate::toolbar::{
     SearchScope, ToolbarCallbacks, ToolbarProps, location_display_string, parse_address_input,
@@ -304,7 +314,56 @@ fn window_hwnd(window: &Window) -> Option<isize> {
     }
 }
 
-/// Main `ExplorerRS` window view owning tab chrome, directory streaming, and file watcher state.
+/// Maximum number of simultaneous folders open in split-pane view (1..=6).
+pub const MAX_SPLIT_PANES: usize = 6;
+
+/// Independent split-pane state (panes 2..=6) alongside the primary active-tab pane.
+struct SplitPane {
+    id: u64,
+    tab: TabState,
+    entries: Arc<Vec<FileEntry>>,
+    shell_parsing_names: Arc<HashMap<CompactString, String>>,
+    loaded_location: Option<Location>,
+    watcher: Option<DirWatcher>,
+    scan_gen: Arc<AtomicU64>,
+    is_loading: bool,
+    load_error: Option<String>,
+    pending_refresh: bool,
+    file_list: FileListState,
+    _rename_sub: Subscription,
+}
+
+/// Computes the balanced tiling grid row ranges for `1..=6` simultaneous split panes:
+/// - 1: `[0..1]` (1×1)
+/// - 2: `[0..2]` (1×2)
+/// - 3: `[0..3]` (1×3)
+/// - 4: `[0..2, 2..4]` (2×2)
+/// - 5: `[0..3, 3..5]` (3 top + 2 bottom)
+/// - 6: `[0..3, 3..6]` (2×3)
+#[must_use]
+pub fn pane_grid_rows(pane_count: usize) -> Vec<std::ops::Range<usize>> {
+    let clamped = pane_count.clamp(1, MAX_SPLIT_PANES);
+    let mut rows = Vec::with_capacity(2);
+    match clamped {
+        1..=3 => rows.push(0..clamped),
+        4 => {
+            rows.push(0..2);
+            rows.push(2..4);
+        }
+        5 => {
+            rows.push(0..3);
+            rows.push(3..5);
+        }
+        _ => {
+            rows.push(0..3);
+            rows.push(3..clamped);
+        }
+    }
+    rows
+}
+
+/// Main `ExplorerRS` window view owning tab chrome, 1..=6 split panes, directory streaming, and
+/// file watcher state.
 #[expect(
     clippy::struct_excessive_bools,
     reason = "Independent UI lifecycle flags on ExplorerWindow"
@@ -324,6 +383,11 @@ pub struct ExplorerWindow {
     load_error: Option<String>,
     pending_refresh: bool,
     pending_delete: Option<PendingDeleteConfirmation>,
+    properties_modal: Option<PropertiesModalState>,
+    extra_panes: Vec<SplitPane>,
+    active_pane: usize,
+    next_pane_id: u64,
+    pub(crate) render_caches: FileListRenderCaches,
     sidebar: SidebarState,
     pub(crate) file_list: FileListState,
     pub(crate) preview: PreviewState,
@@ -530,12 +594,11 @@ impl ExplorerWindow {
         })
         .detach();
 
-        let file_list = FileListState::new(
+        let render_caches = FileListRenderCaches::new(
             Arc::clone(&services.icon_cache),
             Arc::clone(&services.thumbnail_cache),
-            rename_input,
-            cx.focus_handle(),
         );
+        let file_list = FileListState::new(rename_input, cx.focus_handle());
 
         let initial_ram_mb = query_private_working_set_bytes()
             .ok()
@@ -560,6 +623,11 @@ impl ExplorerWindow {
             load_error: None,
             pending_refresh: false,
             pending_delete: None,
+            properties_modal: None,
+            extra_panes: Vec::new(),
+            active_pane: 0,
+            next_pane_id: 1,
+            render_caches,
             sidebar: SidebarState::load_fast(pinned_folders, pinned_unc_shares),
             file_list,
             preview: PreviewState::new(),
@@ -636,10 +704,341 @@ impl ExplorerWindow {
         .detach();
     }
 
-    /// Returns the active directory scan generation counter for stale-task cancellation.
+    /// Returns the total number of open split panes (`1..=MAX_SPLIT_PANES`).
     #[must_use]
-    pub fn active_generation(&self) -> u64 {
-        self.scan_gen.load(Ordering::Acquire)
+    pub fn pane_count(&self) -> usize {
+        1 + self.extra_panes.len()
+    }
+
+    fn pane_id_at(&self, pane_idx: usize) -> u64 {
+        if pane_idx == 0 {
+            0
+        } else {
+            self.extra_panes.get(pane_idx - 1).map_or(0, |p| p.id)
+        }
+    }
+
+    fn pane_index_by_id(&self, pane_id: u64) -> Option<usize> {
+        if pane_id == 0 {
+            Some(0)
+        } else {
+            self.extra_panes
+                .iter()
+                .position(|p| p.id == pane_id)
+                .map(|i| i + 1)
+        }
+    }
+
+    fn pane_location(&self, pane_idx: usize) -> Option<Location> {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .map(|t| t.location().clone())
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map(|p| p.tab.location().clone())
+        }
+    }
+
+    fn pane_entries(&self, pane_idx: usize) -> &Arc<Vec<FileEntry>> {
+        if pane_idx == 0 {
+            &self.entries
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or(&self.entries, |p| &p.entries)
+        }
+    }
+
+    fn pane_entries_mut(&mut self, pane_idx: usize) -> &mut Arc<Vec<FileEntry>> {
+        if pane_idx == 0 {
+            &mut self.entries
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            &mut p.entries
+        } else {
+            &mut self.entries
+        }
+    }
+
+    fn pane_shell_parsing_names(&self, pane_idx: usize) -> &Arc<HashMap<CompactString, String>> {
+        if pane_idx == 0 {
+            &self.shell_parsing_names
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or(&self.shell_parsing_names, |p| &p.shell_parsing_names)
+        }
+    }
+
+    fn pane_file_list(&self, pane_idx: usize) -> &FileListState {
+        if pane_idx == 0 {
+            &self.file_list
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or(&self.file_list, |p| &p.file_list)
+        }
+    }
+
+    fn pane_file_list_mut(&mut self, pane_idx: usize) -> &mut FileListState {
+        if pane_idx == 0 {
+            &mut self.file_list
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            &mut p.file_list
+        } else {
+            &mut self.file_list
+        }
+    }
+
+    fn pane_selection(&self, pane_idx: usize) -> Vec<usize> {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .map_or_else(Vec::new, |t| t.selection().to_vec())
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or_else(Vec::new, |p| p.tab.selection().to_vec())
+        }
+    }
+
+    fn set_pane_selection<I: IntoIterator<Item = usize>>(&mut self, pane_idx: usize, indices: I) {
+        if pane_idx == 0 {
+            let mut state = self.app_state.borrow_mut();
+            if let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            {
+                tab.set_selection(indices);
+            }
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            p.tab.set_selection(indices);
+        }
+    }
+
+    fn clear_pane_selection(&mut self, pane_idx: usize) -> bool {
+        if pane_idx == 0 {
+            let mut state = self.app_state.borrow_mut();
+            state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+                .is_some_and(|tab| {
+                    let non_empty = !tab.selection().is_empty();
+                    tab.clear_selection();
+                    non_empty
+                })
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            let non_empty = !p.tab.selection().is_empty();
+            p.tab.clear_selection();
+            non_empty
+        } else {
+            false
+        }
+    }
+
+    fn pane_view_mode(&self, pane_idx: usize) -> ViewMode {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .map_or(ViewMode::Details, |t| t.view_mode)
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or(ViewMode::Details, |p| p.tab.view_mode)
+        }
+    }
+
+    fn pane_sort(&self, pane_idx: usize) -> (SortColumn, SortDirection) {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .map_or((SortColumn::Name, SortDirection::Ascending), |t| {
+                    (t.sort_column, t.sort_direction)
+                })
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or((SortColumn::Name, SortDirection::Ascending), |p| {
+                    (p.tab.sort_column, p.tab.sort_direction)
+                })
+        }
+    }
+
+    fn pane_can_go_back(&self, pane_idx: usize) -> bool {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .is_some_and(TabState::can_go_back)
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .is_some_and(|p| p.tab.can_go_back())
+        }
+    }
+
+    fn pane_can_go_forward(&self, pane_idx: usize) -> bool {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .is_some_and(TabState::can_go_forward)
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .is_some_and(|p| p.tab.can_go_forward())
+        }
+    }
+
+    fn pane_is_loading(&self, pane_idx: usize) -> bool {
+        if pane_idx == 0 {
+            self.is_loading
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .is_some_and(|p| p.is_loading)
+        }
+    }
+
+    fn pane_load_error(&self, pane_idx: usize) -> Option<&str> {
+        if pane_idx == 0 {
+            self.load_error.as_deref()
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .and_then(|p| p.load_error.as_deref())
+        }
+    }
+
+    fn pane_scan_gen(&self, pane_idx: usize) -> Arc<AtomicU64> {
+        if pane_idx == 0 {
+            Arc::clone(&self.scan_gen)
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or_else(|| Arc::clone(&self.scan_gen), |p| Arc::clone(&p.scan_gen))
+        }
+    }
+
+    fn focus_pane(&mut self, pane_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        let changed = self.active_pane != pane_idx;
+        self.active_pane = pane_idx;
+        let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+        window.focus(&focus, cx);
+        if changed {
+            self.file_list.context_menu = None;
+            self.sync_preview(cx);
+        }
+        cx.notify();
+    }
+
+    fn add_split_pane(&mut self, dest: Location, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_count() >= MAX_SPLIT_PANES {
+            return;
+        }
+        let pane_id = self.next_pane_id;
+        self.next_pane_id = self.next_pane_id.saturating_add(1);
+        let default_view = self.pane_view_mode(self.active_pane);
+        let rename_input = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
+        let rename_sub = cx.subscribe_in(
+            &rename_input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| {
+                let Some(pidx) = this.pane_index_by_id(pane_id) else {
+                    return;
+                };
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.active_pane = pidx;
+                        let new_name = input.read(cx).value().to_string();
+                        this.commit_inline_rename(&new_name, window, cx);
+                    }
+                    InputEvent::Blur => {
+                        this.active_pane = pidx;
+                        this.cancel_inline_rename(window, cx);
+                    }
+                    _ => {}
+                }
+            },
+        );
+        let file_list = FileListState::new(rename_input, cx.focus_handle());
+        let pane = SplitPane {
+            id: pane_id,
+            tab: TabState::new(TabId(pane_id), dest, default_view),
+            entries: Arc::new(Vec::new()),
+            shell_parsing_names: Arc::new(HashMap::new()),
+            loaded_location: None,
+            watcher: None,
+            scan_gen: Arc::new(AtomicU64::new(0)),
+            is_loading: false,
+            load_error: None,
+            pending_refresh: false,
+            file_list,
+            _rename_sub: rename_sub,
+        };
+        self.extra_panes.push(pane);
+        let new_idx = self.pane_count() - 1;
+        self.active_pane = new_idx;
+        self.address_editing = false;
+        self.start_pane_directory_load(new_idx, false, window, cx);
+        let focus = self.pane_file_list(new_idx).focus_handle.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn close_split_pane(&mut self, pane_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pane_count() <= 1 || pane_idx >= self.pane_count() {
+            return;
+        }
+        self.file_list.context_menu = None;
+        if pane_idx == 0 {
+            let promoted = self.extra_panes.remove(0);
+            let next_loc = promoted.tab.location().clone();
+            let next_view = promoted.tab.view_mode;
+            let next_sort_col = promoted.tab.sort_column;
+            let next_sort_dir = promoted.tab.sort_direction;
+            {
+                let mut state = self.app_state.borrow_mut();
+                if let Some(tab) = state
+                    .window_mut(self.window_id)
+                    .and_then(|w| w.active_tab_mut())
+                {
+                    tab.navigate(next_loc);
+                    tab.view_mode = next_view;
+                    tab.sort_column = next_sort_col;
+                    tab.sort_direction = next_sort_dir;
+                }
+            }
+            if self.active_pane > 0 {
+                self.active_pane = self.active_pane.saturating_sub(1);
+            }
+            self.start_pane_directory_load(0, false, window, cx);
+        } else {
+            self.extra_panes.remove(pane_idx - 1);
+            if self.active_pane == pane_idx {
+                self.active_pane = pane_idx.saturating_sub(1);
+            } else if self.active_pane > pane_idx {
+                self.active_pane = self.active_pane.saturating_sub(1);
+            }
+        }
+        let focus = self.pane_file_list(self.active_pane).focus_handle.clone();
+        window.focus(&focus, cx);
+        self.sync_preview(cx);
+        cx.notify();
     }
 
     fn open_tab_at(&mut self, loc: Location, window: &mut Window, cx: &mut Context<Self>) {
@@ -648,6 +1047,7 @@ impl ExplorerWindow {
             state.open_tab_in_window(self.window_id, loc).is_ok()
         };
         if opened {
+            self.active_pane = 0;
             self.address_editing = false;
             self.start_directory_load(window, cx);
         }
@@ -667,7 +1067,21 @@ impl ExplorerWindow {
     }
 
     fn navigate_active_tab(&mut self, dest: Location, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = {
+        self.navigate_pane(self.active_pane, dest, window, cx);
+    }
+
+    fn navigate_pane(
+        &mut self,
+        pane_idx: usize,
+        dest: Location,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
+        let changed = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             let Some(win) = state.window_mut(self.window_id) else {
                 return;
@@ -678,73 +1092,109 @@ impl ExplorerWindow {
             let before = tab.generation();
             tab.navigate(dest);
             tab.generation() != before
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            let before = p.tab.generation();
+            p.tab.navigate(dest);
+            p.tab.generation() != before
+        } else {
+            false
         };
         if changed {
             self.address_editing = false;
-            self.start_directory_load(window, cx);
+            self.start_pane_directory_load(pane_idx, false, window, cx);
         } else {
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
             cx.notify();
         }
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = {
+        let pane_idx = self.active_pane;
+        let changed = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             state
                 .window_mut(self.window_id)
                 .and_then(|w| w.active_tab_mut())
-                .is_some_and(explorer_core::TabState::go_back)
+                .is_some_and(TabState::go_back)
+        } else {
+            self.extra_panes
+                .get_mut(pane_idx - 1)
+                .is_some_and(|p| p.tab.go_back())
         };
         if changed {
             self.address_editing = false;
-            self.start_directory_load(window, cx);
+            self.start_pane_directory_load(pane_idx, false, window, cx);
         }
     }
 
     fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = {
+        let pane_idx = self.active_pane;
+        let changed = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             state
                 .window_mut(self.window_id)
                 .and_then(|w| w.active_tab_mut())
-                .is_some_and(explorer_core::TabState::go_forward)
+                .is_some_and(TabState::go_forward)
+        } else {
+            self.extra_panes
+                .get_mut(pane_idx - 1)
+                .is_some_and(|p| p.tab.go_forward())
         };
         if changed {
             self.address_editing = false;
-            self.start_directory_load(window, cx);
+            self.start_pane_directory_load(pane_idx, false, window, cx);
         }
     }
 
     fn go_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let changed = {
+        self.go_up_pane(self.active_pane, window, cx);
+    }
+
+    fn go_up_pane(&mut self, pane_idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
+        let changed = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             state
                 .window_mut(self.window_id)
                 .and_then(|w| w.active_tab_mut())
-                .is_some_and(explorer_core::TabState::go_up)
+                .is_some_and(TabState::go_up)
+        } else {
+            self.extra_panes
+                .get_mut(pane_idx - 1)
+                .is_some_and(|p| p.tab.go_up())
         };
         if changed {
             self.address_editing = false;
-            self.start_directory_load(window, cx);
+            self.start_pane_directory_load(pane_idx, false, window, cx);
         }
     }
 
     fn refresh_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_active_tab_inner(false, window, cx);
+        self.refresh_pane_inner(self.active_pane, false, window, cx);
     }
 
-    fn refresh_active_tab_background(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let preserve_search = self.search_active;
-        self.refresh_active_tab_inner(preserve_search, window, cx);
-    }
-
-    fn refresh_active_tab_inner(
+    fn refresh_pane_background(
         &mut self,
+        pane_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let preserve_search = self.search_active && pane_idx == self.active_pane;
+        self.refresh_pane_inner(pane_idx, preserve_search, window, cx);
+    }
+
+    fn refresh_pane_inner(
+        &mut self,
+        pane_idx: usize,
         preserve_search: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        {
+        if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             if let Some(tab) = state
                 .window_mut(self.window_id)
@@ -752,16 +1202,15 @@ impl ExplorerWindow {
             {
                 tab.next_generation();
             }
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            p.tab.next_generation();
+        } else {
+            return;
         }
-        self.start_directory_load_inner(preserve_search, window, cx);
+        self.start_pane_directory_load(pane_idx, preserve_search, window, cx);
     }
 
-    fn activate_tab(
-        &mut self,
-        tab_id: explorer_core::TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn activate_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let ok = {
             let mut state = self.app_state.borrow_mut();
             state
@@ -769,17 +1218,13 @@ impl ExplorerWindow {
                 .is_some_and(|w| w.activate_tab(tab_id).is_ok())
         };
         if ok {
+            self.active_pane = 0;
             self.address_editing = false;
             self.start_directory_load(window, cx);
         }
     }
 
-    fn close_tab(
-        &mut self,
-        tab_id: explorer_core::TabId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
         let outcome = {
             let mut state = self.app_state.borrow_mut();
             let Some(win) = state.window_mut(self.window_id) else {
@@ -793,6 +1238,7 @@ impl ExplorerWindow {
                 window.remove_window();
             }
             Ok(CloseTabOutcome::TabClosed) => {
+                self.active_pane = 0;
                 self.address_editing = false;
                 self.start_directory_load(window, cx);
             }
@@ -810,6 +1256,7 @@ impl ExplorerWindow {
                 .is_ok()
         };
         if ok {
+            self.active_pane = 0;
             self.address_editing = false;
             self.start_directory_load(window, cx);
         }
@@ -828,14 +1275,10 @@ impl ExplorerWindow {
     }
 
     fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current_text = {
-            let state = self.app_state.borrow();
-            state
-                .window(self.window_id)
-                .and_then(|w| w.active_tab())
-                .map(|t| location_display_string(t.location(), self.locale))
-                .unwrap_or_default()
-        };
+        let current_text = self
+            .active_location()
+            .map(|loc| location_display_string(&loc, self.locale))
+            .unwrap_or_default();
         self.address_editing = true;
         self.address_input.update(cx, |input, cx| {
             input.set_value(current_text, window, cx);
@@ -845,7 +1288,8 @@ impl ExplorerWindow {
     }
 
     fn cycle_sort(&mut self, cx: &mut Context<Self>) {
-        let (col, dir) = {
+        let pane_idx = self.active_pane;
+        let (col, dir) = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             let Some(tab) = state
                 .window_mut(self.window_id)
@@ -866,37 +1310,48 @@ impl ExplorerWindow {
             }
             tab.clear_selection();
             (tab.sort_column, tab.sort_direction)
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            if p.tab.sort_direction == SortDirection::Ascending {
+                p.tab.sort_direction = SortDirection::Descending;
+            } else {
+                p.tab.sort_direction = SortDirection::Ascending;
+                p.tab.sort_column = match p.tab.sort_column {
+                    SortColumn::Name => SortColumn::Modified,
+                    SortColumn::Modified => SortColumn::Kind,
+                    SortColumn::Kind => SortColumn::Size,
+                    SortColumn::Size => SortColumn::Name,
+                };
+            }
+            p.tab.clear_selection();
+            (p.tab.sort_column, p.tab.sort_direction)
+        } else {
+            return;
         };
-        self.file_list.selection_anchor = None;
-        self.file_list.renaming_index = None;
-        self.file_list.rename_error = None;
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.selection_anchor = None;
+        fl.renaming_index = None;
+        fl.rename_error = None;
+        fl.typeahead.clear();
         self.file_list.context_menu = None;
-        let entries = Arc::make_mut(&mut self.entries);
-        sort_entries(entries, col, dir, true, &self.interner);
+        let interner = Arc::clone(&self.interner);
+        let entries = Arc::make_mut(self.pane_entries_mut(pane_idx));
+        sort_entries(entries, col, dir, true, &interner);
         self.sync_preview(cx);
         cx.notify();
     }
 
     fn cycle_view_mode(&mut self, cx: &mut Context<Self>) {
-        let next = {
-            let state = self.app_state.borrow();
-            let Some(tab) = state
-                .window(self.window_id)
-                .and_then(explorer_core::WindowState::active_tab)
-            else {
-                return;
-            };
-            match tab.view_mode {
-                ViewMode::Details => ViewMode::List,
-                ViewMode::List => ViewMode::LargeIcons,
-                ViewMode::LargeIcons => ViewMode::Details,
-            }
+        let next = match self.pane_view_mode(self.active_pane) {
+            ViewMode::Details => ViewMode::List,
+            ViewMode::List => ViewMode::LargeIcons,
+            ViewMode::LargeIcons => ViewMode::Details,
         };
         self.set_view_mode(next, cx);
     }
 
     fn set_view_mode(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
-        {
+        let pane_idx = self.active_pane;
+        if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             let Some(tab) = state
                 .window_mut(self.window_id)
@@ -908,6 +1363,11 @@ impl ExplorerWindow {
                 return;
             }
             tab.view_mode = mode;
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            if p.tab.view_mode == mode {
+                return;
+            }
+            p.tab.view_mode = mode;
         }
         cx.notify();
     }
@@ -944,17 +1404,11 @@ impl ExplorerWindow {
     }
 
     fn prepare_ai_drawer_roots(&mut self, explicit_dir: Option<PathBuf>) {
-        let (settings, active_dir) = {
-            let state = self.app_state.borrow();
-            let dir = state
-                .window(self.window_id)
-                .and_then(|w| w.active_tab())
-                .and_then(|t| match t.location() {
-                    Location::Fs(p) => Some(p.clone()),
-                    Location::ThisPc | Location::ZipArchive { .. } | Location::Shell { .. } => None,
-                });
-            (state.settings().clone(), dir)
-        };
+        let settings = self.app_state.borrow().settings().clone();
+        let active_dir = self.active_location().and_then(|loc| match loc {
+            Location::Fs(p) => Some(p),
+            Location::ThisPc | Location::ZipArchive { .. } | Location::Shell { .. } => None,
+        });
         self.ai_drawer.seed_from_settings(&settings);
 
         let fallback_downloads = self
@@ -987,26 +1441,22 @@ impl ExplorerWindow {
     }
 
     fn sync_preview(&mut self, cx: &mut Context<Self>) {
-        let (is_preview_open, location, first_selected) = {
+        let is_preview_open = {
             let state = self.app_state.borrow();
-            let Some(win) = state.window(self.window_id) else {
-                return;
-            };
-            let is_preview_open = win.right_drawer() == RightDrawer::Preview;
-            let Some(tab) = win.active_tab() else {
-                return;
-            };
-            (
-                is_preview_open,
-                tab.location().clone(),
-                tab.selection().first().copied(),
-            )
+            state
+                .window(self.window_id)
+                .is_some_and(|w| w.right_drawer() == RightDrawer::Preview)
         };
-
         if !is_preview_open {
             self.preview.clear();
             return;
         }
+        let pane_idx = self.active_pane;
+        let Some(location) = self.pane_location(pane_idx) else {
+            self.preview.clear();
+            return;
+        };
+        let first_selected = self.pane_selection(pane_idx).first().copied();
 
         if self.search_active {
             let Some(hit) =
@@ -1042,7 +1492,9 @@ impl ExplorerWindow {
             return;
         }
 
-        let Some(entry) = first_selected.and_then(|idx| self.entries.get(idx).cloned()) else {
+        let Some(entry) =
+            first_selected.and_then(|idx| self.pane_entries(pane_idx).get(idx).cloned())
+        else {
             self.preview.clear();
             return;
         };
@@ -1082,22 +1534,24 @@ impl ExplorerWindow {
     }
 
     fn start_directory_load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_directory_load_inner(false, window, cx);
+        self.start_pane_directory_load(0, false, window, cx);
     }
 
     #[expect(
         clippy::too_many_lines,
-        reason = "Directory load handles in-place refresh scroll preservation, FS streaming, and ZIP listing"
+        reason = "Pane directory load handles in-place scroll preservation, FS streaming, ZIP listing, and Shell streaming"
     )]
-    fn start_directory_load_inner(
+    fn start_pane_directory_load(
         &mut self,
+        pane_idx: usize,
         preserve_search: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (location, generation, sort_col, sort_dir, include_hidden) = {
+        let include_hidden = self.app_state.borrow().settings().show_hidden;
+        let pane_id = self.pane_id_at(pane_idx);
+        let (location, generation, sort_col, sort_dir) = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
-            let include_hidden = state.settings().show_hidden;
             let Some(tab) = state
                 .window_mut(self.window_id)
                 .and_then(|w| w.active_tab_mut())
@@ -1112,56 +1566,111 @@ impl ExplorerWindow {
                 tab.generation(),
                 tab.sort_column,
                 tab.sort_direction,
-                include_hidden,
             )
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            if !preserve_search {
+                p.tab.clear_selection();
+            }
+            (
+                p.tab.location().clone(),
+                p.tab.generation(),
+                p.tab.sort_column,
+                p.tab.sort_direction,
+            )
+        } else {
+            return;
         };
 
-        self.scan_gen.store(generation, Ordering::Release);
-        let is_same_location = self.loaded_location.as_ref() == Some(&location);
-        self.loaded_location = Some(location.clone());
+        let scan_gen = self.pane_scan_gen(pane_idx);
+        scan_gen.store(generation, Ordering::Release);
+
+        let is_same_location = if pane_idx == 0 {
+            let same = self.loaded_location.as_ref() == Some(&location);
+            self.loaded_location = Some(location.clone());
+            same
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            let same = p.loaded_location.as_ref() == Some(&location);
+            p.loaded_location = Some(location.clone());
+            same
+        } else {
+            false
+        };
+
         if !preserve_search {
-            self.clear_search_state();
-            self.search_input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
-            self.file_list.selection_anchor = None;
-            self.file_list.renaming_index = None;
-            self.file_list.rename_error = None;
-            self.file_list.context_menu = None;
+            if pane_idx == self.active_pane {
+                self.clear_search_state();
+                self.search_input.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                });
+                self.file_list.context_menu = None;
+            }
+            let fl = self.pane_file_list_mut(pane_idx);
+            fl.selection_anchor = None;
+            fl.renaming_index = None;
+            fl.rename_error = None;
+            fl.typeahead.clear();
         }
         if !is_same_location {
-            self.entries = Arc::new(Vec::new());
-            self.shell_parsing_names = Arc::new(HashMap::new());
-            self.file_list
+            if pane_idx == 0 {
+                self.entries = Arc::new(Vec::new());
+                self.shell_parsing_names = Arc::new(HashMap::new());
+            } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                p.entries = Arc::new(Vec::new());
+                p.shell_parsing_names = Arc::new(HashMap::new());
+            }
+            self.pane_file_list(pane_idx)
                 .scroll_handle
                 .0
                 .borrow()
                 .base_handle
                 .set_offset(point(px(0.0), px(0.0)));
         }
-        self.watcher = None;
-        self.load_error = None;
-        self.pending_refresh = false;
-        self.file_list.clear_failed_caches();
-        if !preserve_search {
+
+        if pane_idx == 0 {
+            self.watcher = None;
+            self.load_error = None;
+            self.pending_refresh = false;
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            p.watcher = None;
+            p.load_error = None;
+            p.pending_refresh = false;
+        }
+        self.render_caches.clear_failed();
+        if !preserve_search && pane_idx == self.active_pane {
             self.sync_preview(cx);
+        }
+        if pane_idx == self.active_pane && !self.address_editing && !preserve_search {
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
         }
 
         match location {
             Location::ThisPc => {
-                self.shell_parsing_names = Arc::new(HashMap::new());
+                if pane_idx == 0 {
+                    self.shell_parsing_names = Arc::new(HashMap::new());
+                    self.is_loading = false;
+                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                    p.shell_parsing_names = Arc::new(HashMap::new());
+                    p.is_loading = false;
+                }
                 Self::spawn_sidebar_refresh(window, cx);
-                self.is_loading = false;
                 cx.notify();
             }
             Location::Fs(path) => {
-                self.shell_parsing_names = Arc::new(HashMap::new());
+                if pane_idx == 0 {
+                    self.shell_parsing_names = Arc::new(HashMap::new());
+                    self.is_loading = true;
+                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                    p.shell_parsing_names = Arc::new(HashMap::new());
+                    p.is_loading = true;
+                }
                 self.services.search_coordinator.notify_visited(&path);
-                self.is_loading = true;
-                self.arm_watcher(&path, window, cx);
-                self.spawn_fs_stream(
+                self.arm_pane_watcher(pane_idx, pane_id, &path, window, cx);
+                self.spawn_pane_fs_stream(
+                    pane_id,
                     path,
                     generation,
+                    scan_gen,
                     sort_col,
                     sort_dir,
                     include_hidden,
@@ -1175,50 +1684,82 @@ impl ExplorerWindow {
                 archive_path,
                 inner_dir,
             } => {
-                self.shell_parsing_names = Arc::new(HashMap::new());
-                self.is_loading = true;
+                if pane_idx == 0 {
+                    self.shell_parsing_names = Arc::new(HashMap::new());
+                    self.is_loading = true;
+                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                    p.shell_parsing_names = Arc::new(HashMap::new());
+                    p.is_loading = true;
+                }
                 let interner = Arc::clone(&self.interner);
-                let scan_gen = Arc::clone(&self.scan_gen);
                 let bg_task = cx
                     .background_executor()
                     .spawn(async move { list_archive_dir(&archive_path, &inner_dir, &interner) });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = bg_task.await;
                     let _ = this.update(cx, |view, cx| {
-                        if view.scan_gen.load(Ordering::Acquire) != generation {
+                        let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                            return;
+                        };
+                        if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
                             return;
                         }
                         match result {
                             Ok(mut items) => {
                                 sort_entries(&mut items, sort_col, sort_dir, true, &view.interner);
-                                view.entries = Arc::new(items);
+                                *view.pane_entries_mut(pidx) = Arc::new(items);
                             }
                             Err(err) => {
                                 tracing::warn!(?err, "failed to list archive directory");
-                                view.load_error = Some(err.to_string());
+                                if pidx == 0 {
+                                    view.load_error = Some(err.to_string());
+                                } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                    p.load_error = Some(err.to_string());
+                                }
                             }
                         }
-                        view.is_loading = false;
-                        view.sync_preview(cx);
+                        if pidx == 0 {
+                            view.is_loading = false;
+                        } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                            p.is_loading = false;
+                        }
+                        if pidx == view.active_pane {
+                            view.sync_preview(cx);
+                        }
                         cx.notify();
                     });
-                    let _ = scan_gen;
                 })
                 .detach();
                 cx.notify();
             }
             Location::Shell { parsing_name, .. } => {
-                self.is_loading = true;
-                self.spawn_shell_stream(parsing_name, generation, sort_col, sort_dir, window, cx);
+                if pane_idx == 0 {
+                    self.is_loading = true;
+                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                    p.is_loading = true;
+                }
+                self.spawn_pane_shell_stream(
+                    pane_id,
+                    parsing_name,
+                    generation,
+                    scan_gen,
+                    sort_col,
+                    sort_dir,
+                    window,
+                    cx,
+                );
                 cx.notify();
             }
         }
     }
 
-    fn spawn_shell_stream(
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn spawn_pane_shell_stream(
         &self,
+        pane_id: u64,
         parsing_name: String,
         generation: u64,
+        scan_gen: Arc<AtomicU64>,
         sort_col: SortColumn,
         sort_dir: SortDirection,
         window: &mut Window,
@@ -1227,11 +1768,10 @@ impl ExplorerWindow {
         let (batch_tx, batch_rx) = unbounded::<Vec<ShellEntry>>();
         let (err_tx, err_rx) = crossbeam_channel::bounded::<String>(1);
         let interner = Arc::clone(&self.interner);
-        let scan_gen = Arc::clone(&self.scan_gen);
 
         let interner_bg = Arc::clone(&interner);
         let _ = std::thread::Builder::new()
-            .name(format!("explorer-shell-stream-{generation}"))
+            .name(format!("explorer-shell-stream-{pane_id}-{generation}"))
             .spawn(move || {
                 if let Err(err) = stream_shell_namespace(
                     &parsing_name,
@@ -1294,21 +1834,37 @@ impl ExplorerWindow {
 
                     let ok = this
                         .update(cx, |view, cx| {
-                            if view.scan_gen.load(Ordering::Acquire) != generation {
+                            let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                                return;
+                            };
+                            if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
                                 return;
                             }
                             if let Some(map) = snapshot_map {
-                                view.shell_parsing_names = map;
+                                if pidx == 0 {
+                                    view.shell_parsing_names = map;
+                                } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                    p.shell_parsing_names = map;
+                                }
                             }
                             if let Some(entries) = snapshot_files {
-                                view.entries = entries;
+                                *view.pane_entries_mut(pidx) = entries;
                             }
                             if disconnected {
-                                if let Some(err) = stream_err {
-                                    view.load_error = Some(err);
+                                if pidx == 0 {
+                                    if let Some(err) = stream_err {
+                                        view.load_error = Some(err);
+                                    }
+                                    view.is_loading = false;
+                                } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                    if let Some(err) = stream_err {
+                                        p.load_error = Some(err);
+                                    }
+                                    p.is_loading = false;
                                 }
-                                view.is_loading = false;
-                                view.sync_preview(cx);
+                                if pidx == view.active_pane {
+                                    view.sync_preview(cx);
+                                }
                             }
                             cx.notify();
                         })
@@ -1326,23 +1882,42 @@ impl ExplorerWindow {
         .detach();
     }
 
-    fn arm_watcher(&mut self, path: &std::path::Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn arm_pane_watcher(
+        &mut self,
+        pane_idx: usize,
+        pane_id: u64,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let (watch_tx, watch_rx) = crossbeam_channel::bounded::<WatchEvent>(32);
         match DirWatcher::start(path.to_path_buf(), Duration::from_millis(200), watch_tx) {
             Ok(watcher) => {
-                self.watcher = Some(watcher);
+                if pane_idx == 0 {
+                    self.watcher = Some(watcher);
+                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                    p.watcher = Some(watcher);
+                }
                 cx.spawn_in(window, async move |this, cx| {
                     loop {
                         match watch_rx.try_recv() {
                             Ok(_event) => {
-                                // Drain any coalesced events already queued.
                                 while watch_rx.try_recv().is_ok() {}
                                 let alive = this
                                     .update_in(cx, |view, window, cx| {
-                                        if view.file_list.renaming_index.is_some() {
-                                            view.pending_refresh = true;
+                                        let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                                            return;
+                                        };
+                                        if view.pane_file_list(pidx).renaming_index.is_some() {
+                                            if pidx == 0 {
+                                                view.pending_refresh = true;
+                                            } else if let Some(p) =
+                                                view.extra_panes.get_mut(pidx - 1)
+                                            {
+                                                p.pending_refresh = true;
+                                            }
                                         } else {
-                                            view.refresh_active_tab_background(window, cx);
+                                            view.refresh_pane_background(pidx, window, cx);
                                         }
                                     })
                                     .is_ok();
@@ -1368,10 +1943,12 @@ impl ExplorerWindow {
     }
 
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-    fn spawn_fs_stream(
+    fn spawn_pane_fs_stream(
         &self,
+        pane_id: u64,
         path: std::path::PathBuf,
         generation: u64,
+        scan_gen: Arc<AtomicU64>,
         sort_col: SortColumn,
         sort_dir: SortDirection,
         include_hidden: bool,
@@ -1382,7 +1959,6 @@ impl ExplorerWindow {
         let (chunk_tx, chunk_rx) = crossbeam_channel::bounded::<DirChunk>(16);
         let (err_tx, err_rx) = crossbeam_channel::bounded::<String>(1);
         let interner = Arc::clone(&self.interner);
-        let scan_gen = Arc::clone(&self.scan_gen);
         let opts = ReadOptions {
             include_hidden,
             ..ReadOptions::default()
@@ -1445,18 +2021,30 @@ impl ExplorerWindow {
 
                     let ok = this
                         .update(cx, |view, cx| {
-                            if view.scan_gen.load(Ordering::Acquire) != generation {
+                            let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                                return;
+                            };
+                            if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
                                 return;
                             }
                             if let Some(entries) = final_entries {
-                                view.entries = entries;
+                                *view.pane_entries_mut(pidx) = entries;
                             }
                             if saw_final || disconnected {
-                                if let Some(err) = stream_err {
-                                    view.load_error = Some(err);
+                                if pidx == 0 {
+                                    if let Some(err) = stream_err {
+                                        view.load_error = Some(err);
+                                    }
+                                    view.is_loading = false;
+                                } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                    if let Some(err) = stream_err {
+                                        p.load_error = Some(err);
+                                    }
+                                    p.is_loading = false;
                                 }
-                                view.is_loading = false;
-                                view.sync_preview(cx);
+                                if pidx == view.active_pane {
+                                    view.sync_preview(cx);
+                                }
                             }
                             cx.notify();
                         })
@@ -1567,21 +2155,64 @@ impl ExplorerWindow {
         self.toggle_drawer(RightDrawer::AiOrganizer, cx);
     }
 
+    fn on_split_pane(&mut self, _: &SplitPaneAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_split_pane(Location::ThisPc, window, cx);
+    }
+
+    fn on_close_split_pane(
+        &mut self,
+        _: &CloseSplitPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_split_pane(self.active_pane, window, cx);
+    }
+
+    fn on_focus_next_pane(
+        &mut self,
+        _: &FocusNextPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let count = self.pane_count();
+        if count > 1 {
+            let next = (self.active_pane + 1) % count;
+            self.focus_pane(next, window, cx);
+        }
+    }
+
+    fn on_focus_pane_1(&mut self, _: &FocusPane1, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(0, window, cx);
+    }
+
+    fn on_focus_pane_2(&mut self, _: &FocusPane2, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(1, window, cx);
+    }
+
+    fn on_focus_pane_3(&mut self, _: &FocusPane3, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(2, window, cx);
+    }
+
+    fn on_focus_pane_4(&mut self, _: &FocusPane4, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(3, window, cx);
+    }
+
+    fn on_focus_pane_5(&mut self, _: &FocusPane5, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(4, window, cx);
+    }
+
+    fn on_focus_pane_6(&mut self, _: &FocusPane6, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_pane(5, window, cx);
+    }
+
     fn on_select_all(&mut self, _: &SelectAll, _: &mut Window, cx: &mut Context<Self>) {
+        let pane_idx = self.active_pane;
         let count = if self.search_active {
             self.search_results.hits().len()
         } else {
-            self.entries.len()
+            self.pane_entries(pane_idx).len()
         };
-        {
-            let mut state = self.app_state.borrow_mut();
-            if let Some(tab) = state
-                .window_mut(self.window_id)
-                .and_then(|w| w.active_tab_mut())
-            {
-                tab.set_selection(0..count);
-            }
-        }
+        self.set_pane_selection(pane_idx, 0..count);
         self.sync_preview(cx);
         cx.notify();
     }
@@ -1642,28 +2273,26 @@ impl ExplorerWindow {
         &mut self,
         _: &OpenProperties,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        self.open_properties_selected(window);
+        self.open_properties_selected(window, cx);
     }
 
     fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.properties_modal.is_some() {
+            return;
+        }
         if self.pending_delete.is_some() {
             self.execute_confirmed_delete(window, cx);
             return;
         }
-        if self.file_list.renaming_index.is_some() {
+        let pane_idx = self.active_pane;
+        if self.pane_file_list(pane_idx).renaming_index.is_some() {
             return;
         }
-        let primary = {
-            let state = self.app_state.borrow();
-            state
-                .window(self.window_id)
-                .and_then(|w| w.active_tab())
-                .and_then(|t| t.selection().first().copied())
-        };
+        let primary = self.pane_selection(pane_idx).first().copied();
         if let Some(idx) = primary {
-            self.handle_open_index(idx, window, cx);
+            self.handle_open_index_for_pane(pane_idx, idx, window, cx);
         }
     }
 
@@ -1673,15 +2302,25 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pane_idx = self.active_pane;
+        if self.properties_modal.is_some() {
+            self.properties_modal = None;
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
         if self.pending_delete.is_some() {
             self.pending_delete = None;
-            window.focus(&self.file_list.focus_handle, cx);
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
             cx.notify();
             return;
         }
         if self.address_editing {
             self.address_editing = false;
-            window.focus(&self.file_list.focus_handle, cx);
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
             cx.notify();
             return;
         }
@@ -1690,9 +2329,20 @@ impl ExplorerWindow {
             cx.notify();
             return;
         }
-        if self.file_list.renaming_index.is_some() {
+        if self.pane_file_list(pane_idx).renaming_index.is_some() {
             self.cancel_inline_rename(window, cx);
-            window.focus(&self.file_list.focus_handle, cx);
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
+            return;
+        }
+        if self
+            .pane_file_list(pane_idx)
+            .typeahead
+            .active_query()
+            .is_some()
+        {
+            self.pane_file_list_mut(pane_idx).typeahead.clear();
+            cx.notify();
             return;
         }
         if self.search_active {
@@ -1701,44 +2351,47 @@ impl ExplorerWindow {
             });
             self.clear_search(cx);
         }
-        window.focus(&self.file_list.focus_handle, cx);
+        let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+        window.focus(&focus, cx);
     }
 }
 
 impl ExplorerWindow {
     fn active_location(&self) -> Option<Location> {
-        let state = self.app_state.borrow();
-        state
-            .window(self.window_id)
-            .and_then(|w| w.active_tab())
-            .map(|t| t.location().clone())
+        self.pane_location(self.active_pane)
     }
 
     fn selected_paths(&self) -> Vec<PathBuf> {
-        let state = self.app_state.borrow();
-        let Some(tab) = state.window(self.window_id).and_then(|w| w.active_tab()) else {
-            return Vec::new();
-        };
+        let pane_idx = self.active_pane;
+        let sel = self.pane_selection(pane_idx);
         if self.search_active {
-            return tab
-                .selection()
+            return sel
                 .iter()
                 .filter_map(|&idx| self.search_results.hits().get(idx))
                 .map(|hit| hit.path.clone())
                 .collect();
         }
-        let Some(Location::Fs(dir)) = self.active_location() else {
+        let Some(Location::Fs(dir)) = self.pane_location(pane_idx) else {
             return Vec::new();
         };
-        tab.selection()
-            .iter()
-            .filter_map(|&idx| self.entries.get(idx))
+        let entries = self.pane_entries(pane_idx);
+        sel.iter()
+            .filter_map(|&idx| entries.get(idx))
             .map(|e| dir.join(e.name.as_str()))
             .collect()
     }
 
-    fn sort_by_column(&mut self, col: SortColumn, cx: &mut Context<Self>) {
-        let (col, dir) = {
+    fn sort_by_column_for_pane(
+        &mut self,
+        pane_idx: usize,
+        col: SortColumn,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
+        let (col, dir) = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             let Some(tab) = state
                 .window_mut(self.window_id)
@@ -1757,79 +2410,266 @@ impl ExplorerWindow {
             }
             tab.clear_selection();
             (tab.sort_column, tab.sort_direction)
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            if p.tab.sort_column == col {
+                p.tab.sort_direction = match p.tab.sort_direction {
+                    SortDirection::Ascending => SortDirection::Descending,
+                    SortDirection::Descending => SortDirection::Ascending,
+                };
+            } else {
+                p.tab.sort_column = col;
+                p.tab.sort_direction = SortDirection::Ascending;
+            }
+            p.tab.clear_selection();
+            (p.tab.sort_column, p.tab.sort_direction)
+        } else {
+            return;
         };
-        self.file_list.selection_anchor = None;
-        self.file_list.renaming_index = None;
-        self.file_list.rename_error = None;
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.selection_anchor = None;
+        fl.renaming_index = None;
+        fl.rename_error = None;
+        fl.typeahead.clear();
         self.file_list.context_menu = None;
-        let entries = Arc::make_mut(&mut self.entries);
-        sort_entries(entries, col, dir, true, &self.interner);
+        let interner = Arc::clone(&self.interner);
+        let entries = Arc::make_mut(self.pane_entries_mut(pane_idx));
+        sort_entries(entries, col, dir, true, &interner);
         self.sync_preview(cx);
         cx.notify();
     }
 
-    fn clear_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_selection_for_pane(
+        &mut self,
+        pane_idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
         self.file_list.context_menu = None;
-        self.file_list.selection_anchor = None;
-        let had_selection = {
-            let mut state = self.app_state.borrow_mut();
-            state
-                .window_mut(self.window_id)
-                .and_then(|w| w.active_tab_mut())
-                .is_some_and(|tab| {
-                    let non_empty = !tab.selection().is_empty();
-                    tab.clear_selection();
-                    non_empty
-                })
-        };
-        window.focus(&self.file_list.focus_handle, cx);
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.selection_anchor = None;
+        fl.typeahead.clear();
+        let had_selection = self.clear_pane_selection(pane_idx);
+        let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+        window.focus(&focus, cx);
         if had_selection {
             self.sync_preview(cx);
         }
         cx.notify();
     }
 
-    fn handle_select_entry(
+    fn handle_select_entry_for_pane(
         &mut self,
+        pane_idx: usize,
         idx: usize,
         ctrl: bool,
         shift: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
         self.file_list.context_menu = None;
-        window.focus(&self.file_list.focus_handle, cx);
-        {
-            let mut state = self.app_state.borrow_mut();
-            let Some(tab) = state
-                .window_mut(self.window_id)
-                .and_then(|w| w.active_tab_mut())
-            else {
-                return;
-            };
+        let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+        window.focus(&focus, cx);
 
-            if shift {
-                let anchor = self.file_list.selection_anchor.unwrap_or(idx);
-                let (start, end) = if anchor <= idx {
-                    (anchor, idx)
-                } else {
-                    (idx, anchor)
-                };
-                tab.set_selection(start..=end);
-            } else if ctrl {
-                let mut current = tab.selection().to_vec();
-                if let Some(pos) = current.iter().position(|&v| v == idx) {
-                    current.remove(pos);
-                } else {
-                    current.push(idx);
-                }
-                tab.set_selection(current);
-                self.file_list.selection_anchor = Some(idx);
+        if shift {
+            let anchor = self
+                .pane_file_list(pane_idx)
+                .selection_anchor
+                .unwrap_or(idx);
+            let (start, end) = if anchor <= idx {
+                (anchor, idx)
             } else {
-                tab.set_selection(std::iter::once(idx));
-                self.file_list.selection_anchor = Some(idx);
+                (idx, anchor)
+            };
+            self.set_pane_selection(pane_idx, start..=end);
+        } else if ctrl {
+            let mut current = self.pane_selection(pane_idx);
+            if let Some(pos) = current.iter().position(|&v| v == idx) {
+                current.remove(pos);
+            } else {
+                current.push(idx);
+            }
+            self.set_pane_selection(pane_idx, current);
+            self.pane_file_list_mut(pane_idx).selection_anchor = Some(idx);
+        } else {
+            self.set_pane_selection(pane_idx, std::iter::once(idx));
+            self.pane_file_list_mut(pane_idx).selection_anchor = Some(idx);
+        }
+        self.sync_preview(cx);
+        cx.notify();
+    }
+
+    /// Handles incremental keyboard type-ahead jump (e.g. pressing `'s'` jumps straight to the
+    /// nearest file/folder starting with `'s'`, cycling on repeat and narrowing on multi-char
+    /// input) as well as Arrow / Home / End selection navigation with automatic scrolling.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Handles arrow/home/end navigation and Turkish-aware incremental type-ahead jump with grid/list scroll"
+    )]
+    fn handle_pane_key_down(
+        &mut self,
+        pane_idx: usize,
+        pane_width: Pixels,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count()
+            || self.properties_modal.is_some()
+            || self.pending_delete.is_some()
+            || self.settings_modal.is_open
+            || self.address_editing
+            || self.pane_file_list(pane_idx).renaming_index.is_some()
+        {
+            return;
+        }
+        self.active_pane = pane_idx;
+        let is_search = self.search_active && pane_idx == self.active_pane;
+        let count = if is_search {
+            self.search_results.hits().len()
+        } else {
+            self.pane_entries(pane_idx).len()
+        };
+        if count == 0 {
+            return;
+        }
+
+        let mods = &event.keystroke.modifiers;
+        let has_cmd_mod = mods.control || mods.alt || mods.platform || mods.function;
+        let view_mode = self.pane_view_mode(pane_idx);
+        let grid_cols = if !is_search && view_mode == ViewMode::LargeIcons {
+            compute_grid_columns(f32::from(pane_width))
+        } else {
+            1
+        };
+        let current = self.pane_selection(pane_idx).first().copied();
+
+        // Arrow / Home / End navigation (no Ctrl/Alt modifiers).
+        if !has_cmd_mod {
+            let nav_target = match event.keystroke.key.as_str() {
+                "down" => Some(current.map_or(0, |c| (c + grid_cols).min(count - 1))),
+                "up" => Some(current.map_or(0, |c| c.saturating_sub(grid_cols))),
+                "right" if grid_cols > 1 => Some(current.map_or(0, |c| (c + 1).min(count - 1))),
+                "left" if grid_cols > 1 => Some(current.map_or(0, |c| c.saturating_sub(1))),
+                "home" => Some(0),
+                "end" => Some(count - 1),
+                _ => None,
+            };
+            if let Some(target_idx) = nav_target {
+                self.pane_file_list_mut(pane_idx).typeahead.clear();
+                self.select_and_scroll_pane_item(
+                    pane_idx, target_idx, grid_cols, mods.shift, window, cx,
+                );
+                cx.stop_propagation();
+                return;
             }
         }
+
+        // Incremental character type-ahead jump (allow Shift or Windows AltGr character input).
+        if has_cmd_mod && !event.prefer_character_input {
+            return;
+        }
+        let Some(raw_char_str) = event.keystroke.key_char.as_deref() else {
+            return;
+        };
+        let mut chars = raw_char_str.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else {
+            return;
+        };
+        if ch.is_control()
+            || (ch.is_whitespace()
+                && self
+                    .pane_file_list(pane_idx)
+                    .typeahead
+                    .active_query()
+                    .is_none())
+        {
+            return;
+        }
+
+        let matched = if is_search {
+            let hits = Arc::clone(self.search_results.hits());
+            self.pane_file_list_mut(pane_idx).typeahead.push_char(
+                ch,
+                Instant::now(),
+                current,
+                hits.len(),
+                |i| hits.get(i).map(|h| h.name.as_str()),
+            )
+        } else {
+            let entries = Arc::clone(self.pane_entries(pane_idx));
+            self.pane_file_list_mut(pane_idx).typeahead.push_char(
+                ch,
+                Instant::now(),
+                current,
+                entries.len(),
+                |i| entries.get(i).map(|e| e.name.as_str()),
+            )
+        };
+
+        let pane_id = self.pane_id_at(pane_idx);
+        let seq = self.pane_file_list(pane_idx).typeahead.seq();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(950))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(pidx) = view.pane_index_by_id(pane_id)
+                    && view.pane_file_list(pidx).typeahead.seq() == seq
+                {
+                    view.pane_file_list_mut(pidx).typeahead.clear();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
+        if let Some(target_idx) = matched {
+            self.select_and_scroll_pane_item(pane_idx, target_idx, grid_cols, false, window, cx);
+        } else {
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
+    fn select_and_scroll_pane_item(
+        &mut self,
+        pane_idx: usize,
+        target_idx: usize,
+        grid_cols: usize,
+        extend_shift: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.file_list.context_menu = None;
+        if extend_shift {
+            let anchor = self
+                .pane_file_list(pane_idx)
+                .selection_anchor
+                .unwrap_or(target_idx);
+            let (start, end) = if anchor <= target_idx {
+                (anchor, target_idx)
+            } else {
+                (target_idx, anchor)
+            };
+            self.set_pane_selection(pane_idx, start..=end);
+        } else {
+            self.set_pane_selection(pane_idx, std::iter::once(target_idx));
+            self.pane_file_list_mut(pane_idx).selection_anchor = Some(target_idx);
+        }
+        let scroll_row = target_idx / grid_cols.max(1);
+        self.pane_file_list(pane_idx)
+            .scroll_handle
+            .scroll_to_item(scroll_row, ScrollStrategy::Nearest);
+        let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+        window.focus(&focus, cx);
         self.sync_preview(cx);
         cx.notify();
     }
@@ -1838,20 +2678,31 @@ impl ExplorerWindow {
         clippy::too_many_lines,
         reason = "Dispatches opening entries across search hits, filesystem, archives, shortcuts, and shell namespaces"
     )]
-    fn handle_open_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_open_index_for_pane(
+        &mut self,
+        pane_idx: usize,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
         if self.search_active {
             let Some(hit) = self.search_results.hits().get(idx).cloned() else {
                 return;
             };
             if hit.flags.is_dir() {
-                self.navigate_active_tab(Location::Fs(hit.path), window, cx);
+                self.navigate_pane(pane_idx, Location::Fs(hit.path), window, cx);
             } else if hit
                 .path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(is_supported_archive_ext)
             {
-                self.navigate_active_tab(
+                self.navigate_pane(
+                    pane_idx,
                     Location::ZipArchive {
                         archive_path: hit.path,
                         inner_dir: CompactString::default(),
@@ -1872,10 +2723,10 @@ impl ExplorerWindow {
             }
             return;
         }
-        let Some(entry) = self.entries.get(idx).cloned() else {
+        let Some(entry) = self.pane_entries(pane_idx).get(idx).cloned() else {
             return;
         };
-        let Some(loc) = self.active_location() else {
+        let Some(loc) = self.pane_location(pane_idx) else {
             return;
         };
         match loc {
@@ -1883,13 +2734,14 @@ impl ExplorerWindow {
             Location::Fs(dir) => {
                 let target = dir.join(entry.name.as_str());
                 if entry.flags.is_dir() {
-                    self.navigate_active_tab(Location::Fs(target), window, cx);
+                    self.navigate_pane(pane_idx, Location::Fs(target), window, cx);
                 } else if self
                     .interner
                     .resolve(entry.ext_id)
                     .is_some_and(|ext| is_supported_archive_ext(ext.as_str()))
                 {
-                    self.navigate_active_tab(
+                    self.navigate_pane(
+                        pane_idx,
                         Location::ZipArchive {
                             archive_path: target,
                             inner_dir: CompactString::default(),
@@ -1918,7 +2770,8 @@ impl ExplorerWindow {
                     compact_str::format_compact!("{inner_dir}/{}", entry.name)
                 };
                 if entry.flags.is_dir() {
-                    self.navigate_active_tab(
+                    self.navigate_pane(
+                        pane_idx,
                         Location::ZipArchive {
                             archive_path,
                             inner_dir: next_inner,
@@ -1946,7 +2799,11 @@ impl ExplorerWindow {
                 }
             }
             Location::Shell { .. } => {
-                let Some(child_parsing) = self.shell_parsing_names.get(&entry.name).cloned() else {
+                let Some(child_parsing) = self
+                    .pane_shell_parsing_names(pane_idx)
+                    .get(&entry.name)
+                    .cloned()
+                else {
                     return;
                 };
                 if child_parsing.is_empty() {
@@ -1956,13 +2813,15 @@ impl ExplorerWindow {
                     if child_parsing.starts_with(r"\\")
                         || (child_parsing.len() >= 3 && child_parsing.as_bytes()[1] == b':')
                     {
-                        self.navigate_active_tab(
+                        self.navigate_pane(
+                            pane_idx,
                             Location::Fs(PathBuf::from(child_parsing)),
                             window,
                             cx,
                         );
                     } else {
-                        self.navigate_active_tab(
+                        self.navigate_pane(
+                            pane_idx,
                             Location::Shell {
                                 parsing_name: child_parsing,
                                 display_name: entry.name,
@@ -2010,27 +2869,22 @@ impl ExplorerWindow {
         if self.search_active {
             return;
         }
-        let Some(Location::Fs(_)) = self.active_location() else {
+        let pane_idx = self.active_pane;
+        let Some(Location::Fs(_)) = self.pane_location(pane_idx) else {
             return;
         };
-        let primary = {
-            let state = self.app_state.borrow();
-            state
-                .window(self.window_id)
-                .and_then(|w| w.active_tab())
-                .and_then(|t| t.selection().first().copied())
-        };
-        let Some(idx) = primary else {
+        let Some(idx) = self.pane_selection(pane_idx).first().copied() else {
             return;
         };
-        let Some(entry) = self.entries.get(idx) else {
+        let Some(entry) = self.pane_entries(pane_idx).get(idx) else {
             return;
         };
         let current_name = entry.name.to_string();
         let stem_range = filename_stem_selection_range(&current_name, entry.flags.is_dir());
-        self.file_list.renaming_index = Some(idx);
-        self.file_list.rename_error = None;
-        self.file_list.rename_input.update(cx, |input, cx| {
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.renaming_index = Some(idx);
+        fl.rename_error = None;
+        fl.rename_input.update(cx, |input, cx| {
             input.set_value(current_name, window, cx);
             input.focus(window, cx);
             input.set_selected_range(stem_range, cx);
@@ -2048,25 +2902,27 @@ impl ExplorerWindow {
             self.cancel_inline_rename(window, cx);
             return;
         }
-        let Some(idx) = self.file_list.renaming_index else {
+        let pane_idx = self.active_pane;
+        let Some(idx) = self.pane_file_list(pane_idx).renaming_index else {
             return;
         };
         if let Err(err) = validate_windows_filename(new_name) {
-            self.file_list.rename_error = Some(err.to_text_key());
+            self.pane_file_list_mut(pane_idx).rename_error = Some(err.to_text_key());
             cx.notify();
             return;
         }
-        let Some(Location::Fs(dir)) = self.active_location() else {
+        let Some(Location::Fs(dir)) = self.pane_location(pane_idx) else {
             self.cancel_inline_rename(window, cx);
             return;
         };
-        let Some(entry) = self.entries.get(idx) else {
+        let Some(entry) = self.pane_entries(pane_idx).get(idx).cloned() else {
             self.cancel_inline_rename(window, cx);
             return;
         };
         if entry.name.as_str() == new_name {
             self.cancel_inline_rename(window, cx);
-            window.focus(&self.file_list.focus_handle, cx);
+            let focus = self.pane_file_list(pane_idx).focus_handle.clone();
+            window.focus(&focus, cx);
             return;
         }
 
@@ -2079,9 +2935,11 @@ impl ExplorerWindow {
             return;
         };
 
-        self.file_list.renaming_index = None;
-        self.file_list.rename_error = None;
-        window.focus(&self.file_list.focus_handle, cx);
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.renaming_index = None;
+        fl.rename_error = None;
+        let focus = fl.focus_handle.clone();
+        window.focus(&focus, cx);
 
         cx.spawn_in(window, async move |this, cx| {
             let src_bg = src.clone();
@@ -2117,11 +2975,19 @@ impl ExplorerWindow {
     }
 
     fn cancel_inline_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.file_list.renaming_index.is_some() || self.file_list.rename_error.is_some() {
-            self.file_list.renaming_index = None;
-            self.file_list.rename_error = None;
-            if self.pending_refresh {
-                self.pending_refresh = false;
+        let pane_idx = self.active_pane;
+        let fl = self.pane_file_list_mut(pane_idx);
+        if fl.renaming_index.is_some() || fl.rename_error.is_some() {
+            fl.renaming_index = None;
+            fl.rename_error = None;
+            let had_pending = if pane_idx == 0 {
+                std::mem::take(&mut self.pending_refresh)
+            } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                std::mem::take(&mut p.pending_refresh)
+            } else {
+                false
+            };
+            if had_pending {
                 self.refresh_active_tab(window, cx);
             } else {
                 cx.notify();
@@ -2130,7 +2996,8 @@ impl ExplorerWindow {
     }
 
     fn create_new_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Location::Fs(dir)) = self.active_location() else {
+        let pane_idx = self.active_pane;
+        let Some(Location::Fs(dir)) = self.pane_location(pane_idx) else {
             return;
         };
         let base_name = tr(self.locale, TextKey::NewFolder);
@@ -2146,7 +3013,7 @@ impl ExplorerWindow {
             return;
         }
 
-        let mut new_entries = (*self.entries).clone();
+        let mut new_entries = (**self.pane_entries(pane_idx)).clone();
         new_entries.push(FileEntry {
             name: compact_str::CompactString::from(candidate.as_str()),
             name_fold: compact_str::CompactString::from(candidate.to_lowercase()),
@@ -2156,30 +3023,15 @@ impl ExplorerWindow {
             created_ns: 0,
             flags: explorer_fs::EntryFlags::DIR,
         });
-        let (col, dir_sort) = {
-            let state = self.app_state.borrow();
-            state
-                .window(self.window_id)
-                .and_then(|w| w.active_tab())
-                .map_or((SortColumn::Name, SortDirection::Ascending), |t| {
-                    (t.sort_column, t.sort_direction)
-                })
-        };
-        sort_entries(&mut new_entries, col, dir_sort, true, &self.interner);
+        let (col, dir_sort) = self.pane_sort(pane_idx);
+        let interner = Arc::clone(&self.interner);
+        sort_entries(&mut new_entries, col, dir_sort, true, &interner);
         let created_idx = new_entries
             .iter()
             .position(|e| e.name.as_str() == candidate)
             .unwrap_or(0);
-        self.entries = Arc::new(new_entries);
-        {
-            let mut state = self.app_state.borrow_mut();
-            if let Some(tab) = state
-                .window_mut(self.window_id)
-                .and_then(|w| w.active_tab_mut())
-            {
-                tab.set_selection(std::iter::once(created_idx));
-            }
-        }
+        *self.pane_entries_mut(pane_idx) = Arc::new(new_entries);
+        self.set_pane_selection(pane_idx, std::iter::once(created_idx));
         self.begin_inline_rename(window, cx);
     }
 
@@ -2564,6 +3416,7 @@ impl ExplorerWindow {
     }
 
     fn context_menu_pin_target(&self, menu: &ContextMenuState) -> Option<(PathBuf, bool)> {
+        let pane_idx = self.active_pane;
         let folder_path = match menu.target_index {
             Some(idx) if self.search_active => {
                 let hit = self.search_results.hits().get(idx)?;
@@ -2573,17 +3426,17 @@ impl ExplorerWindow {
                 hit.path.clone()
             }
             Some(idx) => {
-                let entry = self.entries.get(idx)?;
+                let entry = self.pane_entries(pane_idx).get(idx)?;
                 if !entry.flags.is_dir() {
                     return None;
                 }
-                let Location::Fs(dir) = self.active_location()? else {
+                let Location::Fs(dir) = self.pane_location(pane_idx)? else {
                     return None;
                 };
                 dir.join(entry.name.as_str())
             }
             None => {
-                let Location::Fs(dir) = self.active_location()? else {
+                let Location::Fs(dir) = self.pane_location(pane_idx)? else {
                     return None;
                 };
                 dir
@@ -2664,49 +3517,351 @@ impl ExplorerWindow {
         cx.notify();
     }
 
-    fn open_properties_selected(&self, window: &Window) {
-        let hwnd = window_hwnd(window);
-        let paths = self.selected_paths();
-        if let Some(first) = paths.first() {
-            open_properties_dialog_async(first.clone(), hwnd);
-            return;
-        }
-        if matches!(self.active_location(), Some(Location::Shell { .. })) {
-            let first_idx = {
-                let state = self.app_state.borrow();
-                state
-                    .window(self.window_id)
-                    .and_then(|w| w.active_tab())
-                    .and_then(|t| t.selection().first().copied())
+    /// Opens the Fluent 2 Dark/Light Properties modal for the selected item(s) in the active pane
+    /// (or the active folder itself when nothing is selected), computing recursive folder sizes,
+    /// `.lnk` targets, and native icons off the UI thread.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Opens Fluent 2 Properties modal with async icon, shortcut target, and live recursive folder size calculation"
+    )]
+    fn open_properties_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane_idx = self.active_pane;
+        let fs_paths = self.selected_paths();
+        let (modal_state, size_roots, icon_path, icon_shell, shortcut_path) =
+            if !fs_paths.is_empty() {
+                let state = PropertiesModalState::from_fs_paths(&fs_paths, self.locale);
+                let roots = if state.calculating {
+                    fs_paths.clone()
+                } else {
+                    Vec::new()
+                };
+                let single_path = (fs_paths.len() == 1).then(|| fs_paths[0].clone());
+                let lnk = single_path
+                    .as_ref()
+                    .filter(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                    })
+                    .cloned();
+                (state, roots, single_path, None, lnk)
+            } else if let Some(loc) = self.pane_location(pane_idx) {
+                match loc {
+                    Location::Fs(dir) => {
+                        let single = vec![dir.clone()];
+                        let state = PropertiesModalState::from_fs_paths(&single, self.locale);
+                        (state, single, Some(dir), None, None)
+                    }
+                    Location::Shell {
+                        display_name,
+                        parsing_name,
+                    } => {
+                        let first_idx = self.pane_selection(pane_idx).first().copied();
+                        if let Some(idx) = first_idx
+                            && let Some(entry) = self.pane_entries(pane_idx).get(idx)
+                        {
+                            let item_parsing = self
+                                .pane_shell_parsing_names(pane_idx)
+                                .get(&entry.name)
+                                .cloned();
+                            let state = PropertiesModalState::from_virtual_entry(
+                                entry,
+                                display_name.to_string(),
+                                item_parsing.clone(),
+                                self.locale,
+                            );
+                            (state, Vec::new(), None, item_parsing, None)
+                        } else {
+                            let pseudo = FileEntry {
+                                name: display_name,
+                                name_fold: CompactString::default(),
+                                ext_id: explorer_fs::ExtId::NONE,
+                                size: 0,
+                                modified_ns: 0,
+                                created_ns: 0,
+                                flags: explorer_fs::EntryFlags::DIR,
+                            };
+                            let state = PropertiesModalState::from_virtual_entry(
+                                &pseudo,
+                                parsing_name.clone(),
+                                Some(parsing_name.clone()),
+                                self.locale,
+                            );
+                            (state, Vec::new(), None, Some(parsing_name), None)
+                        }
+                    }
+                    Location::ZipArchive {
+                        archive_path,
+                        inner_dir,
+                    } => {
+                        let first_idx = self.pane_selection(pane_idx).first().copied();
+                        if let Some(idx) = first_idx
+                            && let Some(entry) = self.pane_entries(pane_idx).get(idx)
+                        {
+                            let loc_str = if inner_dir.is_empty() {
+                                archive_path.to_string_lossy().into_owned()
+                            } else {
+                                format!("{}\\{inner_dir}", archive_path.display())
+                            };
+                            let state = PropertiesModalState::from_virtual_entry(
+                                entry,
+                                loc_str,
+                                None,
+                                self.locale,
+                            );
+                            (state, Vec::new(), None, None, None)
+                        } else {
+                            let single = vec![archive_path.clone()];
+                            let state = PropertiesModalState::from_fs_paths(&single, self.locale);
+                            (state, Vec::new(), Some(archive_path), None, None)
+                        }
+                    }
+                    Location::ThisPc => return,
+                }
+            } else {
+                return;
             };
-            if let Some(idx) = first_idx
-                && let Some(entry) = self.entries.get(idx)
-                && let Some(parsing) = self.shell_parsing_names.get(&entry.name).cloned()
-                && !parsing.is_empty()
-            {
-                invoke_shell_item_verb_async(parsing, "properties".to_owned(), hwnd);
+
+        let cancel_flag = Arc::clone(&modal_state.cancel_flag);
+        self.properties_modal = Some(modal_state);
+        self.file_list.context_menu = None;
+        cx.notify();
+
+        // Background icon & shortcut target resolution.
+        if icon_path.is_some() || icon_shell.is_some() || shortcut_path.is_some() {
+            let icon_cache = Arc::clone(&self.services.icon_cache);
+            let interner = Arc::clone(&self.interner);
+            let cancel_meta = Arc::clone(&cancel_flag);
+            cx.spawn_in(window, async move |this, cx| {
+                let (loaded_icon, loaded_target) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let target = shortcut_path
+                            .as_deref()
+                            .and_then(resolve_shortcut_target)
+                            .map(|p| p.to_string_lossy().into_owned());
+                        let icon = if let Some(parsing) = icon_shell.as_deref() {
+                            icon_cache.get_or_load_shell_icon(parsing).ok()
+                        } else if let Some(path) = icon_path.as_deref() {
+                            let is_dir = path.is_dir();
+                            if is_dir {
+                                icon_cache
+                                    .get_or_load_ext_large(explorer_fs::ExtId::NONE, "", true)
+                                    .ok()
+                            } else {
+                                icon_cache
+                                    .get_or_load_path(path, explorer_fs::EntryFlags::EMPTY)
+                                    .ok()
+                                    .or_else(|| {
+                                        let ext = path
+                                            .extension()
+                                            .and_then(|e| e.to_str())
+                                            .unwrap_or_default();
+                                        let ext_id = interner.intern(ext);
+                                        icon_cache.get_or_load_ext_large(ext_id, ext, false).ok()
+                                    })
+                            }
+                        } else {
+                            None
+                        };
+                        (icon.and_then(|img| rgba_to_render_image(&img)), target)
+                    })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if cancel_meta.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(modal) = view.properties_modal.as_mut() {
+                        if let Some(img) = loaded_icon {
+                            modal.icon = Some(img);
+                        }
+                        if let Some(t) = loaded_target {
+                            modal.shortcut_target = Some(t);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+
+        // Background live recursive folder size calculation.
+        if !size_roots.is_empty() {
+            let (prog_tx, prog_rx) = unbounded::<SizeProgress>();
+            let cancel_bg = Arc::clone(&cancel_flag);
+            let _ = std::thread::Builder::new()
+                .name("explorer-props-size".to_owned())
+                .spawn(move || {
+                    compute_recursive_size(size_roots, &cancel_bg, &prog_tx);
+                });
+
+            cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    if cancel_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let mut latest = None;
+                    let mut disconnected = false;
+                    loop {
+                        match prog_rx.try_recv() {
+                            Ok(p) => latest = Some(p),
+                            Err(CrossbeamTryRecvError::Empty) => break,
+                            Err(CrossbeamTryRecvError::Disconnected) => {
+                                disconnected = true;
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(progress) = latest {
+                        let ok = this
+                            .update(cx, |view, cx| {
+                                if let Some(modal) = view.properties_modal.as_mut()
+                                    && Arc::ptr_eq(&modal.cancel_flag, &cancel_flag)
+                                {
+                                    modal.total_bytes = progress.total_bytes;
+                                    modal.file_count = progress.file_count;
+                                    modal.folder_count = progress.folder_count;
+                                    if progress.done {
+                                        modal.calculating = false;
+                                    }
+                                    cx.notify();
+                                }
+                            })
+                            .is_ok();
+                        if !ok || progress.done {
+                            break;
+                        }
+                    }
+                    if disconnected {
+                        let _ = this.update(cx, |view, cx| {
+                            if let Some(modal) = view.properties_modal.as_mut()
+                                && Arc::ptr_eq(&modal.cancel_flag, &cancel_flag)
+                            {
+                                modal.calculating = false;
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn render_properties_overlay(&self, entity: &Entity<Self>) -> Option<AnyElement> {
+        let modal = self.properties_modal.as_ref()?;
+        let e_close = entity.clone();
+        let e_copy = entity.clone();
+        let e_ro = entity.clone();
+        let e_hid = entity.clone();
+        let e_win = entity.clone();
+        Some(render_properties_modal(
+            modal,
+            self.theme,
+            self.locale,
+            PropertiesModalCallbacks {
+                on_close: Box::new(move |window, cx| {
+                    e_close.update(cx, |this, cx| {
+                        this.properties_modal = None;
+                        let focus = this.pane_file_list(this.active_pane).focus_handle.clone();
+                        window.focus(&focus, cx);
+                        cx.notify();
+                    });
+                }),
+                on_copy_location: Box::new(move |text, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    e_copy.update(cx, |this, cx| {
+                        if let Some(m) = this.properties_modal.as_mut() {
+                            m.copied_feedback = true;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_read_only: Box::new(move |next_ro, window, cx| {
+                    e_ro.update(cx, |this, cx| {
+                        this.apply_properties_attributes(Some(next_ro), None, window, cx);
+                    });
+                }),
+                on_toggle_hidden: Box::new(move |next_hid, window, cx| {
+                    e_hid.update(cx, |this, cx| {
+                        this.apply_properties_attributes(None, Some(next_hid), window, cx);
+                    });
+                }),
+                on_open_windows_props: Box::new(move |window, cx| {
+                    let hwnd = window_hwnd(window);
+                    e_win.update(cx, |this, cx| {
+                        if let Some(m) = this.properties_modal.take() {
+                            if let Some(path) = m.full_path.clone() {
+                                open_properties_dialog_async(path, hwnd);
+                            } else if let Some(parsing) = m.shell_parsing_name.clone() {
+                                invoke_shell_item_verb_async(
+                                    parsing,
+                                    "properties".to_owned(),
+                                    hwnd,
+                                );
+                            }
+                            cx.notify();
+                        }
+                    });
+                }),
+            },
+        ))
+    }
+
+    fn apply_properties_attributes(
+        &mut self,
+        next_ro: Option<bool>,
+        next_hid: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.properties_modal.as_mut() else {
+            return;
+        };
+        let Some(path) = modal.full_path.clone() else {
+            return;
+        };
+        let target_ro = next_ro.unwrap_or(modal.read_only);
+        let target_hid = next_hid.unwrap_or(modal.hidden);
+        match set_file_read_only_hidden(&path, target_ro, target_hid) {
+            Ok(()) => {
+                modal.read_only = target_ro;
+                modal.hidden = target_hid;
+                modal.attr_error = None;
+                if next_hid.is_some() {
+                    self.refresh_active_tab(window, cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            Err(err) => {
+                modal.attr_error = Some(err.to_string());
+                cx.notify();
             }
         }
     }
 
-    fn open_context_menu(
+    fn open_context_menu_for_pane(
         &mut self,
+        pane_idx: usize,
         target_index: Option<usize>,
         pos: Point<Pixels>,
         shift_held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
         if let Some(idx) = target_index {
-            let already_selected = {
-                let state = self.app_state.borrow();
-                state
-                    .window(self.window_id)
-                    .and_then(|w| w.active_tab())
-                    .is_some_and(|t| t.selection().contains(&idx))
-            };
+            let already_selected = self.pane_selection(pane_idx).contains(&idx);
             if !already_selected {
-                self.handle_select_entry(idx, false, false, window, cx);
+                self.handle_select_entry_for_pane(pane_idx, idx, false, false, window, cx);
             }
         }
 
@@ -2776,6 +3931,7 @@ impl ExplorerWindow {
     }
 
     fn context_menu_target_folder(&self, menu: Option<&ContextMenuState>) -> Option<PathBuf> {
+        let pane_idx = self.active_pane;
         if let Some(m) = menu
             && let Some(idx) = m.target_index
         {
@@ -2787,8 +3943,8 @@ impl ExplorerWindow {
                     hit.path.parent().map(std::path::Path::to_path_buf)
                 };
             }
-            if let Location::Fs(dir) = self.active_location()?
-                && let Some(entry) = self.entries.get(idx)
+            if let Location::Fs(dir) = self.pane_location(pane_idx)?
+                && let Some(entry) = self.pane_entries(pane_idx).get(idx)
             {
                 return if entry.flags.is_dir() {
                     Some(dir.join(entry.name.as_str()))
@@ -2801,6 +3957,7 @@ impl ExplorerWindow {
     }
 
     fn context_menu_archive_target(&self, menu: Option<&ContextMenuState>) -> Option<PathBuf> {
+        let pane_idx = self.active_pane;
         let idx = menu.and_then(|m| m.target_index)?;
         let path = if self.search_active {
             let hit = self.search_results.hits().get(idx)?;
@@ -2809,10 +3966,10 @@ impl ExplorerWindow {
             }
             hit.path.clone()
         } else {
-            let Location::Fs(dir) = self.active_location()? else {
+            let Location::Fs(dir) = self.pane_location(pane_idx)? else {
                 return None;
             };
-            let entry = self.entries.get(idx)?;
+            let entry = self.pane_entries(pane_idx).get(idx)?;
             if entry.flags.is_dir() {
                 return None;
             }
@@ -2822,6 +3979,37 @@ impl ExplorerWindow {
             .and_then(|e| e.to_str())
             .is_some_and(is_supported_archive_ext)
             .then_some(path)
+    }
+
+    fn context_menu_open_location(&self, menu: Option<&ContextMenuState>) -> Option<Location> {
+        let pane_idx = self.active_pane;
+        if let Some(folder) = self.context_menu_target_folder(menu) {
+            return Some(Location::Fs(folder));
+        }
+        if matches!(self.pane_location(pane_idx), Some(Location::Shell { .. }))
+            && let Some(idx) = menu.and_then(|m| m.target_index)
+            && let Some(entry) = self.pane_entries(pane_idx).get(idx).cloned()
+            && entry.flags.is_dir()
+            && let Some(parsing) = self
+                .pane_shell_parsing_names(pane_idx)
+                .get(&entry.name)
+                .cloned()
+            && !parsing.is_empty()
+        {
+            return Some(
+                if parsing.starts_with(r"\\")
+                    || (parsing.len() >= 3 && parsing.as_bytes()[1] == b':')
+                {
+                    Location::Fs(PathBuf::from(parsing))
+                } else {
+                    Location::Shell {
+                        parsing_name: parsing,
+                        display_name: entry.name,
+                    }
+                },
+            );
+        }
+        None
     }
 
     #[expect(
@@ -2834,43 +4022,27 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let pane_idx = self.active_pane;
         let menu = self.file_list.context_menu.take();
         cx.notify();
 
         match action {
             ContextMenuAction::Open => {
-                let target_idx = menu.and_then(|m| m.target_index).or_else(|| {
-                    let state = self.app_state.borrow();
-                    state
-                        .window(self.window_id)
-                        .and_then(|w| w.active_tab())
-                        .and_then(|t| t.selection().first().copied())
-                });
+                let target_idx = menu
+                    .and_then(|m| m.target_index)
+                    .or_else(|| self.pane_selection(pane_idx).first().copied());
                 if let Some(idx) = target_idx {
-                    self.handle_open_index(idx, window, cx);
+                    self.handle_open_index_for_pane(pane_idx, idx, window, cx);
                 }
             }
             ContextMenuAction::OpenInNewTab => {
-                if let Some(folder) = self.context_menu_target_folder(menu.as_ref()) {
-                    self.open_tab_at(Location::Fs(folder), window, cx);
-                } else if matches!(self.active_location(), Some(Location::Shell { .. }))
-                    && let Some(idx) = menu.and_then(|m| m.target_index)
-                    && let Some(entry) = self.entries.get(idx).cloned()
-                    && entry.flags.is_dir()
-                    && let Some(parsing) = self.shell_parsing_names.get(&entry.name).cloned()
-                    && !parsing.is_empty()
-                {
-                    let loc = if parsing.starts_with(r"\\")
-                        || (parsing.len() >= 3 && parsing.as_bytes()[1] == b':')
-                    {
-                        Location::Fs(PathBuf::from(parsing))
-                    } else {
-                        Location::Shell {
-                            parsing_name: parsing,
-                            display_name: entry.name,
-                        }
-                    };
+                if let Some(loc) = self.context_menu_open_location(menu.as_ref()) {
                     self.open_tab_at(loc, window, cx);
+                }
+            }
+            ContextMenuAction::OpenInSplitPane => {
+                if let Some(loc) = self.context_menu_open_location(menu.as_ref()) {
+                    self.add_split_pane(loc, window, cx);
                 }
             }
             ContextMenuAction::OpenFileLocation => {
@@ -2924,8 +4096,11 @@ impl ExplorerWindow {
             ContextMenuAction::Delete => self.delete_selected(false, window, cx),
             ContextMenuAction::RestoreItem => {
                 if let Some(idx) = menu.and_then(|m| m.target_index)
-                    && let Some(entry) = self.entries.get(idx)
-                    && let Some(parsing) = self.shell_parsing_names.get(&entry.name).cloned()
+                    && let Some(entry) = self.pane_entries(pane_idx).get(idx)
+                    && let Some(parsing) = self
+                        .pane_shell_parsing_names(pane_idx)
+                        .get(&entry.name)
+                        .cloned()
                 {
                     let hwnd = window_hwnd(window);
                     cx.spawn_in(window, async move |this, cx| {
@@ -2990,7 +4165,7 @@ impl ExplorerWindow {
                 let target_dir = self.context_menu_target_folder(menu.as_ref());
                 self.open_ai_organizer_for(target_dir, cx);
             }
-            ContextMenuAction::Properties => self.open_properties_selected(window),
+            ContextMenuAction::Properties => self.open_properties_selected(window, cx),
             ContextMenuAction::WindowsShellMenu => {
                 if let Some(m) = menu {
                     self.invoke_windows_shell_menu(m.position, window, cx);
@@ -2999,19 +4174,23 @@ impl ExplorerWindow {
         }
     }
 
-    fn start_outbound_drag(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Location::Fs(_)) = self.active_location() else {
+    fn start_outbound_drag_for_pane(
+        &mut self,
+        pane_idx: usize,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        self.active_pane = pane_idx;
+        let Some(Location::Fs(_)) = self.pane_location(pane_idx) else {
             return;
         };
-        let already_selected = {
-            let state = self.app_state.borrow();
-            state
-                .window(self.window_id)
-                .and_then(|w| w.active_tab())
-                .is_some_and(|t| t.selection().contains(&idx))
-        };
+        let already_selected = self.pane_selection(pane_idx).contains(&idx);
         if !already_selected {
-            self.handle_select_entry(idx, false, false, window, cx);
+            self.handle_select_entry_for_pane(pane_idx, idx, false, false, window, cx);
         }
         let paths = self.selected_paths();
         if paths.is_empty() {
@@ -3097,20 +4276,7 @@ impl ExplorerWindow {
 impl Render for ExplorerWindow {
     #[expect(clippy::too_many_lines, reason = "Root GPUI window layout composition")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (
-            tabs,
-            active_tab_index,
-            location,
-            can_back,
-            can_fwd,
-            can_up,
-            view_mode,
-            sort_column,
-            sort_direction,
-            selection,
-            right_drawer,
-            has_clipboard,
-        ) = {
+        let (tabs, active_tab_index, right_drawer, has_clipboard) = {
             let state = self.app_state.borrow();
             let has_clipboard = state.clipboard().is_some();
             let Some(win) = state.window(self.window_id) else {
@@ -3119,27 +4285,27 @@ impl Render for ExplorerWindow {
                     .bg(rgb(self.theme.background))
                     .into_any_element();
             };
-            let Some(tab) = win.active_tab() else {
+            if win.active_tab().is_none() {
                 return div()
                     .size_full()
                     .bg(rgb(self.theme.background))
                     .into_any_element();
-            };
+            }
             (
                 win.tabs().to_vec(),
                 win.active_tab_index(),
-                tab.location().clone(),
-                tab.can_go_back(),
-                tab.can_go_forward(),
-                *tab.location() != Location::ThisPc,
-                tab.view_mode,
-                tab.sort_column,
-                tab.sort_direction,
-                tab.selection().to_vec(),
                 win.right_drawer(),
                 has_clipboard,
             )
         };
+
+        let active_pane = self.active_pane.min(self.pane_count().saturating_sub(1));
+        let location = self.pane_location(active_pane).unwrap_or(Location::ThisPc);
+        let can_back = self.pane_can_go_back(active_pane);
+        let can_fwd = self.pane_can_go_forward(active_pane);
+        let can_up = location != Location::ThisPc;
+        let view_mode = self.pane_view_mode(active_pane);
+        let selection = self.pane_selection(active_pane);
 
         let selected_count = selection.len();
         let entity = cx.entity();
@@ -3179,21 +4345,11 @@ impl Render for ExplorerWindow {
         };
         let canvas_width = (viewport_size.width - px(244.0) - drawer_w).max(px(200.0));
 
-        let body = self.render_body(
-            &entity,
-            &location,
-            sidebar,
-            &selection,
-            view_mode,
-            sort_column,
-            sort_direction,
-            right_drawer,
-            canvas_width,
-        );
+        let body = self.render_body(&entity, sidebar, right_drawer, canvas_width);
         let total_items = if self.search_active {
             self.search_results.hits().len()
         } else {
-            self.entries.len()
+            self.pane_entries(active_pane).len()
         };
         let index_ready = match &location {
             Location::Fs(path) => self
@@ -3207,7 +4363,7 @@ impl Render for ExplorerWindow {
         let status_bar = render_status_bar(
             total_items,
             selected_count,
-            self.is_loading || self.search_loading,
+            self.pane_is_loading(active_pane) || self.search_loading,
             view_mode,
             index_ready,
             self.ram_mb,
@@ -3235,6 +4391,15 @@ impl Render for ExplorerWindow {
             .on_action(cx.listener(Self::on_refresh))
             .on_action(cx.listener(Self::on_toggle_preview))
             .on_action(cx.listener(Self::on_toggle_ai_organizer))
+            .on_action(cx.listener(Self::on_split_pane))
+            .on_action(cx.listener(Self::on_close_split_pane))
+            .on_action(cx.listener(Self::on_focus_next_pane))
+            .on_action(cx.listener(Self::on_focus_pane_1))
+            .on_action(cx.listener(Self::on_focus_pane_2))
+            .on_action(cx.listener(Self::on_focus_pane_3))
+            .on_action(cx.listener(Self::on_focus_pane_4))
+            .on_action(cx.listener(Self::on_focus_pane_5))
+            .on_action(cx.listener(Self::on_focus_pane_6))
             .on_action(cx.listener(Self::on_select_all))
             .on_action(cx.listener(Self::on_rename_selected))
             .on_action(cx.listener(Self::on_new_folder))
@@ -3272,6 +4437,10 @@ impl Render for ExplorerWindow {
             root = root.child(delete_overlay);
         }
 
+        if let Some(props_overlay) = self.render_properties_overlay(&entity) {
+            root = root.child(props_overlay);
+        }
+
         if let Some(menu) = &self.file_list.context_menu {
             let pin_state = self.context_menu_pin_target(menu).map(|(_, pinned)| pinned);
             let is_recycle_bin = matches!(
@@ -3286,7 +4455,9 @@ impl Render for ExplorerWindow {
                         .get(idx)
                         .is_some_and(|h| h.flags.is_dir())
                 } else {
-                    self.entries.get(idx).is_some_and(|e| e.flags.is_dir())
+                    self.pane_entries(active_pane)
+                        .get(idx)
+                        .is_some_and(|e| e.flags.is_dir())
                 }
             });
             let is_archive_target = self.context_menu_archive_target(Some(menu)).is_some();
@@ -3300,6 +4471,7 @@ impl Render for ExplorerWindow {
                     has_vscode: self.has_vscode,
                     search_active: self.search_active,
                     is_folder_target,
+                    can_split_pane: self.pane_count() < MAX_SPLIT_PANES,
                     is_archive_target,
                     is_recycle_bin,
                     pin_state,
@@ -3393,6 +4565,7 @@ impl ExplorerWindow {
         let e_delete = entity.clone();
         let e_sort = entity.clone();
         let e_view = entity.clone();
+        let e_split = entity.clone();
         let e_drawer = entity.clone();
         let e_settings = entity.clone();
         let (can_pin_location, location_is_pinned) = match location {
@@ -3422,6 +4595,8 @@ impl ExplorerWindow {
                 has_selection,
                 has_clipboard,
                 view_mode,
+                pane_count: self.pane_count(),
+                max_panes: MAX_SPLIT_PANES,
                 right_drawer,
             },
             ToolbarCallbacks {
@@ -3479,6 +4654,11 @@ impl ExplorerWindow {
                 cycle_view: Box::new(move |_, cx| {
                     e_view.update(cx, Self::cycle_view_mode);
                 }),
+                add_split_pane: Box::new(move |window, cx| {
+                    e_split.update(cx, |this, cx| {
+                        this.add_split_pane(Location::ThisPc, window, cx);
+                    });
+                }),
                 toggle_drawer: Box::new(move |drawer, _, cx| {
                     e_drawer.update(cx, |this, cx| this.toggle_drawer(drawer, cx));
                 }),
@@ -3488,149 +4668,67 @@ impl ExplorerWindow {
             },
         )
     }
-    #[expect(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "Body layout wires sidebar, rounded content canvas, file list callbacks, and right drawer"
-    )]
+
     fn render_body(
         &self,
         entity: &Entity<Self>,
-        location: &Location,
         sidebar: gpui_kit::AnyElement,
-        selection: &[usize],
-        view_mode: ViewMode,
-        sort_column: SortColumn,
-        sort_direction: SortDirection,
         right_drawer: RightDrawer,
-        viewport_width: Pixels,
+        canvas_width: Pixels,
     ) -> gpui_kit::Div {
-        let main_pane = if *location == Location::ThisPc && !self.search_active {
-            self.render_this_pc_view(entity)
+        let count = self.pane_count();
+        let rows = pane_grid_rows(count);
+
+        let content_canvas = if count == 1 {
+            div()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .rounded_tl(px(10.0))
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(self.theme.border))
+                .bg(self.theme.bg_canvas())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(self.render_single_pane(entity, 0, canvas_width, false))
         } else {
-            let e_clear = entity.clone();
-            let e_sel = entity.clone();
-            let e_open = entity.clone();
-            let e_ctx = entity.clone();
-            let e_sort = entity.clone();
-            let e_icon = entity.clone();
-            let e_large_icon = entity.clone();
-            let e_path_icon = entity.clone();
-            let e_shell_icon = entity.clone();
-            let e_thumb = entity.clone();
-            let e_drag = entity.clone();
-            let generation = self.active_generation();
+            let mut grid = div()
+                .flex_1()
+                .h_full()
+                .min_w(px(0.0))
+                .p(px(6.0))
+                .gap(px(6.0))
+                .rounded_tl(px(10.0))
+                .border_t_1()
+                .border_l_1()
+                .border_color(rgb(self.theme.border))
+                .bg(self.theme.bg_chrome())
+                .overflow_hidden()
+                .flex()
+                .flex_col();
 
-            let search_root = if self.search_scope == SearchScope::ActiveFolder {
-                match location {
-                    Location::Fs(path) => Some(path.as_path()),
-                    Location::ThisPc | Location::ZipArchive { .. } | Location::Shell { .. } => None,
+            for row_range in rows {
+                let cols_in_row = row_range.len().max(1);
+                #[allow(clippy::cast_precision_loss)]
+                let pane_w = px((f32::from(canvas_width) / cols_in_row as f32).max(180.0));
+                let mut row_div = div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .overflow_hidden();
+                for pane_idx in row_range {
+                    row_div =
+                        row_div.child(self.render_single_pane(entity, pane_idx, pane_w, true));
                 }
-            } else {
-                None
-            };
-
-            render_file_list(
-                &self.file_list,
-                &FileListRenderProps {
-                    location,
-                    entries: &self.entries,
-                    shell_parsing_names: &self.shell_parsing_names,
-                    interner: &self.interner,
-                    selection,
-                    view_mode,
-                    sort_column,
-                    sort_direction,
-                    is_loading: self.is_loading || self.search_loading,
-                    load_error: self.load_error.as_deref(),
-                    search_active: self.search_active,
-                    search_hits: self.search_results.hits(),
-                    search_root,
-                    viewport_width,
-                    theme: self.theme,
-                    locale: self.locale,
-                },
-                FileListCallbacks {
-                    on_clear_selection: Box::new(move |window, cx| {
-                        e_clear.update(cx, |this, cx| {
-                            this.clear_selection(window, cx);
-                        });
-                    }),
-                    on_select: Box::new(move |idx, ctrl, shift, window, cx| {
-                        e_sel.update(cx, |this, cx| {
-                            this.handle_select_entry(idx, ctrl, shift, window, cx);
-                        });
-                    }),
-                    on_open_index: Box::new(move |idx, window, cx| {
-                        e_open.update(cx, |this, cx| {
-                            this.handle_open_index(idx, window, cx);
-                        });
-                    }),
-                    on_open_context_menu: Box::new(move |idx, pos, shift, window, cx| {
-                        e_ctx.update(cx, |this, cx| {
-                            this.open_context_menu(idx, pos, shift, window, cx);
-                        });
-                    }),
-                    on_sort_column: Box::new(move |col, _, cx| {
-                        e_sort.update(cx, |this, cx| {
-                            this.sort_by_column(col, cx);
-                        });
-                    }),
-                    on_request_icon: Box::new(move |ext_id, ext, is_dir, cx| {
-                        e_icon.update(cx, |this, cx| {
-                            this.file_list
-                                .ensure_icon_requested(ext_id, ext, is_dir, generation, cx);
-                        });
-                    }),
-                    on_request_large_icon: Box::new(move |ext_id, ext, is_dir, cx| {
-                        e_large_icon.update(cx, |this, cx| {
-                            this.file_list
-                                .ensure_large_icon_requested(ext_id, ext, is_dir, generation, cx);
-                        });
-                    }),
-                    on_request_path_icon: Box::new(move |path, flags, cx| {
-                        e_path_icon.update(cx, |this, cx| {
-                            this.file_list
-                                .ensure_path_icon_requested(path, flags, generation, cx);
-                        });
-                    }),
-                    on_request_shell_icon: Box::new(move |parsing_name, cx| {
-                        e_shell_icon.update(cx, |this, cx| {
-                            this.file_list.ensure_shell_icon_requested(
-                                parsing_name,
-                                generation,
-                                cx,
-                            );
-                        });
-                    }),
-                    on_request_thumbnail: Box::new(move |path, flags, cx| {
-                        e_thumb.update(cx, |this, cx| {
-                            this.file_list
-                                .ensure_thumbnail_requested(path, flags, generation, cx);
-                        });
-                    }),
-                    on_drag_start: Box::new(move |idx, window, cx| {
-                        e_drag.update(cx, |this, cx| {
-                            this.start_outbound_drag(idx, window, cx);
-                        });
-                    }),
-                },
-            )
+                grid = grid.child(row_div);
+            }
+            grid
         };
-
-        let content_canvas = div()
-            .flex_1()
-            .h_full()
-            .min_w(px(0.0))
-            .rounded_tl(px(10.0))
-            .border_t_1()
-            .border_l_1()
-            .border_color(rgb(self.theme.border))
-            .bg(self.theme.bg_canvas())
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(main_pane);
 
         let mut body = div()
             .flex_1()
@@ -3660,11 +4758,319 @@ impl ExplorerWindow {
 
     #[expect(
         clippy::too_many_lines,
+        reason = "Renders an individual explorer pane with optional split-pane header bar and file list"
+    )]
+    fn render_single_pane(
+        &self,
+        entity: &Entity<Self>,
+        pane_idx: usize,
+        pane_width: Pixels,
+        show_header: bool,
+    ) -> AnyElement {
+        let pane_id = self.pane_id_at(pane_idx);
+        let is_active = pane_idx == self.active_pane;
+        let location = self.pane_location(pane_idx).unwrap_or(Location::ThisPc);
+        let selection = self.pane_selection(pane_idx);
+        let view_mode = self.pane_view_mode(pane_idx);
+        let (sort_column, sort_direction) = self.pane_sort(pane_idx);
+        let pane_search_active = self.search_active && is_active;
+        let pane_fl = self.pane_file_list(pane_idx);
+
+        let pane_content = if location == Location::ThisPc && !pane_search_active {
+            self.render_this_pc_view_for_pane(entity, pane_idx, pane_id)
+        } else {
+            let e_clear = entity.clone();
+            let e_sel = entity.clone();
+            let e_open = entity.clone();
+            let e_ctx = entity.clone();
+            let e_sort = entity.clone();
+            let e_icon = entity.clone();
+            let e_large_icon = entity.clone();
+            let e_path_icon = entity.clone();
+            let e_shell_icon = entity.clone();
+            let e_thumb = entity.clone();
+            let e_drag = entity.clone();
+            let e_key = entity.clone();
+
+            let search_root = if self.search_scope == SearchScope::ActiveFolder {
+                match &location {
+                    Location::Fs(path) => Some(path.as_path()),
+                    Location::ThisPc | Location::ZipArchive { .. } | Location::Shell { .. } => None,
+                }
+            } else {
+                None
+            };
+
+            render_file_list(
+                pane_fl,
+                &FileListRenderProps {
+                    pane_id,
+                    caches: &self.render_caches,
+                    location: &location,
+                    entries: self.pane_entries(pane_idx),
+                    shell_parsing_names: self.pane_shell_parsing_names(pane_idx),
+                    interner: &self.interner,
+                    selection: &selection,
+                    view_mode,
+                    sort_column,
+                    sort_direction,
+                    is_loading: self.pane_is_loading(pane_idx)
+                        || (pane_search_active && self.search_loading),
+                    load_error: self.pane_load_error(pane_idx),
+                    search_active: pane_search_active,
+                    search_hits: self.search_results.hits(),
+                    search_root,
+                    typeahead_query: pane_fl.typeahead.active_query(),
+                    viewport_width: pane_width,
+                    theme: self.theme,
+                    locale: self.locale,
+                },
+                FileListCallbacks {
+                    on_clear_selection: Box::new(move |window, cx| {
+                        e_clear.update(cx, |this, cx| {
+                            this.clear_selection_for_pane(pane_idx, window, cx);
+                        });
+                    }),
+                    on_select: Box::new(move |idx, ctrl, shift, window, cx| {
+                        e_sel.update(cx, |this, cx| {
+                            this.handle_select_entry_for_pane(
+                                pane_idx, idx, ctrl, shift, window, cx,
+                            );
+                        });
+                    }),
+                    on_open_index: Box::new(move |idx, window, cx| {
+                        e_open.update(cx, |this, cx| {
+                            this.handle_open_index_for_pane(pane_idx, idx, window, cx);
+                        });
+                    }),
+                    on_open_context_menu: Box::new(move |idx, pos, shift, window, cx| {
+                        e_ctx.update(cx, |this, cx| {
+                            this.open_context_menu_for_pane(pane_idx, idx, pos, shift, window, cx);
+                        });
+                    }),
+                    on_sort_column: Box::new(move |col, _, cx| {
+                        e_sort.update(cx, |this, cx| {
+                            this.sort_by_column_for_pane(pane_idx, col, cx);
+                        });
+                    }),
+                    on_request_icon: Box::new(move |ext_id, ext, is_dir, cx| {
+                        e_icon.update(cx, |this, cx| {
+                            this.render_caches
+                                .ensure_icon_requested(ext_id, ext, is_dir, cx);
+                        });
+                    }),
+                    on_request_large_icon: Box::new(move |ext_id, ext, is_dir, cx| {
+                        e_large_icon.update(cx, |this, cx| {
+                            this.render_caches
+                                .ensure_large_icon_requested(ext_id, ext, is_dir, cx);
+                        });
+                    }),
+                    on_request_path_icon: Box::new(move |path, flags, cx| {
+                        e_path_icon.update(cx, |this, cx| {
+                            this.render_caches
+                                .ensure_path_icon_requested(path, flags, cx);
+                        });
+                    }),
+                    on_request_shell_icon: Box::new(move |parsing_name, cx| {
+                        e_shell_icon.update(cx, |this, cx| {
+                            this.render_caches
+                                .ensure_shell_icon_requested(parsing_name, cx);
+                        });
+                    }),
+                    on_request_thumbnail: Box::new(move |path, flags, cx| {
+                        e_thumb.update(cx, |this, cx| {
+                            this.render_caches
+                                .ensure_thumbnail_requested(path, flags, cx);
+                        });
+                    }),
+                    on_drag_start: Box::new(move |idx, window, cx| {
+                        e_drag.update(cx, |this, cx| {
+                            this.start_outbound_drag_for_pane(pane_idx, idx, window, cx);
+                        });
+                    }),
+                    on_key_down: Box::new(move |event, window, cx| {
+                        e_key.update(cx, |this, cx| {
+                            this.handle_pane_key_down(pane_idx, pane_width, event, window, cx);
+                        });
+                    }),
+                },
+            )
+        };
+
+        if !show_header {
+            return pane_content;
+        }
+
+        let (loc_icon, loc_color) = location_icon_and_color(&location);
+        let pane_title = tab_title(&location, self.locale);
+        let can_up = location != Location::ThisPc;
+        let e_focus = entity.clone();
+        let e_up = entity.clone();
+        let e_close = entity.clone();
+
+        let mut header = div()
+            .id(("pane-header", pane_id))
+            .h(px(30.0))
+            .w_full()
+            .px(px(8.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .border_b_1()
+            .border_color(rgb(if is_active {
+                self.theme.accent
+            } else {
+                self.theme.border_subtle
+            }))
+            .bg(if is_active {
+                self.theme.selection_bg()
+            } else {
+                self.theme.bg_toolbar()
+            })
+            .cursor_pointer()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                e_focus.update(cx, |this, cx| {
+                    this.focus_pane(pane_idx, window, cx);
+                });
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if is_active {
+                                rgb(self.theme.accent)
+                            } else {
+                                self.theme.bg_input()
+                            })
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(if is_active {
+                                if self.theme.dwm_dark {
+                                    0x000F_172A
+                                } else {
+                                    0x00FF_FFFF
+                                }
+                            } else {
+                                self.theme.text_muted
+                            }))
+                            .child(format!("{}", pane_idx + 1)),
+                    )
+                    .child(render_icon(loc_icon, 13.0, loc_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(rgb(if is_active {
+                                self.theme.text_primary
+                            } else {
+                                self.theme.text_secondary
+                            }))
+                            .child(pane_title),
+                    ),
+            );
+
+        let mut controls = div().flex().flex_row().items_center().gap(px(2.0));
+        if can_up {
+            controls = controls.child(
+                div()
+                    .id(("pane-up", pane_id))
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(self.theme.hover_bg()))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        e_up.update(cx, |this, cx| this.go_up_pane(pane_idx, window, cx));
+                    })
+                    .child(render_icon(
+                        AppIcon::ArrowUp,
+                        12.0,
+                        self.theme.text_secondary,
+                    )),
+            );
+        }
+        controls = controls.child(
+            div()
+                .id(("pane-close", pane_id))
+                .w(px(22.0))
+                .h(px(22.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(self.theme.danger_hover_bg()))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    e_close.update(cx, |this, cx| this.close_split_pane(pane_idx, window, cx));
+                })
+                .child(render_icon(AppIcon::Close, 11.0, self.theme.text_secondary)),
+        );
+        header = header.child(controls);
+
+        let e_activate = entity.clone();
+        div()
+            .id(("split-pane-shell", pane_id))
+            .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
+            .h_full()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(rgb(if is_active {
+                self.theme.accent
+            } else {
+                self.theme.border
+            }))
+            .bg(self.theme.bg_canvas())
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                e_activate.update(cx, |this, cx| {
+                    if this.active_pane != pane_idx {
+                        this.focus_pane(pane_idx, window, cx);
+                    }
+                });
+            })
+            .child(header)
+            .child(pane_content)
+            .into_any_element()
+    }
+
+    #[expect(
+        clippy::too_many_lines,
         reason = "Home / This PC dashboard renders Quick Access cards, Drive cards, and Network cards"
     )]
-    fn render_this_pc_view(&self, entity: &Entity<Self>) -> AnyElement {
+    fn render_this_pc_view_for_pane(
+        &self,
+        entity: &Entity<Self>,
+        pane_idx: usize,
+        pane_id: u64,
+    ) -> AnyElement {
         let theme = self.theme;
         let locale = self.locale;
+        let id_base = pane_id.saturating_mul(1000);
 
         // Section 1: Quick Access Folder Cards
         let mut qa_grid = div().flex().flex_row().flex_wrap().gap(px(12.0));
@@ -3680,7 +5086,7 @@ impl ExplorerWindow {
 
             qa_grid = qa_grid.child(
                 div()
-                    .id(("this-pc-qa-card", idx))
+                    .id(("this-pc-qa-card", id_base + idx as u64))
                     .w(px(214.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
@@ -3695,7 +5101,7 @@ impl ExplorerWindow {
                     .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
                     .on_click(move |_, window, cx| {
                         e_nav.update(cx, |this, cx| {
-                            this.navigate_active_tab(target.clone(), window, cx);
+                            this.navigate_pane(pane_idx, target.clone(), window, cx);
                         });
                     })
                     .child(render_tinted_badge(icon, 38.0, 19.0, color, theme.dwm_dark))
@@ -3735,7 +5141,7 @@ impl ExplorerWindow {
 
             qa_grid = qa_grid.child(
                 div()
-                    .id(("this-pc-pin-card", idx))
+                    .id(("this-pc-pin-card", id_base + idx as u64))
                     .w(px(214.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
@@ -3750,7 +5156,7 @@ impl ExplorerWindow {
                     .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
                     .on_click(move |_, window, cx| {
                         e_nav.update(cx, |this, cx| {
-                            this.navigate_active_tab(target.clone(), window, cx);
+                            this.navigate_pane(pane_idx, target.clone(), window, cx);
                         });
                     })
                     .child(render_tinted_badge(
@@ -3825,7 +5231,7 @@ impl ExplorerWindow {
 
             drives_grid = drives_grid.child(
                 div()
-                    .id(("this-pc-drive-card", idx))
+                    .id(("this-pc-drive-card", id_base + idx as u64))
                     .w(px(286.0))
                     .p(px(14.0))
                     .rounded(px(10.0))
@@ -3840,7 +5246,7 @@ impl ExplorerWindow {
                     .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
                     .on_click(move |_, window, cx| {
                         e_nav.update(cx, |this, cx| {
-                            this.navigate_active_tab(target.clone(), window, cx);
+                            this.navigate_pane(pane_idx, target.clone(), window, cx);
                         });
                     })
                     .child(render_tinted_badge(
@@ -3932,7 +5338,7 @@ impl ExplorerWindow {
         }
 
         let mut page = div()
-            .id("this-pc-landing")
+            .id(("this-pc-landing", pane_id))
             .flex_1()
             .h_full()
             .p(px(24.0))
@@ -4007,7 +5413,7 @@ impl ExplorerWindow {
 
                 let name_for_nav = loc.name.clone();
                 let card = div()
-                    .id(("this-pc-net-card", idx))
+                    .id(("this-pc-net-card", id_base + idx as u64))
                     .w(px(268.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
@@ -4030,7 +5436,7 @@ impl ExplorerWindow {
                             }
                         };
                         e_nav.update(cx, |this, cx| {
-                            this.navigate_active_tab(dest, window, cx);
+                            this.navigate_pane(pane_idx, dest, window, cx);
                         });
                     })
                     .child(render_tinted_badge(
@@ -4299,14 +5705,10 @@ impl ExplorerWindow {
     }
 
     fn current_fs_dir(&self) -> Option<PathBuf> {
-        let state = self.app_state.borrow();
-        state
-            .window(self.window_id)
-            .and_then(|w| w.active_tab())
-            .and_then(|t| match t.location() {
-                Location::Fs(p) => Some(p.clone()),
-                Location::ThisPc | Location::ZipArchive { .. } | Location::Shell { .. } => None,
-            })
+        match self.active_location()? {
+            Location::Fs(p) => Some(p),
+            Location::ThisPc | Location::ZipArchive { .. } | Location::Shell { .. } => None,
+        }
     }
 
     fn render_crash_recovery_banner(&self, entity: &Entity<Self>) -> Option<AnyElement> {
@@ -4872,7 +6274,7 @@ impl ExplorerWindow {
                     .any(|d| d == &dir || dir.starts_with(d) || d.starts_with(&dir))
         });
         if should_refresh_self {
-            self.refresh_active_tab_background(window, cx);
+            self.refresh_pane_background(self.active_pane, window, cx);
         }
     }
 
@@ -5134,5 +6536,16 @@ mod shell_search {
 
         assert!(!buffer.push_if_current(1, stale_hit));
         assert!(buffer.hits().is_empty());
+    }
+
+    #[test]
+    fn pane_grid_rows_layouts_one_through_six_simultaneous_panes() {
+        assert_eq!(pane_grid_rows(1), vec![0..1]);
+        assert_eq!(pane_grid_rows(2), vec![0..2]);
+        assert_eq!(pane_grid_rows(3), vec![0..3]);
+        assert_eq!(pane_grid_rows(4), vec![0..2, 2..4]);
+        assert_eq!(pane_grid_rows(5), vec![0..3, 3..5]);
+        assert_eq!(pane_grid_rows(6), vec![0..3, 3..6]);
+        assert_eq!(pane_grid_rows(99), vec![0..3, 3..6]);
     }
 }

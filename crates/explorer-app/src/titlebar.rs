@@ -31,6 +31,15 @@ actions!(
         Refresh,
         TogglePreview,
         ToggleAiOrganizer,
+        SplitPane,
+        CloseSplitPane,
+        FocusNextPane,
+        FocusPane1,
+        FocusPane2,
+        FocusPane3,
+        FocusPane4,
+        FocusPane5,
+        FocusPane6,
     ]
 );
 
@@ -57,6 +66,16 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("f5", Refresh, None),
         KeyBinding::new("alt-p", TogglePreview, None),
         KeyBinding::new("ctrl-shift-o", ToggleAiOrganizer, None),
+        KeyBinding::new("f3", SplitPane, None),
+        KeyBinding::new("ctrl-shift-e", SplitPane, None),
+        KeyBinding::new("ctrl-shift-w", CloseSplitPane, None),
+        KeyBinding::new("f6", FocusNextPane, None),
+        KeyBinding::new("alt-1", FocusPane1, None),
+        KeyBinding::new("alt-2", FocusPane2, None),
+        KeyBinding::new("alt-3", FocusPane3, None),
+        KeyBinding::new("alt-4", FocusPane4, None),
+        KeyBinding::new("alt-5", FocusPane5, None),
+        KeyBinding::new("alt-6", FocusPane6, None),
     ]);
 }
 

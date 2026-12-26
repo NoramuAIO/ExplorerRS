@@ -489,6 +489,50 @@ define_text_keys! {
     SettingsJournalRetention => ("AI Geri Alma Günlüğü Limiti", "AI Undo Journal Limit"),
     /// Button to persist settings atomically.
     SettingsSave => ("Kaydet", "Save"),
+
+    /// Properties modal label for item type/kind.
+    PropsType => ("Tür", "Type"),
+    /// Properties modal label for parent folder location.
+    PropsLocation => ("Konum", "Location"),
+    /// Properties modal label for total size.
+    PropsSize => ("Boyut", "Size"),
+    /// Properties modal label for folder item counts.
+    PropsContains => ("İçerik", "Contains"),
+    /// Properties modal label for creation timestamp.
+    PropsCreated => ("Oluşturulma", "Created"),
+    /// Properties modal label for last modification timestamp.
+    PropsModified => ("Değiştirilme", "Modified"),
+    /// Properties modal label for last access timestamp.
+    PropsAccessed => ("Son Erişim", "Accessed"),
+    /// Properties modal label for shortcut target path.
+    PropsTarget => ("Hedef", "Target"),
+    /// Properties modal label for Win32 file attributes section.
+    PropsAttributes => ("Öznitelikler", "Attributes"),
+    /// Properties modal checkbox label for Read-only attribute.
+    PropsReadOnly => ("Salt okunur", "Read-only"),
+    /// Properties modal checkbox label for Hidden attribute.
+    PropsHidden => ("Gizli", "Hidden"),
+    /// Properties modal badge label for System attribute.
+    PropsSystem => ("Sistem", "System"),
+    /// Properties modal progress text while calculating recursive folder size.
+    PropsCalculating => ("Hesaplanıyor...", "Calculating..."),
+    /// Properties modal plural files unit label.
+    PropsFilesCount => ("dosya", "files"),
+    /// Properties modal plural folders unit label.
+    PropsFoldersCount => ("klasör", "folders"),
+    /// Properties modal button to open the classic Win32 Properties dialog.
+    PropsWindowsDialog => ("Windows Özellikleri", "Windows Properties"),
+    /// Properties modal bytes unit label.
+    PropsBytes => ("bayt", "bytes"),
+    /// Properties modal feedback after copying path to clipboard.
+    PropsCopied => ("Kopyalandı", "Copied"),
+
+    /// Toolbar button label to add a simultaneous split pane (up to 6).
+    SplitPane => ("Böl", "Split"),
+    /// Context menu action to open a folder in a new simultaneous split pane.
+    OpenInSplitPane => ("Yeni Panelde Aç", "Open in Split Pane"),
+    /// Tooltip/label for closing a split pane.
+    CloseSplitPane => ("Paneli Kapat", "Close Pane"),
 }
 
 /// Returns the static localized UI string for `(locale, key)` with zero heap allocation.

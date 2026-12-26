@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
 
@@ -19,14 +20,15 @@ use explorer_fs::{
     EntryFlags, ExtId, ExtInterner, FileEntry, IconCache, Location, RgbaImage, ThumbnailCache,
     is_per_file_icon_ext,
 };
-use explorer_search::SearchHit;
+use explorer_search::{SearchHit, fold_search_text};
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels,
-    Point, RenderImage, Size, StatefulInteractiveElement, Styled, StyledImage,
-    UniformListScrollHandle, Window, actions, deferred, div, img, px, rgb, uniform_list,
+    KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
+    ParentElement, Pixels, Point, RenderImage, Size, StatefulInteractiveElement, Styled,
+    StyledImage, UniformListScrollHandle, Window, actions, deferred, div, img, px, rgb,
+    uniform_list,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use lru::LruCache;
@@ -448,6 +450,7 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Option<Arc<RenderImage>> {
 pub enum ContextMenuAction {
     Open,
     OpenInNewTab,
+    OpenInSplitPane,
     OpenFileLocation,
     CopyPath,
     ExtractHere,
@@ -464,6 +467,133 @@ pub enum ContextMenuAction {
     AiOrganize,
     Properties,
     WindowsShellMenu,
+}
+
+/// Timeout after which incremental type-ahead prefix typing resets to a fresh search.
+const TYPEAHEAD_TIMEOUT: Duration = Duration::from_millis(900);
+
+/// Incremental keyboard type-ahead jump state (Windows Explorer / Dolphin style).
+#[derive(Debug, Default, Clone)]
+pub struct TypeAheadState {
+    buffer: String,
+    last_key_at: Option<Instant>,
+    seq: u64,
+}
+
+impl TypeAheadState {
+    /// Clears any active type-ahead prefix buffer.
+    pub fn clear(&mut self) {
+        self.buffer.clear();
+        self.last_key_at = None;
+        self.seq = self.seq.wrapping_add(1);
+    }
+
+    /// Returns the currently visible type-ahead query if it has not expired.
+    #[must_use]
+    pub fn active_query(&self) -> Option<&str> {
+        let last = self.last_key_at?;
+        if last.elapsed() > TYPEAHEAD_TIMEOUT || self.buffer.is_empty() {
+            None
+        } else {
+            Some(self.buffer.as_str())
+        }
+    }
+
+    /// Returns the monotonic sequence number used to expire the HUD pill automatically.
+    #[must_use]
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Pushes a typed character and resolves the matching entry index across `len` items using
+    /// Turkish-safe prefix folding, multi-character incremental narrowing, and single-letter
+    /// wrap-around cycling (`s` -> next `s` -> next `s`).
+    pub fn push_char<'a>(
+        &mut self,
+        ch: char,
+        now: Instant,
+        current: Option<usize>,
+        len: usize,
+        name_at: impl Fn(usize) -> Option<&'a str>,
+    ) -> Option<usize> {
+        let expired = self
+            .last_key_at
+            .is_none_or(|t| now.saturating_duration_since(t) > TYPEAHEAD_TIMEOUT);
+        if expired {
+            self.buffer.clear();
+        }
+        self.last_key_at = Some(now);
+        self.seq = self.seq.wrapping_add(1);
+
+        if len == 0 {
+            self.buffer.push(ch);
+            return None;
+        }
+
+        let prev = self.buffer.clone();
+        self.buffer.push(ch);
+
+        let folded_buf = fold_search_text(&self.buffer);
+        let is_single_char = self.buffer.chars().count() == 1;
+
+        if let Some(matched) = find_typeahead_match(
+            &name_at,
+            len,
+            current,
+            folded_buf.as_str(),
+            is_single_char && current.is_some(),
+        ) {
+            return Some(matched);
+        }
+
+        // Windows Explorer single-letter cycling: if pressing the same letter repeatedly (`s`, `s`)
+        // does not match `"ss..."`, keep the buffer at `"s"` and cycle to the next `"s..."` item.
+        if !prev.is_empty() {
+            let folded_ch = fold_search_text(&ch.to_string());
+            let all_same = self
+                .buffer
+                .chars()
+                .all(|c| fold_search_text(&c.to_string()) == folded_ch);
+            if all_same {
+                self.buffer.clear();
+                self.buffer.push(ch);
+                return find_typeahead_match(&name_at, len, current, folded_ch.as_str(), true);
+            }
+        }
+
+        None
+    }
+}
+
+/// Finds the nearest item index whose Turkish-folded name starts with `folded_prefix`.
+///
+/// When `cycle_next` is `true` and `current` is `Some(cur)`, searches `(cur + 1)..len` then
+/// `0..=cur`. Otherwise searches starting at `current.unwrap_or(0)` wrapping around.
+pub fn find_typeahead_match<'a>(
+    name_at: &impl Fn(usize) -> Option<&'a str>,
+    len: usize,
+    current: Option<usize>,
+    folded_prefix: &str,
+    cycle_next: bool,
+) -> Option<usize> {
+    if len == 0 || folded_prefix.is_empty() {
+        return None;
+    }
+    let start = match current {
+        Some(cur) if cycle_next => (cur + 1) % len,
+        Some(cur) if cur < len => cur,
+        _ => 0,
+    };
+    for offset in 0..len {
+        let idx = (start + offset) % len;
+        if let Some(name) = name_at(idx) {
+            let folded_name = fold_search_text(name);
+            if folded_name.starts_with(folded_prefix) {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 /// Callback invoked when clicking empty background space to clear the current selection.
@@ -487,6 +617,8 @@ pub type RequestShellIconCallback = Box<dyn Fn(String, &mut App)>;
 pub type RequestThumbnailCallback = Box<dyn Fn(PathBuf, EntryFlags, &mut App)>;
 /// Callback invoked to initiate an OLE drag from an entry index.
 pub type DragStartCallback = Box<dyn Fn(usize, &mut Window, &mut App)>;
+/// Callback invoked on key-down inside the file list (type-ahead jump & arrow navigation).
+pub type KeyDownCallback = Box<dyn Fn(&KeyDownEvent, &mut Window, &mut App)>;
 
 /// Callbacks connecting [`FileListState`] rendering to [`crate::shell::ExplorerWindow`].
 #[expect(
@@ -505,13 +637,14 @@ pub struct FileListCallbacks {
     pub on_request_shell_icon: RequestShellIconCallback,
     pub on_request_thumbnail: RequestThumbnailCallback,
     pub on_drag_start: DragStartCallback,
+    pub on_key_down: KeyDownCallback,
 }
 
 /// Shared cell tracking an armed left-button drag `(index, origin_position)` before threshold.
 pub type PendingDragCell = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
 
-/// View-local UI state for the virtualized file list (scroll handle, inline rename, context menu,
-/// selection anchor, undo stack, and render caches).
+/// View-local UI state for one virtualized file list pane (scroll handle, focus, inline rename,
+/// context menu, selection anchor, type-ahead buffer, and undo stack).
 pub struct FileListState {
     pub scroll_handle: UniformListScrollHandle,
     pub focus_handle: FocusHandle,
@@ -523,17 +656,12 @@ pub struct FileListState {
     pub drop_highlight: bool,
     pub pending_drag: PendingDragCell,
     pub undo_stack: Vec<UndoAction>,
-    pub caches: FileListRenderCaches,
+    pub typeahead: TypeAheadState,
 }
 
 impl FileListState {
-    /// Initializes a new [`FileListState`] with shared [`IconCache`] and [`ThumbnailCache`].
-    pub fn new(
-        icon_cache: Arc<IconCache>,
-        thumbnail_cache: Arc<ThumbnailCache>,
-        rename_input: Entity<InputState>,
-        focus_handle: FocusHandle,
-    ) -> Self {
+    /// Initializes a new [`FileListState`] for a pane.
+    pub fn new(rename_input: Entity<InputState>, focus_handle: FocusHandle) -> Self {
         Self {
             scroll_handle: UniformListScrollHandle::new(),
             focus_handle,
@@ -545,32 +673,28 @@ impl FileListState {
             drop_highlight: false,
             pending_drag: Rc::new(Cell::new(None)),
             undo_stack: Vec::new(),
-            caches: FileListRenderCaches::new(icon_cache, thumbnail_cache),
+            typeahead: TypeAheadState::default(),
         }
     }
+}
 
-    /// Clears negative-cached icon and thumbnail misses on directory refresh.
-    pub fn clear_failed_caches(&mut self) {
-        self.caches.clear_failed();
-    }
-
+impl FileListRenderCaches {
     /// Requests an icon in the background if not already cached, negative-cached, or pending.
     pub fn ensure_icon_requested(
         &mut self,
         ext_id: ExtId,
         ext: Option<String>,
         is_dir: bool,
-        generation: u64,
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
         let key = (ext_id, is_dir);
-        if self.caches.render_icons.borrow().contains(&key)
-            || self.caches.failed_icons.contains(&key)
-            || !self.caches.pending_icons.insert(key)
+        if self.render_icons.borrow().contains(&key)
+            || self.failed_icons.contains(&key)
+            || !self.pending_icons.insert(key)
         {
             return;
         }
-        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        let icon_cache = Arc::clone(&self.icon_cache);
         cx.spawn(async move |weak, cx| {
             let ext_owned = ext.unwrap_or_default();
             let loaded = cx
@@ -578,21 +702,17 @@ impl FileListState {
                 .spawn(async move { icon_cache.get_or_load_ext(ext_id, &ext_owned, is_dir) })
                 .await;
             let _ = weak.update(cx, |win, cx| {
-                win.file_list.caches.pending_icons.remove(&key);
-                if win.active_generation() != generation {
-                    return;
-                }
+                win.render_caches.pending_icons.remove(&key);
                 if let Ok(rgba) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list
-                        .caches
+                    win.render_caches
                         .render_icons
                         .borrow_mut()
                         .put(key, render_img);
                     cx.notify();
                 } else {
-                    win.file_list.caches.failed_icons.insert(key);
+                    win.render_caches.failed_icons.insert(key);
                 }
             });
         })
@@ -605,17 +725,16 @@ impl FileListState {
         ext_id: ExtId,
         ext: Option<String>,
         is_dir: bool,
-        generation: u64,
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
         let key = (ext_id, is_dir);
-        if self.caches.render_large_icons.borrow().contains(&key)
-            || self.caches.failed_large_icons.contains(&key)
-            || !self.caches.pending_large_icons.insert(key)
+        if self.render_large_icons.borrow().contains(&key)
+            || self.failed_large_icons.contains(&key)
+            || !self.pending_large_icons.insert(key)
         {
             return;
         }
-        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        let icon_cache = Arc::clone(&self.icon_cache);
         cx.spawn(async move |weak, cx| {
             let ext_owned = ext.unwrap_or_default();
             let loaded = cx
@@ -623,21 +742,17 @@ impl FileListState {
                 .spawn(async move { icon_cache.get_or_load_ext_large(ext_id, &ext_owned, is_dir) })
                 .await;
             let _ = weak.update(cx, |win, cx| {
-                win.file_list.caches.pending_large_icons.remove(&key);
-                if win.active_generation() != generation {
-                    return;
-                }
+                win.render_caches.pending_large_icons.remove(&key);
                 if let Ok(rgba) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list
-                        .caches
+                    win.render_caches
                         .render_large_icons
                         .borrow_mut()
                         .put(key, render_img);
                     cx.notify();
                 } else {
-                    win.file_list.caches.failed_large_icons.insert(key);
+                    win.render_caches.failed_large_icons.insert(key);
                 }
             });
         })
@@ -650,16 +765,15 @@ impl FileListState {
         &mut self,
         path: PathBuf,
         flags: EntryFlags,
-        generation: u64,
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
-        if self.caches.render_path_icons.borrow().contains(&path)
-            || self.caches.failed_path_icons.contains(&path)
-            || !self.caches.pending_path_icons.insert(path.clone())
+        if self.render_path_icons.borrow().contains(&path)
+            || self.failed_path_icons.contains(&path)
+            || !self.pending_path_icons.insert(path.clone())
         {
             return;
         }
-        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        let icon_cache = Arc::clone(&self.icon_cache);
         let key = path.clone();
         cx.spawn(async move |weak, cx| {
             let loaded = cx
@@ -667,21 +781,17 @@ impl FileListState {
                 .spawn(async move { icon_cache.get_or_load_path(&path, flags) })
                 .await;
             let _ = weak.update(cx, |win, cx| {
-                win.file_list.caches.pending_path_icons.remove(&key);
-                if win.active_generation() != generation {
-                    return;
-                }
+                win.render_caches.pending_path_icons.remove(&key);
                 if let Ok(rgba) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list
-                        .caches
+                    win.render_caches
                         .render_path_icons
                         .borrow_mut()
                         .put(key, render_img);
                     cx.notify();
                 } else {
-                    win.file_list.caches.failed_path_icons.insert(key);
+                    win.render_caches.failed_path_icons.insert(key);
                 }
             });
         })
@@ -693,21 +803,16 @@ impl FileListState {
     pub fn ensure_shell_icon_requested(
         &mut self,
         parsing_name: String,
-        generation: u64,
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
         if parsing_name.is_empty()
-            || self
-                .caches
-                .render_shell_icons
-                .borrow()
-                .contains(&parsing_name)
-            || self.caches.failed_shell_icons.contains(&parsing_name)
-            || !self.caches.pending_shell_icons.insert(parsing_name.clone())
+            || self.render_shell_icons.borrow().contains(&parsing_name)
+            || self.failed_shell_icons.contains(&parsing_name)
+            || !self.pending_shell_icons.insert(parsing_name.clone())
         {
             return;
         }
-        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        let icon_cache = Arc::clone(&self.icon_cache);
         let key = parsing_name.clone();
         cx.spawn(async move |weak, cx| {
             let loaded = cx
@@ -715,21 +820,17 @@ impl FileListState {
                 .spawn(async move { icon_cache.get_or_load_shell_icon(&parsing_name) })
                 .await;
             let _ = weak.update(cx, |win, cx| {
-                win.file_list.caches.pending_shell_icons.remove(&key);
-                if win.active_generation() != generation {
-                    return;
-                }
+                win.render_caches.pending_shell_icons.remove(&key);
                 if let Ok(rgba) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list
-                        .caches
+                    win.render_caches
                         .render_shell_icons
                         .borrow_mut()
                         .put(key, render_img);
                     cx.notify();
                 } else {
-                    win.file_list.caches.failed_shell_icons.insert(key);
+                    win.render_caches.failed_shell_icons.insert(key);
                 }
             });
         })
@@ -745,38 +846,33 @@ impl FileListState {
         &mut self,
         path: PathBuf,
         flags: EntryFlags,
-        generation: u64,
         cx: &mut Context<crate::shell::ExplorerWindow>,
     ) {
         let key = (path.clone(), THUMBNAIL_EDGE_PX);
-        if self.caches.render_thumbs.borrow().contains(&key)
-            || self.caches.failed_thumbs.contains(&key)
-            || !self.caches.pending_thumbs.insert(key.clone())
+        if self.render_thumbs.borrow().contains(&key)
+            || self.failed_thumbs.contains(&key)
+            || !self.pending_thumbs.insert(key.clone())
         {
             return;
         }
-        let thumb_cache = Arc::clone(&self.caches.thumbnail_cache);
+        let thumb_cache = Arc::clone(&self.thumbnail_cache);
         cx.spawn(async move |weak, cx| {
             let loaded = cx
                 .background_executor()
                 .spawn(async move { thumb_cache.get_or_load(&path, flags, THUMBNAIL_EDGE_PX) })
                 .await;
             let _ = weak.update(cx, |win, cx| {
-                win.file_list.caches.pending_thumbs.remove(&key);
-                if win.active_generation() != generation {
-                    return;
-                }
+                win.render_caches.pending_thumbs.remove(&key);
                 if let Ok(Some(rgba)) = loaded
                     && let Some(render_img) = rgba_to_render_image(&rgba)
                 {
-                    win.file_list
-                        .caches
+                    win.render_caches
                         .render_thumbs
                         .borrow_mut()
                         .put(key, render_img);
                     cx.notify();
                 } else {
-                    win.file_list.caches.failed_thumbs.insert(key);
+                    win.render_caches.failed_thumbs.insert(key);
                 }
             });
         })
@@ -784,8 +880,10 @@ impl FileListState {
     }
 }
 
-/// Snapshot of view properties needed to render the virtualized file list.
+/// Snapshot of view properties needed to render one virtualized file list pane.
 pub struct FileListRenderProps<'a> {
+    pub pane_id: u64,
+    pub caches: &'a FileListRenderCaches,
     pub location: &'a Location,
     pub entries: &'a Arc<Vec<FileEntry>>,
     pub shell_parsing_names: &'a Arc<HashMap<CompactString, String>>,
@@ -799,16 +897,17 @@ pub struct FileListRenderProps<'a> {
     pub search_active: bool,
     pub search_hits: &'a Arc<Vec<SearchHit>>,
     pub search_root: Option<&'a Path>,
+    pub typeahead_query: Option<&'a str>,
     pub viewport_width: Pixels,
     pub theme: FluentTheme,
     pub locale: Locale,
 }
 
 /// Renders the virtualized [`FileListState`] (`Details`, `List`, or `LargeIcons`) plus any
-/// floating GPUI context menu overlay.
+/// floating type-ahead indicator pill.
 #[expect(
     clippy::too_many_lines,
-    reason = "Renders virtualized file list container with drag/drop and empty/error states"
+    reason = "Renders virtualized file list container with drag/drop, type-ahead HUD, and empty/error states"
 )]
 pub fn render_file_list(
     state: &FileListState,
@@ -817,14 +916,16 @@ pub fn render_file_list(
 ) -> AnyElement {
     let selected_set: HashSet<usize> = props.selection.iter().copied().collect();
     let cb = Rc::new(cb);
+    let pane_id = props.pane_id;
 
     let cb_clear = Rc::clone(&cb);
     let cb_bg = Rc::clone(&cb);
     let cb_drag = Rc::clone(&cb);
+    let cb_key = Rc::clone(&cb);
     let pending_drag_move = Rc::clone(&state.pending_drag);
     let pending_drag_up = Rc::clone(&state.pending_drag);
     let mut container = div()
-        .id("file-list-root")
+        .id(("file-list-root", pane_id))
         .relative()
         .flex_1()
         .h_full()
@@ -834,6 +935,9 @@ pub fn render_file_list(
         .bg(props.theme.bg_canvas())
         .key_context("FileList")
         .track_focus(&state.focus_handle)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            (cb_key.on_key_down)(event, window, cx);
+        })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             (cb_clear.on_clear_selection)(window, cx);
         })
@@ -873,7 +977,7 @@ pub fn render_file_list(
         if props.search_hits.is_empty() && props.is_loading {
             container = container.child(
                 div()
-                    .id("file-list-search-loading")
+                    .id(("file-list-search-loading", pane_id))
                     .flex_1()
                     .size_full()
                     .flex()
@@ -899,7 +1003,7 @@ pub fn render_file_list(
         } else if props.search_hits.is_empty() && !props.is_loading {
             container = container.child(
                 div()
-                    .id("file-list-search-empty")
+                    .id(("file-list-search-empty", pane_id))
                     .flex_1()
                     .size_full()
                     .flex()
@@ -966,7 +1070,7 @@ pub fn render_file_list(
         };
         container = container.child(
             div()
-                .id("file-list-loading")
+                .id(("file-list-loading", pane_id))
                 .flex_1()
                 .size_full()
                 .flex()
@@ -991,7 +1095,7 @@ pub fn render_file_list(
     } else if props.entries.is_empty() && !props.is_loading {
         let empty_or_err = if let Some(err) = props.load_error {
             div()
-                .id("file-list-error")
+                .id(("file-list-error", pane_id))
                 .flex_1()
                 .size_full()
                 .px(px(24.0))
@@ -1015,7 +1119,7 @@ pub fn render_file_list(
                 )
         } else {
             div()
-                .id("file-list-empty")
+                .id(("file-list-empty", pane_id))
                 .flex_1()
                 .size_full()
                 .flex()
@@ -1041,9 +1145,17 @@ pub fn render_file_list(
     } else {
         match props.view_mode {
             ViewMode::Details => {
+                let width_px = f32::from(props.viewport_width);
+                let show_modified = width_px >= 360.0;
+                let show_kind = width_px >= 480.0;
+                let show_size = width_px >= 240.0;
                 container = container.child(render_details_header(
+                    pane_id,
                     props.sort_column,
                     props.sort_direction,
+                    show_modified,
+                    show_kind,
+                    show_size,
                     props.theme,
                     props.locale,
                     &cb,
@@ -1054,6 +1166,9 @@ pub fn render_file_list(
                     &selected_set,
                     DETAILS_ROW_HEIGHT,
                     false,
+                    show_modified,
+                    show_kind,
+                    show_size,
                     &cb,
                 ));
             }
@@ -1064,6 +1179,9 @@ pub fn render_file_list(
                     &selected_set,
                     LIST_ROW_HEIGHT,
                     true,
+                    false,
+                    false,
+                    false,
                     &cb,
                 ));
             }
@@ -1073,12 +1191,48 @@ pub fn render_file_list(
         }
     }
 
+    if let Some(ta) = props.typeahead_query
+        && !ta.is_empty()
+    {
+        container = container.child(
+            div()
+                .id(("typeahead-hud", pane_id))
+                .absolute()
+                .right(px(14.0))
+                .bottom(px(14.0))
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(7.0))
+                .bg(rgb(props.theme.surface))
+                .border_1()
+                .border_color(rgb(props.theme.accent))
+                .shadow_md()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(props.theme.text_primary))
+                .child(render_icon(AppIcon::Search, 12.0, props.theme.accent))
+                .child(ta.to_owned()),
+        );
+    }
+
     container.into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Responsive Details header toggles columns for narrow split panes"
+)]
 fn render_details_header(
+    pane_id: u64,
     sort_col: SortColumn,
     sort_dir: SortDirection,
+    show_modified: bool,
+    show_kind: bool,
+    show_size: bool,
     theme: FluentTheme,
     locale: Locale,
     cb: &Rc<FileListCallbacks>,
@@ -1094,8 +1248,9 @@ fn render_details_header(
             tr(locale, key).to_owned()
         };
         let cb_col = Rc::clone(cb);
+        let hdr_id = pane_id.saturating_mul(16).saturating_add(col as u64);
         let mut cell = div()
-            .id(("col-hdr", col as usize))
+            .id(("col-hdr", hdr_id))
             .h_full()
             .px(px(8.0))
             .flex()
@@ -1111,7 +1266,7 @@ fn render_details_header(
         if let Some(w) = width {
             cell = cell.w(px(w)).flex_shrink_0();
         } else {
-            cell = cell.flex_1().min_w(px(160.0));
+            cell = cell.flex_1().min_w(px(100.0));
         }
         if align_right {
             cell = cell.justify_end();
@@ -1119,7 +1274,7 @@ fn render_details_header(
         cell.child(label)
     };
 
-    div()
+    let mut hdr = div()
         .h(px(28.0))
         .w_full()
         .px(px(8.0))
@@ -1134,35 +1289,51 @@ fn render_details_header(
             TextKey::ColumnName,
             None,
             false,
-        ))
-        .child(header_cell(
+        ));
+    if show_modified {
+        hdr = hdr.child(header_cell(
             SortColumn::Modified,
             TextKey::ColumnModified,
             Some(150.0),
             false,
-        ))
-        .child(header_cell(
+        ));
+    }
+    if show_kind {
+        hdr = hdr.child(header_cell(
             SortColumn::Kind,
             TextKey::ColumnKind,
             Some(110.0),
             false,
-        ))
-        .child(header_cell(
+        ));
+    }
+    if show_size {
+        hdr = hdr.child(header_cell(
             SortColumn::Size,
             TextKey::ColumnSize,
             Some(96.0),
             true,
-        ))
+        ));
+    }
+    hdr
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    clippy::fn_params_excessive_bools,
+    reason = "Virtualized Details/List rows take pane ID and responsive column visibility flags"
+)]
 fn render_uniform_rows(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
     selected_set: &HashSet<usize>,
     row_height: f32,
     compact_list: bool,
+    show_modified: bool,
+    show_kind: bool,
+    show_size: bool,
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
+    let pane_id = props.pane_id;
     let entries = Arc::clone(props.entries);
     let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
@@ -1181,12 +1352,12 @@ fn render_uniform_rows(
     let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
 
-    let render_icons = Rc::clone(&state.caches.render_icons);
-    let render_path_icons = Rc::clone(&state.caches.render_path_icons);
-    let render_shell_icons = Rc::clone(&state.caches.render_shell_icons);
+    let render_icons = Rc::clone(&props.caches.render_icons);
+    let render_path_icons = Rc::clone(&props.caches.render_path_icons);
+    let render_shell_icons = Rc::clone(&props.caches.render_shell_icons);
 
     uniform_list(
-        "file-list-rows",
+        ("file-list-rows", pane_id),
         entries.len(),
         move |range, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
@@ -1233,6 +1404,7 @@ fn render_uniform_rows(
                 };
 
                 items.push(render_row_item(
+                    pane_id,
                     idx,
                     entry,
                     ext_str.as_deref(),
@@ -1244,6 +1416,9 @@ fn render_uniform_rows(
                     rename_error,
                     row_height,
                     compact_list,
+                    show_modified,
+                    show_kind,
+                    show_size,
                     theme,
                     locale,
                     &pending_drag,
@@ -1263,9 +1438,10 @@ fn render_uniform_rows(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::fn_params_excessive_bools,
-    reason = "Details/List row rendering with inline rename and metadata columns"
+    reason = "Details/List row rendering with inline rename and responsive metadata columns"
 )]
 fn render_row_item(
+    pane_id: u64,
     idx: usize,
     entry: &FileEntry,
     ext: Option<&str>,
@@ -1277,6 +1453,9 @@ fn render_row_item(
     rename_error: Option<TextKey>,
     row_height: f32,
     compact_list: bool,
+    show_modified: bool,
+    show_kind: bool,
+    show_size: bool,
     theme: FluentTheme,
     locale: Locale,
     pending_drag: &PendingDragCell,
@@ -1324,7 +1503,7 @@ fn render_row_item(
     } else {
         div()
             .flex_1()
-            .min_w(px(140.0))
+            .min_w(px(90.0))
             .truncate()
             .text_xs()
             .text_color(rgb(if entry.flags.contains(EntryFlags::HIDDEN) {
@@ -1336,8 +1515,9 @@ fn render_row_item(
             .into_any_element()
     };
 
+    let row_el_id = pane_id.saturating_mul(1_000_000).saturating_add(idx as u64);
     let mut row = div()
-        .id(("file-row", idx))
+        .id(("file-row", row_el_id))
         .h(px(row_height))
         .w_full()
         .px(px(14.0))
@@ -1405,34 +1585,30 @@ fn render_row_item(
     }
 
     if !compact_list {
-        let modified_text = format_modified_ns(entry.modified_ns);
-        let kind_text = if entry.flags.is_dir() {
-            tr(locale, TextKey::KindFolder).to_owned()
-        } else if let Some(ext_val) = ext {
-            format!(
-                "{} {}",
-                ext_val.to_ascii_uppercase(),
-                tr(locale, TextKey::KindFile)
-            )
-        } else {
-            tr(locale, TextKey::KindFile).to_owned()
-        };
-        let size_text = if entry.flags.is_dir() {
-            String::new()
-        } else {
-            format_bytes(entry.size, locale).to_string()
-        };
-
-        row = row
-            .child(
+        if show_modified {
+            let modified_text = format_modified_ns(entry.modified_ns);
+            row = row.child(
                 div()
                     .w(px(150.0))
                     .flex_shrink_0()
                     .text_xs()
                     .text_color(rgb(theme.text_muted))
                     .child(modified_text),
-            )
-            .child(
+            );
+        }
+        if show_kind {
+            let kind_text = if entry.flags.is_dir() {
+                tr(locale, TextKey::KindFolder).to_owned()
+            } else if let Some(ext_val) = ext {
+                format!(
+                    "{} {}",
+                    ext_val.to_ascii_uppercase(),
+                    tr(locale, TextKey::KindFile)
+                )
+            } else {
+                tr(locale, TextKey::KindFile).to_owned()
+            };
+            row = row.child(
                 div()
                     .w(px(110.0))
                     .flex_shrink_0()
@@ -1440,8 +1616,15 @@ fn render_row_item(
                     .text_xs()
                     .text_color(rgb(theme.text_muted))
                     .child(kind_text),
-            )
-            .child(
+            );
+        }
+        if show_size {
+            let size_text = if entry.flags.is_dir() {
+                String::new()
+            } else {
+                format_bytes(entry.size, locale).to_string()
+            };
+            row = row.child(
                 div()
                     .w(px(96.0))
                     .flex_shrink_0()
@@ -1451,6 +1634,7 @@ fn render_row_item(
                     .text_color(rgb(theme.text_muted))
                     .child(size_text),
             );
+        }
     }
 
     row
@@ -1517,17 +1701,18 @@ fn render_search_rows(
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
     let hits = Arc::clone(props.search_hits);
+    let pane_id = props.pane_id;
     let interner = Arc::clone(props.interner);
     let search_root = props.search_root.map(Path::to_path_buf);
     let theme = props.theme;
     let locale = props.locale;
     let selected_set = selected_set.clone();
     let cb = Rc::clone(cb);
-    let render_icons = Rc::clone(&state.caches.render_icons);
-    let render_path_icons = Rc::clone(&state.caches.render_path_icons);
+    let render_icons = Rc::clone(&props.caches.render_icons);
+    let render_path_icons = Rc::clone(&props.caches.render_path_icons);
 
     uniform_list(
-        "search-results-rows",
+        ("search-results-rows", pane_id),
         hits.len(),
         move |range, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
@@ -1563,6 +1748,7 @@ fn render_search_rows(
                     cached
                 };
                 items.push(render_search_hit_row(
+                    pane_id,
                     idx,
                     hit,
                     icon,
@@ -1587,6 +1773,7 @@ fn render_search_rows(
     reason = "Search result row renders real shell icon, relative parent path, and metadata"
 )]
 fn render_search_hit_row(
+    pane_id: u64,
     idx: usize,
     hit: &SearchHit,
     icon: Option<Arc<RenderImage>>,
@@ -1618,8 +1805,9 @@ fn render_search_hit_row(
         render_icon(AppIcon::File, 15.0, theme.text_muted).into_any_element()
     };
 
+    let hit_el_id = pane_id.saturating_mul(1_000_000).saturating_add(idx as u64);
     div()
-        .id(("search-hit-row", idx))
+        .id(("search-hit-row", hit_el_id))
         .h(px(DETAILS_ROW_HEIGHT))
         .w_full()
         .px(px(12.0))
@@ -1707,7 +1895,9 @@ fn search_meta_cell(
     cell.child(text)
 }
 
-fn compute_grid_columns(avail_width_px: f32) -> usize {
+/// Computes the number of Large Icons grid columns that fit inside `avail_width_px`.
+#[must_use]
+pub fn compute_grid_columns(avail_width_px: f32) -> usize {
     let usable = (avail_width_px - 24.0 + LARGE_ICON_GAP).max(LARGE_ICON_TILE_WIDTH);
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let cols = (usable / (LARGE_ICON_TILE_WIDTH + LARGE_ICON_GAP)).floor() as usize;
@@ -1724,6 +1914,7 @@ fn render_uniform_grid(
     selected_set: &HashSet<usize>,
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
+    let pane_id = props.pane_id;
     let entries = Arc::clone(props.entries);
     let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
@@ -1744,99 +1935,109 @@ fn render_uniform_grid(
     let columns = compute_grid_columns(f32::from(props.viewport_width));
     let row_count = entries.len().div_ceil(columns);
 
-    let render_large_icons = Rc::clone(&state.caches.render_large_icons);
-    let render_path_icons = Rc::clone(&state.caches.render_path_icons);
-    let render_shell_icons = Rc::clone(&state.caches.render_shell_icons);
-    let render_thumbs = Rc::clone(&state.caches.render_thumbs);
+    let render_large_icons = Rc::clone(&props.caches.render_large_icons);
+    let render_path_icons = Rc::clone(&props.caches.render_path_icons);
+    let render_shell_icons = Rc::clone(&props.caches.render_shell_icons);
+    let render_thumbs = Rc::clone(&props.caches.render_thumbs);
 
-    uniform_list("file-list-grid", row_count, move |range, _window, cx| {
-        let mut grid_rows = Vec::with_capacity(range.len());
-        for grid_row in range {
-            let start = grid_row * columns;
-            let end = (start + columns).min(entries.len());
-            let mut row_div = div()
-                .h(px(LARGE_ICON_ROW_HEIGHT))
-                .w_full()
-                .px(px(12.0))
-                .py(px(6.0))
-                .flex()
-                .flex_row()
-                .gap(px(LARGE_ICON_GAP));
+    uniform_list(
+        ("file-list-grid", pane_id),
+        row_count,
+        move |range, _window, cx| {
+            let mut grid_rows = Vec::with_capacity(range.len());
+            for grid_row in range {
+                let start = grid_row * columns;
+                let end = (start + columns).min(entries.len());
+                let mut row_div = div()
+                    .h(px(LARGE_ICON_ROW_HEIGHT))
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .flex()
+                    .flex_row()
+                    .gap(px(LARGE_ICON_GAP));
 
-            for idx in start..end {
-                let Some(entry) = entries.get(idx) else {
-                    continue;
-                };
-                let is_selected = selected_set.contains(&idx);
-                let is_renaming = renaming_index == Some(idx);
-                let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
-                let is_shell_item = matches!(&location, Location::Shell { .. });
-                let uses_path_icon = matches!(&location, Location::Fs(_))
-                    && !entry.flags.is_dir()
-                    && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
+                for idx in start..end {
+                    let Some(entry) = entries.get(idx) else {
+                        continue;
+                    };
+                    let is_selected = selected_set.contains(&idx);
+                    let is_renaming = renaming_index == Some(idx);
+                    let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+                    let is_shell_item = matches!(&location, Location::Shell { .. });
+                    let uses_path_icon = matches!(&location, Location::Fs(_))
+                        && !entry.flags.is_dir()
+                        && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
 
-                let mut visual = None;
-                let mut is_thumbnail = false;
-                if is_shell_item {
-                    if let Some(parsing_name) = shell_parsing_names.get(&entry.name)
-                        && !parsing_name.is_empty()
+                    let mut visual = None;
+                    let mut is_thumbnail = false;
+                    if is_shell_item {
+                        if let Some(parsing_name) = shell_parsing_names.get(&entry.name)
+                            && !parsing_name.is_empty()
+                        {
+                            if let Some(icon) = render_shell_icons.borrow_mut().get(parsing_name) {
+                                visual = Some(Arc::clone(icon));
+                            } else {
+                                (cb.on_request_shell_icon)(parsing_name.clone(), cx);
+                            }
+                        }
+                    } else if !entry.flags.is_dir()
+                        && let Location::Fs(dir) = &location
                     {
-                        if let Some(icon) = render_shell_icons.borrow_mut().get(parsing_name) {
-                            visual = Some(Arc::clone(icon));
+                        let full_path = dir.join(entry.name.as_str());
+                        if uses_path_icon {
+                            if let Some(icon) = render_path_icons.borrow_mut().get(&full_path) {
+                                visual = Some(Arc::clone(icon));
+                            } else {
+                                (cb.on_request_path_icon)(full_path, entry.flags, cx);
+                            }
+                        } else if let Some(thumb) = render_thumbs
+                            .borrow_mut()
+                            .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
+                        {
+                            visual = Some(Arc::clone(thumb));
+                            is_thumbnail = true;
                         } else {
-                            (cb.on_request_shell_icon)(parsing_name.clone(), cx);
+                            (cb.on_request_thumbnail)(full_path, entry.flags, cx);
                         }
                     }
-                } else if !entry.flags.is_dir()
-                    && let Location::Fs(dir) = &location
-                {
-                    let full_path = dir.join(entry.name.as_str());
-                    if uses_path_icon {
-                        if let Some(icon) = render_path_icons.borrow_mut().get(&full_path) {
-                            visual = Some(Arc::clone(icon));
-                        } else {
-                            (cb.on_request_path_icon)(full_path, entry.flags, cx);
+                    if visual.is_none() && !uses_path_icon && !is_shell_item {
+                        visual = render_large_icons
+                            .borrow_mut()
+                            .get(&(entry.ext_id, entry.flags.is_dir()))
+                            .cloned();
+                        if visual.is_none() {
+                            (cb.on_request_large_icon)(
+                                entry.ext_id,
+                                ext_str,
+                                entry.flags.is_dir(),
+                                cx,
+                            );
                         }
-                    } else if let Some(thumb) = render_thumbs
-                        .borrow_mut()
-                        .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
-                    {
-                        visual = Some(Arc::clone(thumb));
-                        is_thumbnail = true;
-                    } else {
-                        (cb.on_request_thumbnail)(full_path, entry.flags, cx);
                     }
-                }
-                if visual.is_none() && !uses_path_icon && !is_shell_item {
-                    visual = render_large_icons
-                        .borrow_mut()
-                        .get(&(entry.ext_id, entry.flags.is_dir()))
-                        .cloned();
-                    if visual.is_none() {
-                        (cb.on_request_large_icon)(entry.ext_id, ext_str, entry.flags.is_dir(), cx);
-                    }
-                }
 
-                row_div = row_div.child(render_grid_tile(
-                    idx,
-                    entry,
-                    visual,
-                    is_thumbnail,
-                    is_network_shell,
-                    is_selected,
-                    is_renaming,
-                    &rename_input,
-                    rename_error,
-                    theme,
-                    locale,
-                    &pending_drag,
-                    &cb,
-                ));
+                    row_div = row_div.child(render_grid_tile(
+                        pane_id,
+                        idx,
+                        entry,
+                        visual,
+                        is_thumbnail,
+                        is_network_shell,
+                        is_selected,
+                        is_renaming,
+                        &rename_input,
+                        rename_error,
+                        theme,
+                        locale,
+                        &pending_drag,
+                        &cb,
+                    ));
+                }
+                grid_rows.push(row_div);
             }
-            grid_rows.push(row_div);
-        }
-        grid_rows
-    })
+            grid_rows
+        },
+    )
     .flex_1()
     .size_full()
     .track_scroll(&state.scroll_handle)
@@ -1850,6 +2051,7 @@ fn render_uniform_grid(
     reason = "Grid tile rendering takes item metadata, inline rename state, and callbacks"
 )]
 fn render_grid_tile(
+    pane_id: u64,
     idx: usize,
     entry: &FileEntry,
     visual: Option<Arc<RenderImage>>,
@@ -1978,8 +2180,9 @@ fn render_grid_tile(
             .into_any_element()
     };
 
+    let tile_el_id = pane_id.saturating_mul(1_000_000).saturating_add(idx as u64);
     let mut tile = div()
-        .id(("file-tile", idx))
+        .id(("file-tile", tile_el_id))
         .w(px(LARGE_ICON_TILE_WIDTH))
         .h(px(138.0))
         .p(px(8.0))
@@ -2057,6 +2260,7 @@ pub struct ContextMenuProps {
     pub has_vscode: bool,
     pub search_active: bool,
     pub is_folder_target: bool,
+    pub can_split_pane: bool,
     pub is_archive_target: bool,
     pub is_recycle_bin: bool,
     pub pin_state: Option<bool>,
@@ -2304,6 +2508,21 @@ pub fn render_context_menu_overlay(
                 .into_any_element(),
             );
             row_count += 1;
+            if props.can_split_pane {
+                rows.push(
+                    item(
+                        "ctx-open-split",
+                        AppIcon::Columns,
+                        theme.accent,
+                        TextKey::OpenInSplitPane,
+                        ContextMenuAction::OpenInSplitPane,
+                        true,
+                        false,
+                    )
+                    .into_any_element(),
+                );
+                row_count += 1;
+            }
         }
         if props.search_active && menu.target_index.is_some() {
             rows.push(
@@ -2566,6 +2785,63 @@ mod tests {
             );
             assert_eq!(filename_stem_selection_range(".gitignore", false), 0..10);
             assert_eq!(filename_stem_selection_range("v1.0", true), 0..4);
+        }
+    }
+
+    mod typeahead {
+        use std::time::{Duration, Instant};
+
+        use super::super::TypeAheadState;
+
+        #[test]
+        fn jumps_to_nearest_prefix_cycles_single_letter_and_supports_turkish_folding() {
+            let names = [
+                "Alpha",
+                "Belgeler",
+                "Downloads",
+                "Sample.txt",
+                "SteamLibrary",
+                "Şablonlar",
+                "İstanbul",
+            ];
+            let lookup = |i: usize| names.get(i).copied();
+            let t0 = Instant::now();
+            let mut ta = TypeAheadState::default();
+
+            // Pressing 's' from nothing jumps straight to "Sample.txt" (index 3).
+            assert_eq!(ta.push_char('s', t0, None, names.len(), lookup), Some(3));
+            // Typing 't' within timeout narrows to "SteamLibrary" (index 4).
+            assert_eq!(
+                ta.push_char(
+                    't',
+                    t0 + Duration::from_millis(200),
+                    Some(3),
+                    names.len(),
+                    lookup
+                ),
+                Some(4)
+            );
+
+            // After timeout, pressing 's' again jumps from index 4 -> wraps around to index 3 ("Sample.txt").
+            let t1 = t0 + Duration::from_secs(2);
+            assert_eq!(ta.push_char('s', t1, Some(4), names.len(), lookup), Some(3));
+            // Pressing 's' again cycles to index 4 ("SteamLibrary") when "ss" does not match.
+            assert_eq!(
+                ta.push_char(
+                    's',
+                    t1 + Duration::from_millis(150),
+                    Some(3),
+                    names.len(),
+                    lookup
+                ),
+                Some(4)
+            );
+
+            // Turkish 'ş' matches "Şablonlar" (index 5), and 'i' matches "İstanbul" (index 6).
+            let t2 = t1 + Duration::from_secs(2);
+            assert_eq!(ta.push_char('ş', t2, None, names.len(), lookup), Some(5));
+            let t3 = t2 + Duration::from_secs(2);
+            assert_eq!(ta.push_char('i', t3, None, names.len(), lookup), Some(6));
         }
     }
 

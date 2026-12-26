@@ -34,6 +34,7 @@ pub enum AppIcon {
     LayoutList,
     List,
     LayoutGrid,
+    Columns,
     Sparkles,
     PanelRight,
     Settings,
@@ -88,6 +89,7 @@ impl AppIcon {
             Self::LayoutList => "icons/layout-list.svg",
             Self::List => "icons/list.svg",
             Self::LayoutGrid => "icons/layout-grid.svg",
+            Self::Columns => "icons/columns.svg",
             Self::Sparkles => "icons/sparkles.svg",
             Self::PanelRight => "icons/panel-right.svg",
             Self::Settings => "icons/settings.svg",
@@ -418,6 +420,10 @@ const SVG_ASSETS: &[(&str, &[u8])] = &[
         "icons/pin.svg",
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>"#,
     ),
+    (
+        "icons/columns.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M12 3v18"/></svg>"#,
+    ),
 ];
 
 impl AssetSource for ExplorerAssets {
@@ -471,6 +477,7 @@ mod tests {
             AppIcon::LayoutList,
             AppIcon::List,
             AppIcon::LayoutGrid,
+            AppIcon::Columns,
             AppIcon::Sparkles,
             AppIcon::PanelRight,
             AppIcon::Settings,

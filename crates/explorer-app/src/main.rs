@@ -7,6 +7,7 @@ mod file_list;
 mod icons;
 mod ipc;
 mod preview_drawer;
+mod properties_modal;
 mod settings_modal;
 mod shell;
 mod sidebar;

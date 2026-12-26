@@ -16,12 +16,14 @@ pub enum AppIcon {
     ArrowUp,
     Refresh,
     ChevronRight,
+    ChevronDown,
     Search,
     Plus,
     Close,
-    Minimize,
-    Maximize,
-    Restore,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
 
     // Command bar & context actions
     FolderPlus,
@@ -76,12 +78,14 @@ impl AppIcon {
             Self::ArrowUp => "icons/arrow-up.svg",
             Self::Refresh => "icons/refresh.svg",
             Self::ChevronRight => "icons/chevron-right.svg",
+            Self::ChevronDown => "icons/chevron-down.svg",
             Self::Search => "icons/search.svg",
             Self::Plus => "icons/plus.svg",
             Self::Close => "icons/x.svg",
-            Self::Minimize => "icons/minus.svg",
-            Self::Maximize => "icons/square.svg",
-            Self::Restore => "icons/restore.svg",
+            Self::WindowMinimize => "icons/win-minimize.svg",
+            Self::WindowMaximize => "icons/win-maximize.svg",
+            Self::WindowRestore => "icons/win-restore.svg",
+            Self::WindowClose => "icons/win-close.svg",
             Self::FolderPlus => "icons/folder-plus.svg",
             Self::Scissors => "icons/scissors.svg",
             Self::Copy => "icons/copy.svg",
@@ -212,6 +216,13 @@ pub fn location_icon_and_color(loc: &Location) -> (AppIcon, u32) {
     }
 }
 
+/// Renders a crisp vector SVG icon inheriting its `text_color` from the parent element (ideal
+/// for interactive hover/active buttons whose icon color transitions with background state).
+#[must_use]
+pub fn render_icon_inherited(icon: AppIcon, size_px: f32) -> Svg {
+    svg().path(icon.path()).size(px(size_px)).flex_shrink_0()
+}
+
 /// Renders a crisp vector SVG icon tinted with `color_rgb` (`0x00RR_GGBB`).
 #[must_use]
 pub fn render_icon(icon: AppIcon, size_px: f32, color_rgb: u32) -> Svg {
@@ -273,6 +284,26 @@ const SVG_ASSETS: &[(&str, &[u8])] = &[
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>"#,
     ),
     (
+        "icons/chevron-down.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>"#,
+    ),
+    (
+        "icons/win-minimize.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"><path d="M3.5 8h9"/></svg>"#,
+    ),
+    (
+        "icons/win-maximize.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="9" height="9" rx="1.6"/></svg>"#,
+    ),
+    (
+        "icons/win-restore.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5.2" width="7.6" height="7.6" rx="1.4"/><path d="M5.4 5.2V4.3A1.3 1.3 0 0 1 6.7 3h5a1.3 1.3 0 0 1 1.3 1.3v5a1.3 1.3 0 0 1-1.3 1.3h-.9"/></svg>"#,
+    ),
+    (
+        "icons/win-close.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M4 4l8 8"/><path d="M12 4l-8 8"/></svg>"#,
+    ),
+    (
         "icons/search.svg",
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/></svg>"#,
     ),
@@ -283,18 +314,6 @@ const SVG_ASSETS: &[(&str, &[u8])] = &[
     (
         "icons/x.svg",
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg>"#,
-    ),
-    (
-        "icons/minus.svg",
-        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>"#,
-    ),
-    (
-        "icons/square.svg",
-        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>"#,
-    ),
-    (
-        "icons/restore.svg",
-        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="12" height="12" rx="2"/><path d="M8 8V6a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-2"/></svg>"#,
     ),
     (
         "icons/folder-plus.svg",
@@ -485,12 +504,14 @@ mod tests {
             AppIcon::ArrowUp,
             AppIcon::Refresh,
             AppIcon::ChevronRight,
+            AppIcon::ChevronDown,
             AppIcon::Search,
             AppIcon::Plus,
             AppIcon::Close,
-            AppIcon::Minimize,
-            AppIcon::Maximize,
-            AppIcon::Restore,
+            AppIcon::WindowMinimize,
+            AppIcon::WindowMaximize,
+            AppIcon::WindowRestore,
+            AppIcon::WindowClose,
             AppIcon::FolderPlus,
             AppIcon::Scissors,
             AppIcon::Copy,

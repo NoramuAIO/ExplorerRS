@@ -1443,12 +1443,15 @@ pub fn render_file_list(
                 .child(render_search_rows(state, props, &selected_set, &cb));
         }
     } else if props.entries.is_empty() && props.is_loading {
+        let is_linux = matches!(props.location, Location::Fs(p) if explorer_fs::is_wsl_unc_path(p));
         let is_network = matches!(
             props.location,
             Location::Shell { parsing_name, .. }
                 if !parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
         );
-        let (badge_icon, badge_color) = if is_network {
+        let (badge_icon, badge_color) = if is_linux {
+            (AppIcon::Linux, palette::LINUX)
+        } else if is_network {
             (AppIcon::Network, palette::NETWORK)
         } else {
             (AppIcon::Folder, palette::FOLDER)

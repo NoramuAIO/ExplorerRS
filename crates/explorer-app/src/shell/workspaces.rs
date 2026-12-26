@@ -229,7 +229,16 @@ impl ExplorerWindow {
             }
         }
 
-        self.extra_panes.clear();
+        let stale_watchers: Vec<_> = self
+            .extra_panes
+            .drain(..)
+            .filter_map(|mut p| p.watcher.take())
+            .collect();
+        if !stale_watchers.is_empty() {
+            cx.background_executor()
+                .spawn(async move { drop(stale_watchers) })
+                .detach();
+        }
         self.active_pane = 0;
         self.file_list.zoom_step = active_zoom;
         self.loaded_location = None;

@@ -12,7 +12,7 @@ use crossbeam_channel::{TryRecvError as CrossbeamTryRecvError, unbounded};
 use explorer_core::{SortColumn, SortDirection, TabId, TabState, ViewMode, sort_entries};
 use explorer_fs::{
     DirChunk, DirWatcher, FileEntry, Location, ReadOptions, ShellEntry, WatchEvent,
-    list_archive_dir, stream_directory, stream_shell_namespace,
+    is_wsl_unc_path, list_archive_dir, stream_directory, stream_shell_namespace,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{AppContext, Context, Subscription, Window, point, px};
@@ -447,7 +447,12 @@ impl ExplorerWindow {
         }
         self.file_list.context_menu = None;
         if pane_idx == 0 {
-            let promoted = self.extra_panes.remove(0);
+            let mut promoted = self.extra_panes.remove(0);
+            if let Some(watcher) = promoted.watcher.take() {
+                cx.background_executor()
+                    .spawn(async move { drop(watcher) })
+                    .detach();
+            }
             let next_loc = promoted.tab.location().clone();
             let next_view = promoted.tab.view_mode;
             let next_sort_col = promoted.tab.sort_column;
@@ -470,7 +475,12 @@ impl ExplorerWindow {
             }
             self.start_pane_directory_load(0, false, window, cx);
         } else {
-            self.extra_panes.remove(pane_idx - 1);
+            let mut removed = self.extra_panes.remove(pane_idx - 1);
+            if let Some(watcher) = removed.watcher.take() {
+                cx.background_executor()
+                    .spawn(async move { drop(watcher) })
+                    .detach();
+            }
             if self.active_pane == pane_idx {
                 self.active_pane = pane_idx.saturating_sub(1);
             } else if self.active_pane > pane_idx {
@@ -577,16 +587,23 @@ impl ExplorerWindow {
                 .set_offset(point(px(0.0), px(0.0)));
         }
 
-        if pane_idx == 0 {
-            self.watcher = None;
+        let old_watcher = if pane_idx == 0 {
             self.load_error = None;
             self.load_error_is_access_denied = false;
             self.pending_refresh = false;
+            self.watcher.take()
         } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
-            p.watcher = None;
             p.load_error = None;
             p.load_error_is_access_denied = false;
             p.pending_refresh = false;
+            p.watcher.take()
+        } else {
+            None
+        };
+        if let Some(watcher) = old_watcher {
+            cx.background_executor()
+                .spawn(async move { drop(watcher) })
+                .detach();
         }
         self.render_caches.clear_failed();
         if !preserve_search && pane_idx == self.active_pane {
@@ -618,8 +635,14 @@ impl ExplorerWindow {
                     p.shell_parsing_names = Arc::new(HashMap::new());
                     p.is_loading = true;
                 }
-                self.services.search_coordinator.notify_visited(&path);
-                self.arm_pane_watcher(pane_idx, pane_id, &path, window, cx);
+                let is_unc = path.to_string_lossy().starts_with(r"\\");
+                let is_wsl = is_wsl_unc_path(&path);
+                if !is_unc {
+                    self.services.search_coordinator.notify_visited(&path);
+                }
+                if !is_wsl {
+                    Self::arm_pane_watcher_async(pane_id, generation, &path, window, cx);
+                }
                 self.spawn_pane_fs_stream(
                     pane_id,
                     path,
@@ -841,63 +864,103 @@ impl ExplorerWindow {
         .detach();
     }
 
-    fn arm_pane_watcher(
-        &mut self,
-        pane_idx: usize,
+    /// Arms a Win32 [`DirWatcher`] completely off the UI thread so slow UNC/network paths never
+    /// stall GPUI rendering while opening the directory handle.
+    fn arm_pane_watcher_async(
         pane_id: u64,
+        generation: u64,
         path: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (watch_tx, watch_rx) = crossbeam_channel::bounded::<WatchEvent>(16);
-        match DirWatcher::start(path.to_path_buf(), Duration::from_millis(120), watch_tx) {
-            Ok(watcher) => {
-                if pane_idx == 0 {
-                    self.watcher = Some(watcher);
-                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
-                    p.watcher = Some(watcher);
+        let path_owned = path.to_path_buf();
+        let bg_start = cx.background_executor().spawn(async move {
+            DirWatcher::start(path_owned, Duration::from_millis(120), watch_tx)
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let watcher = match bg_start.await {
+                Ok(w) => w,
+                Err(err) => {
+                    tracing::debug!(?err, "DirWatcher could not watch path");
+                    return;
                 }
-                cx.spawn_in(window, async move |this, cx| {
-                    loop {
-                        match watch_rx.try_recv() {
-                            Ok(_event) => {
-                                let alive = this
-                                    .update_in(cx, |view, window, cx| {
-                                        let Some(pidx) = view.pane_index_by_id(pane_id) else {
-                                            return;
-                                        };
-                                        if view.pane_file_list(pidx).renaming_index.is_some() {
-                                            if pidx == 0 {
-                                                view.pending_refresh = true;
-                                            } else if let Some(p) =
-                                                view.extra_panes.get_mut(pidx - 1)
-                                            {
-                                                p.pending_refresh = true;
-                                            }
-                                            return;
-                                        }
-                                        view.refresh_pane_background(pidx, window, cx);
-                                    })
-                                    .is_ok();
-                                if !alive {
-                                    break;
+            };
+
+            let attached = this
+                .update(cx, |view, cx| {
+                    let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                        cx.background_executor()
+                            .spawn(async move { drop(watcher) })
+                            .detach();
+                        return false;
+                    };
+                    if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
+                        cx.background_executor()
+                            .spawn(async move { drop(watcher) })
+                            .detach();
+                        return false;
+                    }
+                    let replaced = if pidx == 0 {
+                        view.watcher.replace(watcher)
+                    } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                        p.watcher.replace(watcher)
+                    } else {
+                        cx.background_executor()
+                            .spawn(async move { drop(watcher) })
+                            .detach();
+                        return false;
+                    };
+                    if let Some(old) = replaced {
+                        cx.background_executor()
+                            .spawn(async move { drop(old) })
+                            .detach();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+
+            if !attached {
+                return;
+            }
+
+            loop {
+                match watch_rx.try_recv() {
+                    Ok(_event) => {
+                        let alive = this
+                            .update_in(cx, |view, window, cx| {
+                                let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                                    return;
+                                };
+                                if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
+                                    return;
                                 }
-                            }
-                            Err(CrossbeamTryRecvError::Empty) => {
-                                cx.background_executor()
-                                    .timer(Duration::from_millis(100))
-                                    .await;
-                            }
-                            Err(CrossbeamTryRecvError::Disconnected) => break,
+                                if view.pane_file_list(pidx).renaming_index.is_some() {
+                                    if pidx == 0 {
+                                        view.pending_refresh = true;
+                                    } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                        p.pending_refresh = true;
+                                    }
+                                    return;
+                                }
+                                view.refresh_pane_background(pidx, window, cx);
+                            })
+                            .is_ok();
+                        if !alive {
+                            break;
                         }
                     }
-                })
-                .detach();
+                    Err(CrossbeamTryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                    }
+                    Err(CrossbeamTryRecvError::Disconnected) => break,
+                }
             }
-            Err(err) => {
-                tracing::debug!(?err, "DirWatcher could not watch path");
-            }
-        }
+        })
+        .detach();
     }
 
     #[allow(
@@ -928,16 +991,42 @@ impl ExplorerWindow {
 
         let path_for_err = path.clone();
         let interner_bg = Arc::clone(&interner);
-        cx.background_executor()
-            .spawn(async move {
-                if let Err(err) =
-                    stream_directory(&path, &interner_bg, opts, generation, &scan_gen, &chunk_tx)
-                {
-                    tracing::debug!(?err, "directory stream ended");
-                    let _ = err_tx.send((err.to_string(), err.is_access_denied()));
-                }
-            })
-            .detach();
+        if path.to_string_lossy().starts_with(r"\\") {
+            // Run UNC / WSL (`\\wsl.localhost\...`) enumeration on a dedicated OS thread so
+            // cold-booting a stopped WSL distro or contacting a slow SMB host never starves GPUI's
+            // shared background executor pool.
+            let _ = std::thread::Builder::new()
+                .name(format!("explorer-unc-stream-{pane_id}-{generation}"))
+                .spawn(move || {
+                    if let Err(err) = stream_directory(
+                        &path,
+                        &interner_bg,
+                        opts,
+                        generation,
+                        &scan_gen,
+                        &chunk_tx,
+                    ) {
+                        tracing::debug!(?err, "UNC directory stream ended");
+                        let _ = err_tx.send((err.to_string(), err.is_access_denied()));
+                    }
+                });
+        } else {
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = stream_directory(
+                        &path,
+                        &interner_bg,
+                        opts,
+                        generation,
+                        &scan_gen,
+                        &chunk_tx,
+                    ) {
+                        tracing::debug!(?err, "directory stream ended");
+                        let _ = err_tx.send((err.to_string(), err.is_access_denied()));
+                    }
+                })
+                .detach();
+        }
 
         cx.spawn_in(window, async move |this, cx| {
             let mut staged: Vec<FileEntry> = Vec::new();

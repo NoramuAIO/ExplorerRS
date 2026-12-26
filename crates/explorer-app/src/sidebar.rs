@@ -9,7 +9,7 @@ use std::rc::Rc;
 use compact_str::CompactString;
 use explorer_core::{Locale, TextKey, Workspace, format_bytes, tr};
 use explorer_fs::{
-    DriveInfo, DriveKind, Location, NetworkLocation, QuickAccessKind, WslDistro,
+    DriveInfo, DriveKind, Location, NetworkLocation, QuickAccessKind, WslDistro, is_wsl_unc_path,
     known_quick_access_dirs, list_drives, list_network_locations, list_windows_pinned_folders,
     list_wsl_distros,
 };
@@ -361,27 +361,10 @@ pub fn render_sidebar(
         &on_nav,
         &on_drop_cb,
     );
-    top_sections = render_linux_section(
-        top_sections,
-        &state.wsl_distros,
-        current_location,
-        theme,
-        locale,
-        &on_nav,
-        &on_drop_cb,
-    );
+    top_sections = render_linux_section(top_sections, current_location, theme, locale, &on_nav);
     top_sections = render_network_section(top_sections, current_location, theme, locale, &on_nav);
-    top_sections = render_network_locations_section(
-        top_sections,
-        &state.network_locations,
-        &state.pinned_unc_shares,
-        current_location,
-        theme,
-        locale,
-        &on_nav,
-        &on_unpin_cb,
-        &on_drop_cb,
-    );
+    top_sections =
+        render_network_locations_section(top_sections, current_location, theme, locale, &on_nav);
 
     div()
         .w(px(248.0))
@@ -828,18 +811,17 @@ fn render_drive_card(
 }
 
 fn render_linux_section(
-    mut container: gpui_kit::Div,
-    distros: &[WslDistro],
+    container: gpui_kit::Div,
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
     on_nav: &NavHandler,
-    on_drop: &DropFilesHandler,
 ) -> gpui_kit::Div {
-    let linux_active = *current_location == Location::Linux;
+    let linux_active = *current_location == Location::Linux
+        || matches!(current_location, Location::Fs(path) if is_wsl_unc_path(path));
     let nav_linux = Rc::clone(on_nav);
 
-    container = container.child(sidebar_divider(theme)).child(
+    container.child(sidebar_divider(theme)).child(
         sidebar_nav_item(
             ("sidebar-linux", 0),
             AppIcon::Linux,
@@ -851,36 +833,11 @@ fn render_linux_section(
         .on_click(move |_, window, cx| {
             nav_linux(Location::Linux, window, cx);
         }),
-    );
-
-    for (idx, distro) in distros.iter().enumerate() {
-        let target = Location::Fs(distro.unc_root.clone());
-        let is_active = *current_location == target;
-        let nav_cb = Rc::clone(on_nav);
-        let item = attach_folder_drop_target(
-            sidebar_nav_item(
-                ("linux-distro-item", idx),
-                AppIcon::Terminal,
-                palette::LINUX,
-                distro.name.to_string(),
-                is_active,
-                theme,
-            ),
-            distro.unc_root.clone(),
-            theme,
-            on_drop,
-        )
-        .on_click(move |_, window, cx| {
-            nav_cb(target.clone(), window, cx);
-        });
-        container = container.child(item);
-    }
-
-    container
+    )
 }
 
 fn render_network_section(
-    mut container: gpui_kit::Div,
+    container: gpui_kit::Div,
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
@@ -893,7 +850,7 @@ fn render_network_section(
     let network_root_active = *current_location == network_root_loc;
     let nav_net_root = Rc::clone(on_nav);
 
-    container = container.child(sidebar_divider(theme)).child(
+    container.child(sidebar_divider(theme)).child(
         sidebar_nav_item(
             ("net-root-item", 0),
             AppIcon::Network,
@@ -905,33 +862,20 @@ fn render_network_section(
         .on_click(move |_, window, cx| {
             nav_net_root(network_root_loc.clone(), window, cx);
         }),
-    );
-    container
+    )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Separate Network Locations section renders dedicated tab plus mapped drives and shortcuts"
-)]
 fn render_network_locations_section(
-    mut container: gpui_kit::Div,
-    locations: &[NetworkLocation],
-    pinned_unc_shares: &[PathBuf],
+    container: gpui_kit::Div,
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
     on_nav: &NavHandler,
-    on_unpin: &UnpinHandler,
-    on_drop: &DropFilesHandler,
 ) -> gpui_kit::Div {
-    let pinned_set: HashSet<String> = pinned_unc_shares
-        .iter()
-        .map(|p| normalize_pin_key(p))
-        .collect();
     let net_locs_active = *current_location == Location::NetworkLocations;
     let nav_net_locs = Rc::clone(on_nav);
 
-    container = container.child(sidebar_divider(theme)).child(
+    container.child(sidebar_divider(theme)).child(
         sidebar_nav_item(
             ("sidebar-net-locations-tab", 0),
             AppIcon::Layers,
@@ -943,78 +887,7 @@ fn render_network_locations_section(
         .on_click(move |_, window, cx| {
             nav_net_locs(Location::NetworkLocations, window, cx);
         }),
-    );
-
-    for (idx, loc) in locations.iter().enumerate() {
-        if loc.is_fs_path {
-            let fs_path = PathBuf::from(&loc.target);
-            let is_user_pinned = pinned_set.contains(&normalize_pin_key(&fs_path));
-            let target = Location::Fs(fs_path.clone());
-            let is_active = *current_location == target;
-            let nav_cb = Rc::clone(on_nav);
-
-            let mut item = attach_folder_drop_target(
-                sidebar_nav_item(
-                    ("net-loc-item", idx),
-                    AppIcon::Network,
-                    palette::NETWORK,
-                    loc.name.to_string(),
-                    is_active,
-                    theme,
-                ),
-                fs_path.clone(),
-                theme,
-                on_drop,
-            );
-            if is_user_pinned {
-                let unpin_cb = Rc::clone(on_unpin);
-                item = item.child(
-                    div()
-                        .id(("net-unpin-btn", idx))
-                        .w(px(20.0))
-                        .h(px(20.0))
-                        .rounded(px(4.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(theme.bg_card_hover()))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |_, window, cx| {
-                            cx.stop_propagation();
-                            unpin_cb(fs_path.clone(), window, cx);
-                        })
-                        .child(render_icon(AppIcon::Pin, 12.0, theme.accent)),
-                );
-            }
-            container = container.child(item.on_click(move |_, window, cx| {
-                nav_cb(target.clone(), window, cx);
-            }));
-        } else {
-            let shell_loc = Location::Shell {
-                parsing_name: loc.target.clone(),
-                display_name: loc.name.clone(),
-            };
-            let is_active = *current_location == shell_loc;
-            let nav_cb = Rc::clone(on_nav);
-            container = container.child(
-                sidebar_nav_item(
-                    ("net-loc-item", idx),
-                    AppIcon::Network,
-                    palette::NETWORK,
-                    loc.name.to_string(),
-                    is_active,
-                    theme,
-                )
-                .on_click(move |_, window, cx| {
-                    nav_cb(shell_loc.clone(), window, cx);
-                }),
-            );
-        }
-    }
-    container
+    )
 }
 
 fn attach_folder_drop_target(

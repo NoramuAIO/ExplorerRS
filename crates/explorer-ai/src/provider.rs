@@ -420,7 +420,7 @@ impl AiProvider for OpenAiCompatProvider {
     }
 
     fn is_local(&self) -> bool {
-        false
+        self.config.is_local
     }
 
     fn propose_plan<'a>(
@@ -542,7 +542,7 @@ impl AiProvider for GeminiProvider {
     }
 
     fn is_local(&self) -> bool {
-        false
+        self.config.is_local
     }
 
     fn propose_plan<'a>(
@@ -620,7 +620,7 @@ impl ClaudeProvider {
 
         json!({
             "model": self.config.model,
-            "max_tokens": 16384,
+            "max_tokens": claude_max_tokens_for_model(&self.config.model),
             "system": payload.system_instruction,
             "tools": [{
                 "name": CLAUDE_TOOL_NAME,
@@ -716,7 +716,7 @@ impl AiProvider for ClaudeProvider {
     }
 
     fn is_local(&self) -> bool {
-        false
+        self.config.is_local
     }
 
     fn propose_plan<'a>(
@@ -1051,6 +1051,19 @@ pub fn item_display_name(item: &ScannedItem) -> &str {
         .unwrap_or(item.rel_path.as_str())
 }
 
+fn claude_max_tokens_for_model(model: &str) -> u32 {
+    let lower = model.to_ascii_lowercase();
+    if lower.contains("claude-3-7")
+        || lower.contains("claude-sonnet-4")
+        || lower.contains("claude-opus-4")
+        || lower.contains("claude-haiku-4")
+    {
+        16_384
+    } else {
+        8_192
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1201,5 +1214,35 @@ mod tests {
             ClaudeProvider::parse_response_str(r#"{"content":[{"type":"text","text":"oops"}]}"#),
             Err(AiError::InvalidResponse(_))
         ));
+    }
+
+    #[test]
+    fn provider_is_local_and_claude_max_tokens_match_model_limits() {
+        let local_cfg = ProviderConfig {
+            id: CompactString::new("ollama"),
+            kind: ProviderKind::OpenAiCompat,
+            base_url: "http://localhost:11434/v1".to_owned(),
+            model: "llama3.2".to_owned(),
+            is_local: true,
+        };
+        let local_provider = OpenAiCompatProvider::new(local_cfg, None).expect("ollama provider");
+        assert!(local_provider.is_local());
+
+        let cloud_cfg = ProviderConfig {
+            id: CompactString::new("openai"),
+            kind: ProviderKind::OpenAiCompat,
+            base_url: "https://api.openai.com/v1".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            is_local: false,
+        };
+        let cloud_provider = OpenAiCompatProvider::new(cloud_cfg, Some("sk-test".to_owned()))
+            .expect("openai provider");
+        assert!(!cloud_provider.is_local());
+
+        assert_eq!(claude_max_tokens_for_model("claude-3-5-haiku-latest"), 8192);
+        assert_eq!(
+            claude_max_tokens_for_model("claude-sonnet-4-20250514"),
+            16384
+        );
     }
 }

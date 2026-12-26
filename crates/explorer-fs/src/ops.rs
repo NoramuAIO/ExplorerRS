@@ -19,9 +19,10 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
-    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE,
-    FOFX_SHOWELEVATIONPROMPT, FileOperation, IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST,
-    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, ShellExecuteExW,
+    COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
+    FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation,
+    IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
+    SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{PCWSTR, w};
@@ -616,6 +617,37 @@ pub fn open_shell_target(target: &str, owner_hwnd: Option<isize>) -> Result<(), 
     open_path_default(Path::new(target), owner_hwnd)
 }
 
+/// Unpins `path` from Windows Quick Access using the `"unpinfromhome"` Shell verb.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if `ShellExecuteExW` fails.
+pub fn unpin_from_windows_quick_access(path: &Path) -> Result<(), FsError> {
+    let path_wide = to_shell_wide_path(path)?;
+    let cb_size = shell_execute_info_size()?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: cb_size,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        lpVerb: w!("unpinfromhome"),
+        lpFile: PCWSTR(path_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..SHELLEXECUTEINFOW::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Invoking the Windows Shell unpinfromhome verb via ShellExecuteExW"
+    )]
+    // SAFETY: `info` is stack-allocated with valid `cbSize`; `lpVerb` is a static literal and
+    // `lpFile` points to NUL-terminated `path_wide` alive for the call duration.
+    unsafe { ShellExecuteExW(&raw mut info) }.map_err(|err| FsError::Win32 {
+        api: "ShellExecuteExW",
+        code: win32_code_from_error(&err),
+        path: Some(path.to_path_buf()),
+    })
+}
+
 /// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on
 /// `"shell:RecycleBinFolder"`).
 ///
@@ -746,12 +778,19 @@ fn execute_shell_op(op: &ShellOpKind, owner_hwnd: Option<isize>) -> Result<(), F
 
     let flags = match op {
         ShellOpKind::Recycle { .. } => {
-            FOFX_SHOWELEVATIONPROMPT | FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE | FOF_WANTNUKEWARNING
+            FOFX_SHOWELEVATIONPROMPT
+                | FOF_ALLOWUNDO
+                | FOFX_RECYCLEONDELETE
+                | FOF_WANTNUKEWARNING
+                | FOF_NOCONFIRMATION
+                | FOF_SILENT
         }
-        ShellOpKind::Copy { .. }
-        | ShellOpKind::Move { .. }
-        | ShellOpKind::DeletePermanent { .. }
-        | ShellOpKind::Rename { .. } => FOFX_SHOWELEVATIONPROMPT,
+        ShellOpKind::DeletePermanent { .. } => {
+            FOFX_SHOWELEVATIONPROMPT | FOF_NOCONFIRMATION | FOF_SILENT
+        }
+        ShellOpKind::Copy { .. } | ShellOpKind::Move { .. } | ShellOpKind::Rename { .. } => {
+            FOFX_SHOWELEVATIONPROMPT
+        }
     };
 
     #[expect(

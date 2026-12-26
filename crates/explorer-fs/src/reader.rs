@@ -10,8 +10,8 @@ use std::time::Duration;
 use compact_str::CompactString;
 use crossbeam_channel::{SendTimeoutError, Sender, TrySendError};
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, MAX_PATH, RPC_E_CHANGED_MODE,
-    WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE, MAX_PATH, PROPERTYKEY,
+    RPC_E_CHANGED_MODE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FIND_FIRST_EX_LARGE_FETCH, FindClose, FindExInfoBasic,
@@ -26,16 +26,18 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
 };
+use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER};
 use windows::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_ComputerFolder, FOLDERID_Desktop, FOLDERID_Documents,
     FOLDERID_Downloads, FOLDERID_Music, FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_Videos,
-    IEnumShellItems, IShellItem, IShellLinkW, KF_FLAG_DEFAULT, SHGetKnownFolderItem,
-    SHGetKnownFolderPath, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, ShellLink,
+    IEnumShellItems, IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT,
+    SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetKnownFolderPath,
+    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellLink,
 };
-use windows::core::{GUID, Interface, PCWSTR, PWSTR};
+use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, FsError, NetworkLocation,
@@ -705,6 +707,104 @@ fn probe_drive(letter: u8) -> DriveInfo {
     }
 }
 
+/// Discovers Windows Quick Access pinned folders (`shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}`)
+/// whose `System.Home.IsPinned` shell property is `true`.
+///
+/// Only existing filesystem folder paths are returned, deduplicated case-insensitively.
+#[must_use]
+pub fn list_windows_pinned_folders() -> Vec<PathBuf> {
+    // `System.Home.IsPinned` (`{446D16B1-8DAD-4870-A748-402EA43D788C}`, PID 2).
+    const PKEY_HOME_IS_PINNED: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0x446D_16B1_8DAD_4870_A748_402E_A43D_788C),
+        pid: 2,
+    };
+
+    let Some(_com) = ComApartmentGuard::init_sta() else {
+        return Vec::new();
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Opening Windows Quick Access virtual shell folder to enumerate pinned folders"
+    )]
+    // SAFETY: STA COM is active and the parsing name is a static NUL-terminated UTF-16 literal.
+    let qa_item: IShellItem = match unsafe {
+        SHCreateItemFromParsingName(w!("shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}"), None)
+    } {
+        Ok(item) => item,
+        Err(_) => return Vec::new(),
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Enumerating child shell items inside Windows Quick Access via BHID_EnumItems"
+    )]
+    // SAFETY: `qa_item` is a valid `IShellItem` COM pointer and `BHID_EnumItems` is a valid BHID.
+    let enum_items: IEnumShellItems = match unsafe { qa_item.BindToHandler(None, &BHID_EnumItems) }
+    {
+        Ok(e) => e,
+        Err(_) => return Vec::new(),
+    };
+
+    let required_attrs = SFGAO_FOLDER | SFGAO_FILESYSTEM;
+    let mut results = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+
+    loop {
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0_u32;
+        #[expect(
+            unsafe_code,
+            reason = "Fetching next child IShellItem from Quick Access IEnumShellItems"
+        )]
+        // SAFETY: `batch` has length 1 and `fetched` is a valid stack output pointer.
+        let hr = unsafe { enum_items.Next(&mut batch, Some(&raw mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = batch[0].take() else {
+            break;
+        };
+
+        #[expect(
+            unsafe_code,
+            reason = "Checking SFGAO_FOLDER | SFGAO_FILESYSTEM attributes on Quick Access item"
+        )]
+        // SAFETY: `item` is a valid `IShellItem` COM interface pointer.
+        let Ok(attrs) = (unsafe { item.GetAttributes(required_attrs) }) else {
+            continue;
+        };
+        if (attrs & required_attrs) != required_attrs {
+            continue;
+        }
+
+        let Ok(item2): windows::core::Result<IShellItem2> = item.cast() else {
+            continue;
+        };
+        #[expect(
+            unsafe_code,
+            reason = "Reading System.Home.IsPinned boolean property from IShellItem2"
+        )]
+        // SAFETY: `item2` is a valid `IShellItem2` and `PKEY_HOME_IS_PINNED` is a static key.
+        let is_pinned =
+            unsafe { item2.GetBool(&PKEY_HOME_IS_PINNED) }.is_ok_and(windows::core::BOOL::as_bool);
+        if !is_pinned {
+            continue;
+        }
+
+        let Some(fs_path) = shell_item_display_name(&item, SIGDN_FILESYSPATH)
+            .or_else(|| shell_item_display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING))
+        else {
+            continue;
+        };
+        if seen.insert(fs_path.to_ascii_lowercase()) {
+            results.push(PathBuf::from(fs_path));
+        }
+    }
+
+    results
+}
+
 /// Discovers Windows "Network locations" (mapped network drives, Windows Explorer Network
 /// Shortcuts in `NetHood`, and shell network/media locations under "This PC").
 #[must_use]
@@ -1069,5 +1169,13 @@ mod tests {
                 .any(|loc| loc.target.eq_ignore_ascii_case(r"C:\")),
             "local C:\\ drive must not appear as a network location: {locations:?}"
         );
+    }
+
+    #[test]
+    fn list_windows_pinned_folders_enumerates_without_error_and_returns_non_empty_paths() {
+        let pinned = super::list_windows_pinned_folders();
+        for path in &pinned {
+            assert!(!path.as_os_str().is_empty());
+        }
     }
 }

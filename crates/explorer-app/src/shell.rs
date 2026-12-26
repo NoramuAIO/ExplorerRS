@@ -26,7 +26,7 @@ use explorer_fs::{
     DirChunk, DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry,
     IconCache, Location, OleDragDropBridge, ReadOptions, ShellOpKind, ShellOpWorker,
     ThumbnailCache, WatchEvent, list_zip_dir, open_path_default, open_properties_dialog,
-    open_shell_target, stream_directory,
+    open_shell_target, stream_directory, unpin_from_windows_quick_access,
 };
 use explorer_search::{SearchBackend, SearchCoordinator, SearchHit};
 use gpui_kit::base::StyledExt;
@@ -35,7 +35,7 @@ use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AppContext, Bounds, Context, Entity, FocusHandle,
     InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
     StatefulInteractiveElement, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, div, px, relative, rgb, size,
+    WindowBackgroundAppearance, WindowBounds, div, point, px, relative, rgb, rgba, size,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use uuid::Uuid;
@@ -53,7 +53,7 @@ use crate::file_list::{
     NewFolder, OpenProperties, OpenSelected, PasteClipboard, RenameSelected, SelectAll,
     ShellMenuRequestPayload, UndoAction, UndoFileOp, filename_stem_selection_range,
     find_vscode_executable, open_in_terminal, open_in_vscode, render_context_menu_overlay,
-    render_file_list, spawn_shell_menu_helper, validate_windows_filename,
+    render_file_list, run_shell_menu_helper, validate_windows_filename,
 };
 use crate::icons::{
     AppIcon, palette, quick_access_icon_and_color, render_icon, render_tinted_badge,
@@ -65,7 +65,7 @@ use crate::settings_modal::{
     load_provider_profiles, read_provider_api_key, render_settings_modal,
     save_provider_profiles_atomic,
 };
-use crate::sidebar::{SidebarState, quick_access_label, render_sidebar};
+use crate::sidebar::{SidebarState, normalize_pin_key, quick_access_label, render_sidebar};
 use crate::status_bar::render_status_bar;
 use crate::theme::FluentTheme;
 use crate::titlebar::{
@@ -261,6 +261,11 @@ enum OleDropEvent {
     Drop(Vec<PathBuf>, DropEffect),
 }
 
+struct PendingDeleteConfirmation {
+    paths: Vec<PathBuf>,
+    permanent: bool,
+}
+
 struct WindowDropSink {
     tx: Sender<OleDropEvent>,
 }
@@ -294,12 +299,14 @@ pub struct ExplorerWindow {
     registry: WindowRegistry,
     services: SharedServices,
     entries: Arc<Vec<FileEntry>>,
+    loaded_location: Option<Location>,
     interner: Arc<ExtInterner>,
     watcher: Option<DirWatcher>,
     scan_gen: Arc<AtomicU64>,
     is_loading: bool,
     load_error: Option<String>,
     pending_refresh: bool,
+    pending_delete: Option<PendingDeleteConfirmation>,
     sidebar: SidebarState,
     pub(crate) file_list: FileListState,
     pub(crate) preview: PreviewState,
@@ -358,13 +365,14 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (locale, theme_pref, pinned_unc_shares, journal_retention) = {
+        let (locale, theme_pref, pinned_folders, pinned_unc_shares, journal_retention) = {
             let state = app_state.borrow();
             let settings = state.settings();
             let locale = settings.locale.unwrap_or_else(detect_system_locale);
             (
                 locale,
                 settings.theme,
+                settings.pinned_folders.clone(),
                 settings.pinned_unc_shares.clone(),
                 settings.journal_retention,
             )
@@ -526,13 +534,15 @@ impl ExplorerWindow {
             registry,
             services,
             entries: Arc::new(Vec::new()),
+            loaded_location: None,
             interner,
             watcher: None,
             scan_gen: Arc::new(AtomicU64::new(0)),
             is_loading: false,
             load_error: None,
             pending_refresh: false,
-            sidebar: SidebarState::load(pinned_unc_shares),
+            pending_delete: None,
+            sidebar: SidebarState::load(pinned_folders, pinned_unc_shares),
             file_list,
             preview: PreviewState::new(),
             ai_drawer: AiDrawerState::default(),
@@ -980,6 +990,10 @@ impl ExplorerWindow {
         self.start_directory_load_inner(false, window, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Directory load handles in-place refresh scroll preservation, FS streaming, and ZIP listing"
+    )]
     fn start_directory_load_inner(
         &mut self,
         preserve_search: bool,
@@ -1008,6 +1022,8 @@ impl ExplorerWindow {
         };
 
         self.scan_gen.store(generation, Ordering::Release);
+        let is_same_location = self.loaded_location.as_ref() == Some(&location);
+        self.loaded_location = Some(location.clone());
         if !preserve_search {
             self.clear_search_state();
             self.search_input.update(cx, |input, cx| {
@@ -1018,7 +1034,15 @@ impl ExplorerWindow {
             self.file_list.rename_error = None;
             self.file_list.context_menu = None;
         }
-        self.entries = Arc::new(Vec::new());
+        if !is_same_location {
+            self.entries = Arc::new(Vec::new());
+            self.file_list
+                .scroll_handle
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(point(px(0.0), px(0.0)));
+        }
         self.watcher = None;
         self.load_error = None;
         self.pending_refresh = false;
@@ -1043,6 +1067,7 @@ impl ExplorerWindow {
                     sort_col,
                     sort_dir,
                     include_hidden,
+                    is_same_location,
                     window,
                     cx,
                 );
@@ -1123,7 +1148,7 @@ impl ExplorerWindow {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn spawn_fs_stream(
         &self,
         path: std::path::PathBuf,
@@ -1131,6 +1156,7 @@ impl ExplorerWindow {
         sort_col: SortColumn,
         sort_dir: SortDirection,
         include_hidden: bool,
+        preserve_existing: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1186,7 +1212,7 @@ impl ExplorerWindow {
                         let mut final_vec = std::mem::take(&mut staged);
                         sort_entries(&mut final_vec, sort_col, sort_dir, true, &interner);
                         Some(Arc::new(final_vec))
-                    } else if !published_initial && !staged.is_empty() {
+                    } else if !preserve_existing && !published_initial && !staged.is_empty() {
                         published_initial = true;
                         Some(Arc::new(staged.clone()))
                     } else {
@@ -1403,6 +1429,10 @@ impl ExplorerWindow {
     }
 
     fn on_open_selected(&mut self, _: &OpenSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_delete.is_some() {
+            self.execute_confirmed_delete(window, cx);
+            return;
+        }
         if self.file_list.renaming_index.is_some() {
             return;
         }
@@ -1424,6 +1454,12 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.pending_delete.is_some() {
+            self.pending_delete = None;
+            window.focus(&self.file_list.focus_handle, cx);
+            cx.notify();
+            return;
+        }
         if self.address_editing {
             self.address_editing = false;
             window.focus(&self.file_list.focus_handle, cx);
@@ -1969,14 +2005,30 @@ impl ExplorerWindow {
         if paths.is_empty() {
             return;
         }
+        self.file_list.context_menu = None;
+        self.pending_delete = Some(PendingDeleteConfirmation { paths, permanent });
+        window.focus(&self.file_list.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn execute_confirmed_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.pending_delete.take() else {
+            return;
+        };
+        cx.notify();
+
         let Some(worker) = self.services.shell_op_worker.clone() else {
             return;
         };
         let hwnd = window_hwnd(window);
-        let op = if permanent {
-            ShellOpKind::DeletePermanent { paths }
+        let op = if pending.permanent {
+            ShellOpKind::DeletePermanent {
+                paths: pending.paths,
+            }
         } else {
-            ShellOpKind::Recycle { paths }
+            ShellOpKind::Recycle {
+                paths: pending.paths,
+            }
         };
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
@@ -1992,6 +2044,286 @@ impl ExplorerWindow {
             });
         })
         .detach();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Fluent 2 Delete Confirmation modal builds header, item summary pill, and action buttons"
+    )]
+    fn render_delete_confirm_overlay(&self, entity: &Entity<Self>) -> Option<AnyElement> {
+        let pending = self.pending_delete.as_ref()?;
+        let theme = self.theme;
+        let locale = self.locale;
+        let count = pending.paths.len();
+        let (title_key, msg_key, confirm_key, accent_color) = if pending.permanent {
+            (
+                TextKey::DeleteConfirmTitlePermanent,
+                TextKey::DeleteConfirmMessagePermanent,
+                TextKey::DeleteConfirmButtonPermanent,
+                theme.danger,
+            )
+        } else {
+            (
+                TextKey::DeleteConfirmTitleRecycle,
+                TextKey::DeleteConfirmMessageRecycle,
+                TextKey::DeleteConfirmButtonRecycle,
+                palette::RECYCLE,
+            )
+        };
+
+        let first_name = pending
+            .paths
+            .first()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| {
+                pending
+                    .paths
+                    .first()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let summary_text = if count == 1 {
+            first_name
+        } else {
+            format!(
+                "{first_name} (+{} {})",
+                count - 1,
+                tr(locale, TextKey::StatusItems)
+            )
+        };
+
+        let e_backdrop = entity.clone();
+        let e_cancel = entity.clone();
+        let e_confirm = entity.clone();
+
+        let confirm_bg = if pending.permanent {
+            theme.danger
+        } else {
+            theme.accent
+        };
+        let confirm_text_color = if pending.permanent || !theme.dwm_dark {
+            0x00FF_FFFF
+        } else {
+            0x000F_172A
+        };
+
+        Some(
+            div()
+                .id("delete-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(rgba(0x0000_0088))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(move |_, _, cx| {
+                    e_backdrop.update(cx, |this, cx| {
+                        this.pending_delete = None;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .id("delete-confirm-dialog")
+                        .w(px(420.0))
+                        .p(px(20.0))
+                        .rounded(px(12.0))
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(theme.border))
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.0))
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(render_tinted_badge(
+                                    AppIcon::Trash,
+                                    36.0,
+                                    18.0,
+                                    accent_color,
+                                    theme.dwm_dark,
+                                ))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(rgb(theme.text_primary))
+                                        .child(tr(locale, title_key)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.text_secondary))
+                                .child(tr(locale, msg_key)),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.0))
+                                .py(px(8.0))
+                                .rounded(px(7.0))
+                                .bg(theme.bg_input())
+                                .border_1()
+                                .border_color(rgb(theme.border_subtle))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(theme.text_primary))
+                                .truncate()
+                                .child(summary_text),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .pt(px(4.0))
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .id("delete-confirm-cancel")
+                                        .px(px(14.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.bg_card())
+                                        .border_1()
+                                        .border_color(rgb(theme.border))
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(rgb(theme.text_primary))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(theme.bg_card_hover()))
+                                        .on_click(move |_, _, cx| {
+                                            e_cancel.update(cx, |this, cx| {
+                                                this.pending_delete = None;
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(tr(locale, TextKey::AiCancel)),
+                                )
+                                .child(
+                                    div()
+                                        .id("delete-confirm-accept")
+                                        .px(px(14.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(rgb(confirm_bg))
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(rgb(confirm_text_color))
+                                        .cursor_pointer()
+                                        .on_click(move |_, window, cx| {
+                                            e_confirm.update(cx, |this, cx| {
+                                                this.execute_confirmed_delete(window, cx);
+                                            });
+                                        })
+                                        .child(tr(locale, confirm_key)),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn context_menu_pin_target(&self, menu: &ContextMenuState) -> Option<(PathBuf, bool)> {
+        let folder_path = match menu.target_index {
+            Some(idx) if self.search_active => {
+                let hit = self.search_results.hits().get(idx)?;
+                if !hit.flags.is_dir() {
+                    return None;
+                }
+                hit.path.clone()
+            }
+            Some(idx) => {
+                let entry = self.entries.get(idx)?;
+                if !entry.flags.is_dir() {
+                    return None;
+                }
+                let Location::Fs(dir) = self.active_location()? else {
+                    return None;
+                };
+                dir.join(entry.name.as_str())
+            }
+            None => {
+                let Location::Fs(dir) = self.active_location()? else {
+                    return None;
+                };
+                dir
+            }
+        };
+
+        if self.sidebar.is_standard_quick_access(&folder_path) {
+            return None;
+        }
+        let is_pinned = self.sidebar.is_pinned_folder(&folder_path);
+        Some((folder_path, is_pinned))
+    }
+
+    fn toggle_pin_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let key = normalize_pin_key(&path);
+        let is_unc = path.to_string_lossy().starts_with(r"\\");
+        let already_pinned = self.sidebar.is_pinned_folder(&path);
+
+        let (next_pinned_folders, next_pinned_unc, settings_snapshot) = {
+            let mut state = self.app_state.borrow_mut();
+            let settings = state.settings_mut();
+            let removed_local = {
+                let before = settings.pinned_folders.len();
+                settings
+                    .pinned_folders
+                    .retain(|p| normalize_pin_key(p) != key);
+                settings.pinned_folders.len() != before
+            };
+            let removed_unc = {
+                let before = settings.pinned_unc_shares.len();
+                settings
+                    .pinned_unc_shares
+                    .retain(|p| normalize_pin_key(p) != key);
+                settings.pinned_unc_shares.len() != before
+            };
+
+            if already_pinned {
+                if !removed_local
+                    && !removed_unc
+                    && let Err(err) = unpin_from_windows_quick_access(&path)
+                {
+                    tracing::debug!(
+                        ?err,
+                        path = %path.display(),
+                        "failed to unpin folder from Windows Quick Access"
+                    );
+                }
+            } else if is_unc {
+                settings.pinned_unc_shares.push(path);
+            } else {
+                settings.pinned_folders.push(path);
+            }
+
+            (
+                settings.pinned_folders.clone(),
+                settings.pinned_unc_shares.clone(),
+                settings.clone(),
+            )
+        };
+
+        if let Some(settings_path) = default_settings_path()
+            && let Err(err) = save_settings_atomic(&settings_path, &settings_snapshot)
+        {
+            tracing::warn!(?err, "failed to persist pinned folders to settings.toml");
+        }
+
+        self.sidebar
+            .set_pinned(next_pinned_folders, next_pinned_unc);
+        cx.notify();
     }
 
     fn open_properties_selected(&self, window: &Window) {
@@ -2027,7 +2359,7 @@ impl ExplorerWindow {
         }
 
         if shift_held {
-            self.invoke_windows_shell_menu(pos, window);
+            self.invoke_windows_shell_menu(pos, window, cx);
             return;
         }
 
@@ -2038,7 +2370,12 @@ impl ExplorerWindow {
         cx.notify();
     }
 
-    fn invoke_windows_shell_menu(&self, pos: Point<Pixels>, window: &Window) {
+    fn invoke_windows_shell_menu(
+        &self,
+        pos: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
@@ -2062,12 +2399,24 @@ impl ExplorerWindow {
         if !converted {
             return;
         }
-        spawn_shell_menu_helper(ShellMenuRequestPayload {
+        let payload = ShellMenuRequestPayload {
             owner_hwnd: hwnd,
             screen_x: pt.x,
             screen_y: pt.y,
             paths,
-        });
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .spawn(async move { run_shell_menu_helper(&payload) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                // Refresh Quick Access / pinned folders in case the user pinned a folder via the
+                // classic Windows Shell Menu.
+                view.sidebar.refresh();
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn handle_context_menu_action(
@@ -2109,13 +2458,20 @@ impl ExplorerWindow {
                     open_in_vscode(&target);
                 }
             }
+            ContextMenuAction::PinToggle => {
+                if let Some(m) = menu.as_ref()
+                    && let Some((folder_path, _)) = self.context_menu_pin_target(m)
+                {
+                    self.toggle_pin_folder(folder_path, cx);
+                }
+            }
             ContextMenuAction::AiOrganize => {
                 self.toggle_drawer(RightDrawer::AiOrganizer, cx);
             }
             ContextMenuAction::Properties => self.open_properties_selected(window),
             ContextMenuAction::WindowsShellMenu => {
                 if let Some(m) = menu {
-                    self.invoke_windows_shell_menu(m.position, window);
+                    self.invoke_windows_shell_menu(m.position, window, cx);
                 }
             }
         }
@@ -2279,6 +2635,7 @@ impl Render for ExplorerWindow {
         );
 
         let e_sidebar = entity.clone();
+        let e_sidebar_unpin = entity.clone();
         let sidebar = render_sidebar(
             &self.sidebar,
             &location,
@@ -2286,6 +2643,9 @@ impl Render for ExplorerWindow {
             self.locale,
             move |dest, window, cx| {
                 e_sidebar.update(cx, |this, cx| this.navigate_active_tab(dest, window, cx));
+            },
+            move |path, _, cx| {
+                e_sidebar_unpin.update(cx, |this, cx| this.toggle_pin_folder(path, cx));
             },
         );
 
@@ -2377,7 +2737,12 @@ impl Render for ExplorerWindow {
             root = root.child(settings_overlay);
         }
 
+        if let Some(delete_overlay) = self.render_delete_confirm_overlay(&entity) {
+            root = root.child(delete_overlay);
+        }
+
         if let Some(menu) = &self.file_list.context_menu {
+            let pin_state = self.context_menu_pin_target(menu).map(|(_, pinned)| pinned);
             let e_act = entity.clone();
             let e_dismiss = entity;
             root = root.child(render_context_menu_overlay(
@@ -2386,6 +2751,7 @@ impl Render for ExplorerWindow {
                 has_clipboard,
                 self.has_vscode,
                 self.search_active,
+                pin_state,
                 self.theme,
                 self.locale,
                 move |action, window, cx| {
@@ -2437,7 +2803,11 @@ impl ExplorerWindow {
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::fn_params_excessive_bools,
+        clippy::too_many_lines
+    )]
     fn build_toolbar(
         &self,
         entity: &Entity<Self>,
@@ -2456,6 +2826,7 @@ impl ExplorerWindow {
         let e_ref = entity.clone();
         let e_nav = entity.clone();
         let e_edit = entity.clone();
+        let e_pin_loc = entity.clone();
         let e_scope = entity.clone();
         let e_new_folder = entity.clone();
         let e_cut = entity.clone();
@@ -2467,6 +2838,16 @@ impl ExplorerWindow {
         let e_view = entity.clone();
         let e_drawer = entity.clone();
         let e_settings = entity.clone();
+        let (can_pin_location, location_is_pinned) = match location {
+            Location::Fs(path) if !self.sidebar.is_standard_quick_access(path) => {
+                (true, self.sidebar.is_pinned_folder(path))
+            }
+            _ => (false, false),
+        };
+        let pin_loc_path = match location {
+            Location::Fs(path) => Some(path.clone()),
+            Location::ThisPc | Location::ZipArchive { .. } => None,
+        };
         render_toolbar(
             &ToolbarProps {
                 theme: self.theme,
@@ -2479,6 +2860,8 @@ impl ExplorerWindow {
                 address_input: &self.address_input,
                 search_input: &self.search_input,
                 search_scope: self.search_scope,
+                can_pin_location,
+                location_is_pinned,
                 has_selection,
                 has_clipboard,
                 view_mode,
@@ -2502,6 +2885,11 @@ impl ExplorerWindow {
                 }),
                 begin_address_edit: Box::new(move |window, cx| {
                     e_edit.update(cx, |this, cx| this.begin_address_edit(window, cx));
+                }),
+                toggle_pin_location: Box::new(move |_, cx| {
+                    if let Some(path) = pin_loc_path.clone() {
+                        e_pin_loc.update(cx, |this, cx| this.toggle_pin_folder(path, cx));
+                    }
                 }),
                 toggle_search_scope: Box::new(move |window, cx| {
                     e_scope.update(cx, |this, cx| this.toggle_search_scope(window, cx));
@@ -2753,6 +3141,68 @@ impl ExplorerWindow {
                     ),
             );
         }
+        for (idx, path) in self.sidebar.pinned_folders.iter().enumerate() {
+            let target = Location::Fs(path.clone());
+            let label = path.file_name().map_or_else(
+                || path.to_string_lossy().into_owned(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            let path_caption = path.to_string_lossy().into_owned();
+            let e_nav = entity.clone();
+
+            qa_grid = qa_grid.child(
+                div()
+                    .id(("this-pc-pin-card", idx))
+                    .w(px(214.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_card())
+                    .border_1()
+                    .border_color(rgb(theme.border_subtle))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.0))
+                    .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
+                    .on_click(move |_, window, cx| {
+                        e_nav.update(cx, |this, cx| {
+                            this.navigate_active_tab(target.clone(), window, cx);
+                        });
+                    })
+                    .child(render_tinted_badge(
+                        AppIcon::Folder,
+                        38.0,
+                        19.0,
+                        palette::FOLDER,
+                        theme.dwm_dark,
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(rgb(theme.text_primary))
+                                    .truncate()
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(theme.text_muted))
+                                    .truncate()
+                                    .child(path_caption),
+                            ),
+                    )
+                    .child(render_icon(AppIcon::Pin, 13.0, theme.accent)),
+            );
+        }
 
         // Section 2: Devices & Drives Cards
         let mut drives_grid = div().flex().flex_row().flex_wrap().gap(px(14.0));
@@ -2908,7 +3358,7 @@ impl ExplorerWindow {
             .gap(px(24.0))
             .overflow_y_scroll();
 
-        if !self.sidebar.quick_access.is_empty() {
+        if !self.sidebar.quick_access.is_empty() || !self.sidebar.pinned_folders.is_empty() {
             page = page.child(
                 div()
                     .flex()
@@ -3101,6 +3551,11 @@ impl ExplorerWindow {
             SearchScope::PinnedFolders => {
                 let mut roots = Vec::new();
                 for (_, path) in &self.sidebar.quick_access {
+                    if !roots.contains(path) {
+                        roots.push(path.clone());
+                    }
+                }
+                for path in &self.sidebar.pinned_folders {
                     if !roots.contains(path) {
                         roots.push(path.clone());
                     }

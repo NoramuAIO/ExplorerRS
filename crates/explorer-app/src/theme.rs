@@ -105,6 +105,7 @@ impl FluentTheme {
     /// native inputs (address bar, search box, inline rename, settings) and scrollbars use
     /// matching foreground, placeholder, caret, and selection colors.
     pub fn sync_gpui_theme(self, cx: &mut gpui_kit::App) {
+        crate::win32_chrome::apply_process_dark_mode(self.dwm_dark);
         let mode = if self.dwm_dark {
             gpui_kit::component::ThemeMode::Dark
         } else {

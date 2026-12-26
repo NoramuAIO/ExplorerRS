@@ -225,6 +225,8 @@ pub struct ToolbarProps<'a> {
     pub address_input: &'a Entity<InputState>,
     pub search_input: &'a Entity<InputState>,
     pub search_scope: SearchScope,
+    pub can_pin_location: bool,
+    pub location_is_pinned: bool,
     pub has_selection: bool,
     pub has_clipboard: bool,
     pub view_mode: ViewMode,
@@ -239,6 +241,7 @@ pub struct ToolbarCallbacks {
     pub refresh: ActionCallback,
     pub navigate: NavigateCallback,
     pub begin_address_edit: ActionCallback,
+    pub toggle_pin_location: ActionCallback,
     pub toggle_search_scope: ActionCallback,
     pub new_folder: ActionCallback,
     pub cut: ActionCallback,
@@ -266,6 +269,7 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
             cb.refresh,
             cb.navigate,
             cb.begin_address_edit,
+            cb.toggle_pin_location,
             cb.toggle_search_scope,
         ))
         .child(render_command_row(
@@ -296,6 +300,7 @@ fn render_nav_row(
     refresh: ActionCallback,
     navigate: NavigateCallback,
     begin_address_edit: ActionCallback,
+    toggle_pin_location: ActionCallback,
     toggle_search_scope: ActionCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
@@ -308,6 +313,7 @@ fn render_nav_row(
     };
     let on_navigate = std::rc::Rc::new(navigate);
     let on_begin_edit = std::rc::Rc::new(begin_address_edit);
+    let on_toggle_pin = std::rc::Rc::new(toggle_pin_location);
     let on_toggle_scope = std::rc::Rc::new(toggle_search_scope);
 
     let (loc_icon, loc_color) = location_icon_and_color(props.location);
@@ -361,9 +367,12 @@ fn render_nav_row(
             segments,
             loc_icon,
             loc_color,
+            props.can_pin_location,
+            props.location_is_pinned,
             theme,
             &on_navigate,
             on_begin_edit,
+            on_toggle_pin,
         ))
         .child(render_search_scope_pill(
             props.search_scope,
@@ -466,7 +475,8 @@ fn render_search_scope_pill(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Address bar renders location icon, editable input, or clickable breadcrumbs"
+    clippy::too_many_lines,
+    reason = "Address bar renders location icon, editable input, breadcrumbs, and pin button"
 )]
 fn render_address_box(
     address_editing: bool,
@@ -474,9 +484,12 @@ fn render_address_box(
     segments: Vec<BreadcrumbSegment>,
     loc_icon: AppIcon,
     loc_color: u32,
+    can_pin_location: bool,
+    location_is_pinned: bool,
     theme: FluentTheme,
     on_navigate: &std::rc::Rc<NavigateCallback>,
     on_begin_edit: std::rc::Rc<ActionCallback>,
+    on_toggle_pin: std::rc::Rc<ActionCallback>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let address_box = div()
         .id("address-bar-container")
@@ -561,6 +574,30 @@ fn render_address_box(
                 seg_pill = seg_pill.font_medium();
             }
             row = row.child(seg_pill);
+        }
+        if can_pin_location {
+            let pin_color = if location_is_pinned {
+                theme.accent
+            } else {
+                theme.text_muted
+            };
+            row = row.child(div().flex_1()).child(
+                div()
+                    .id("address-pin-btn")
+                    .w(px(24.0))
+                    .h(px(24.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_card_hover()))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        on_toggle_pin(window, cx);
+                    })
+                    .child(render_icon(AppIcon::Pin, 13.0, pin_color)),
+            );
         }
         row
     }

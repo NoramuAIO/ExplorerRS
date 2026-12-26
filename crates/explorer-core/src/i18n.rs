@@ -185,6 +185,28 @@ define_text_keys! {
     Rename => ("Yeniden Adlandır", "Rename"),
     /// Delete selected items action.
     Delete => ("Sil", "Delete"),
+    /// Confirmation modal heading when moving items to the Recycle Bin.
+    DeleteConfirmTitleRecycle => ("Geri Dönüşüm Kutusu'na Taşı", "Move to Recycle Bin"),
+    /// Confirmation modal heading when permanently deleting items.
+    DeleteConfirmTitlePermanent => ("Kalıcı Olarak Sil", "Permanently Delete"),
+    /// Confirmation modal body message when moving items to the Recycle Bin.
+    DeleteConfirmMessageRecycle => (
+        "Seçili öğeleri Geri Dönüşüm Kutusu'na taşımak istiyor musunuz?",
+        "Move the selected items to the Recycle Bin?"
+    ),
+    /// Confirmation modal body message when permanently deleting items.
+    DeleteConfirmMessagePermanent => (
+        "Seçili öğeleri kalıcı olarak silmek istiyor musunuz? Bu işlem geri alınamaz.",
+        "Permanently delete the selected items? This action cannot be undone."
+    ),
+    /// Primary confirmation button for sending items to the Recycle Bin.
+    DeleteConfirmButtonRecycle => ("Geri Dönüşüm'e Taşı", "Move to Recycle Bin"),
+    /// Primary confirmation button for permanent deletion.
+    DeleteConfirmButtonPermanent => ("Kalıcı Olarak Sil", "Delete Permanently"),
+    /// Context menu action to pin a folder to Quick Access.
+    PinToQuickAccess => ("Hızlı Erişime Sabitle", "Pin to Quick Access"),
+    /// Context menu action to unpin a folder from Quick Access.
+    UnpinFromQuickAccess => ("Hızlı Erişimden Kaldır", "Unpin from Quick Access"),
     /// Open native Windows Properties dialog action.
     Properties => ("Özellikler", "Properties"),
     /// Launch Windows Terminal / PowerShell in the target directory.

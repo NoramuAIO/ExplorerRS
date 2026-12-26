@@ -225,21 +225,17 @@ pub fn run_shell_menu_command(
     Ok(())
 }
 
-/// Spawns `explorer-shell-helper.exe` in a background thread so the GPUI UI thread stays 120 FPS.
-pub fn spawn_shell_menu_helper(payload: ShellMenuRequestPayload) {
+/// Executes `explorer-shell-helper.exe` synchronously (intended for background executors)
+/// returning when the classic Windows Shell context menu finishes.
+pub fn run_shell_menu_helper(payload: &ShellMenuRequestPayload) {
     if payload.paths.is_empty() {
         return;
     }
     let helper_exe = resolve_shell_helper_path();
-    std::thread::Builder::new()
-        .name("explorer-shell-menu-helper".to_owned())
-        .spawn(move || {
-            let mut cmd = Command::new(&helper_exe);
-            if let Err(err) = run_shell_menu_command(&mut cmd, &payload) {
-                tracing::warn!(%err, helper = %helper_exe.display(), "shell context menu helper failed");
-            }
-        })
-        .ok();
+    let mut cmd = Command::new(&helper_exe);
+    if let Err(err) = run_shell_menu_command(&mut cmd, payload) {
+        tracing::warn!(%err, helper = %helper_exe.display(), "shell context menu helper failed");
+    }
 }
 
 fn resolve_shell_helper_path() -> PathBuf {
@@ -409,6 +405,7 @@ pub enum ContextMenuAction {
     Delete,
     OpenInTerminal,
     OpenInVsCode,
+    PinToggle,
     AiOrganize,
     Properties,
     WindowsShellMenu,
@@ -1683,6 +1680,7 @@ pub fn render_context_menu_overlay(
     has_clipboard: bool,
     has_vscode: bool,
     search_active: bool,
+    pin_state: Option<bool>,
     theme: FluentTheme,
     locale: Locale,
     on_action: impl Fn(ContextMenuAction, &mut Window, &mut App) + 'static,
@@ -1845,6 +1843,23 @@ pub fn render_context_menu_overlay(
             palette::THIS_PC,
             TextKey::OpenInVsCode,
             ContextMenuAction::OpenInVsCode,
+            true,
+            false,
+        ));
+    }
+
+    if let Some(is_pinned) = pin_state {
+        let (key, color) = if is_pinned {
+            (TextKey::UnpinFromQuickAccess, theme.accent)
+        } else {
+            (TextKey::PinToQuickAccess, palette::FOLDER)
+        };
+        panel = panel.child(item(
+            "ctx-pin-toggle",
+            AppIcon::Pin,
+            color,
+            key,
+            ContextMenuAction::PinToggle,
             true,
             false,
         ));

@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_INFORMATION,
     QueryWorkingSet,
@@ -19,7 +20,33 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::GetCurrentProcess;
-use windows::core::{BOOL, w};
+use windows::core::{BOOL, PCSTR, w};
+
+/// Configures Windows 10/11 process-wide dark-mode preference in `uxtheme.dll` (`SetPreferredAppMode`
+/// ordinal 135 + `FlushMenuThemes` ordinal 136) so Win32 menus and Shell dialogs match the app theme.
+pub fn apply_process_dark_mode(dark_mode: bool) {
+    type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemesFn = unsafe extern "system" fn();
+
+    // SAFETY: `uxtheme.dll` is a standard Windows system DLL; calling `LoadLibraryW` keeps it loaded
+    // for the process lifetime and `GetProcAddress` with integer ordinals 135/136 is standard Win32.
+    let Ok(uxtheme) = (unsafe { LoadLibraryW(w!("uxtheme.dll")) }) else {
+        return;
+    };
+    // SAFETY: Ordinal 135 is `SetPreferredAppMode(PreferredAppMode)` (2 = ForceDark, 3 = ForceLight).
+    if let Some(raw_fn) = unsafe { GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) } {
+        // SAFETY: Validated ordinal 135 signature on Windows 10 1903+ / Windows 11.
+        let set_preferred: SetPreferredAppModeFn = unsafe { std::mem::transmute(raw_fn) };
+        let mode = if dark_mode { 2 } else { 3 };
+        let _ = unsafe { set_preferred(mode) };
+    }
+    // SAFETY: Ordinal 136 is `FlushMenuThemes()`.
+    if let Some(raw_flush) = unsafe { GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) } {
+        // SAFETY: Validated ordinal 136 signature on Windows 10 1903+ / Windows 11.
+        let flush_menus: FlushMenuThemesFn = unsafe { std::mem::transmute(raw_flush) };
+        unsafe { flush_menus() };
+    }
+}
 
 /// Applies Windows 11 Mica Alt (`DWMSBT_TABBEDWINDOW`) and immersive dark mode to `hwnd`.
 ///

@@ -2,14 +2,15 @@
 //! capacity bars, Pinned UNC shares, and Recycle Bin shortcut.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use compact_str::CompactString;
 use explorer_core::{Locale, TextKey, format_bytes, tr};
 use explorer_fs::{
     DriveInfo, DriveKind, Location, NetworkLocation, QuickAccessKind, known_quick_access_dirs,
-    list_drives, list_network_locations, open_shell_target, open_system_recycle_bin,
+    list_drives, list_network_locations, list_windows_pinned_folders, open_shell_target,
+    open_system_recycle_bin,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -23,12 +24,18 @@ use crate::icons::{
 use crate::theme::FluentTheme;
 
 type NavHandler = Rc<dyn Fn(Location, &mut Window, &mut App)>;
+type UnpinHandler = Rc<dyn Fn(PathBuf, &mut Window, &mut App)>;
 
-/// Cached sidebar directory, drive, and Windows Network Location metadata.
+/// Cached sidebar directory, drive, pinned folder, and Windows Network Location metadata.
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
     /// Known Windows user folders (`Desktop`, `Downloads`, `Documents`, etc.).
     pub quick_access: Vec<(QuickAccessKind, PathBuf)>,
+    /// User-pinned local folders persisted in `ExplorerRS` settings.
+    pub user_pinned_folders: Vec<PathBuf>,
+    /// Effective pinned folders shown under Quick Access (`user_pinned_folders` merged with
+    /// Windows Quick Access pinned folders, excluding duplicates of standard known folders).
+    pub pinned_folders: Vec<PathBuf>,
     /// Mounted local/removable/optical drives with volume labels and capacity stats.
     pub drives: Vec<DriveInfo>,
     /// User-pinned UNC network shares (`\\server\share`).
@@ -39,11 +46,14 @@ pub struct SidebarState {
 }
 
 impl SidebarState {
-    /// Queries Windows known folders, logical drives, and network locations from `explorer-fs`.
+    /// Queries Windows known folders, pinned folders, logical drives, and network locations from
+    /// `explorer-fs`.
     #[must_use]
-    pub fn load(pinned_unc_shares: Vec<PathBuf>) -> Self {
+    pub fn load(pinned_folders: Vec<PathBuf>, pinned_unc_shares: Vec<PathBuf>) -> Self {
         let mut state = Self {
             quick_access: Vec::new(),
+            user_pinned_folders: pinned_folders,
+            pinned_folders: Vec::new(),
             drives: Vec::new(),
             pinned_unc_shares,
             network_locations: Vec::new(),
@@ -52,9 +62,54 @@ impl SidebarState {
         state
     }
 
-    /// Refreshes Quick Access folders, logical drive capacity information, and Network Locations.
+    /// Updates user-pinned local folders and UNC shares and immediately refreshes sidebar state.
+    pub fn set_pinned(&mut self, pinned_folders: Vec<PathBuf>, pinned_unc_shares: Vec<PathBuf>) {
+        self.user_pinned_folders = pinned_folders;
+        self.pinned_unc_shares = pinned_unc_shares;
+        self.refresh();
+    }
+
+    /// Returns `true` when `path` is currently pinned in Quick Access or pinned UNC shares.
+    #[must_use]
+    pub fn is_pinned_folder(&self, path: &Path) -> bool {
+        let needle = normalize_pin_key(path);
+        self.pinned_folders
+            .iter()
+            .chain(self.pinned_unc_shares.iter())
+            .any(|p| normalize_pin_key(p) == needle)
+    }
+
+    /// Returns `true` when `path` matches one of the 6 built-in Quick Access known folders.
+    #[must_use]
+    pub fn is_standard_quick_access(&self, path: &Path) -> bool {
+        let needle = normalize_pin_key(path);
+        self.quick_access
+            .iter()
+            .any(|(_, p)| normalize_pin_key(p) == needle)
+    }
+
+    /// Refreshes Quick Access folders, pinned folders, logical drive capacity, and Network Locations.
     pub fn refresh(&mut self) {
         self.quick_access = known_quick_access_dirs();
+        let mut seen_qa: HashSet<String> = self
+            .quick_access
+            .iter()
+            .map(|(_, p)| normalize_pin_key(p))
+            .collect();
+
+        let mut merged_pins = Vec::new();
+        for path in self
+            .user_pinned_folders
+            .iter()
+            .cloned()
+            .chain(list_windows_pinned_folders())
+        {
+            if seen_qa.insert(normalize_pin_key(&path)) {
+                merged_pins.push(path);
+            }
+        }
+        self.pinned_folders = merged_pins;
+
         let all_drives = list_drives().unwrap_or_default();
 
         let mut local_drives = Vec::with_capacity(all_drives.len());
@@ -106,6 +161,18 @@ impl SidebarState {
     }
 }
 
+/// Normalizes a filesystem path into a case-insensitive deduplication key for Quick Access pins.
+#[must_use]
+pub fn normalize_pin_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['\\', '/']);
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        format!("{}\\", trimmed.to_ascii_lowercase())
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
 /// Maps a [`QuickAccessKind`] to its localized display label.
 #[must_use]
 pub const fn quick_access_label(kind: QuickAccessKind, locale: Locale) -> &'static str {
@@ -127,8 +194,10 @@ pub fn render_sidebar(
     theme: FluentTheme,
     locale: Locale,
     on_navigate: impl Fn(Location, &mut Window, &mut App) + 'static,
+    on_unpin: impl Fn(PathBuf, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_nav: NavHandler = Rc::new(on_navigate);
+    let on_unpin_cb: UnpinHandler = Rc::new(on_unpin);
 
     let mut top_sections = div()
         .w_full()
@@ -141,10 +210,12 @@ pub fn render_sidebar(
     top_sections = render_quick_access_section(
         top_sections,
         &state.quick_access,
+        &state.pinned_folders,
         current_location,
         theme,
         locale,
         &on_nav,
+        &on_unpin_cb,
     );
     top_sections = render_drives_section(
         top_sections,
@@ -158,10 +229,12 @@ pub fn render_sidebar(
         top_sections = render_network_locations_section(
             top_sections,
             &state.network_locations,
+            &state.pinned_unc_shares,
             current_location,
             theme,
             locale,
             &on_nav,
+            &on_unpin_cb,
         );
     }
 
@@ -185,13 +258,19 @@ pub fn render_sidebar(
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Quick Access section renders standard known folders plus user/Windows pinned folders"
+)]
 fn render_quick_access_section(
     mut container: gpui_kit::Div,
     quick_access: &[(QuickAccessKind, PathBuf)],
+    pinned_folders: &[PathBuf],
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
     on_nav: &NavHandler,
+    on_unpin: &UnpinHandler,
 ) -> gpui_kit::Div {
     container = container.child(section_header(tr(locale, TextKey::QuickAccess), theme));
     for (idx, (kind, path)) in quick_access.iter().enumerate() {
@@ -207,6 +286,48 @@ fn render_quick_access_section(
                     nav_cb(target.clone(), window, cx);
                 },
             ),
+        );
+    }
+    for (idx, path) in pinned_folders.iter().enumerate() {
+        let target = Location::Fs(path.clone());
+        let is_active = *current_location == target;
+        let nav_cb = Rc::clone(on_nav);
+        let unpin_cb = Rc::clone(on_unpin);
+        let unpin_path = path.clone();
+        let label = path.file_name().map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+
+        container = container.child(
+            sidebar_nav_item(
+                ("qa-pin-item", idx),
+                AppIcon::Folder,
+                palette::FOLDER,
+                label,
+                is_active,
+                theme,
+            )
+            .child(
+                div()
+                    .id(("qa-unpin-btn", idx))
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .rounded(px(4.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.bg_card_hover()))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        unpin_cb(unpin_path.clone(), window, cx);
+                    })
+                    .child(render_icon(AppIcon::Pin, 12.0, theme.accent)),
+            )
+            .on_click(move |_, window, cx| {
+                nav_cb(target.clone(), window, cx);
+            }),
         );
     }
     container
@@ -406,14 +527,24 @@ fn render_drive_card(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Network locations section renders discovered locations and unpin controls for pinned shares"
+)]
 fn render_network_locations_section(
     mut container: gpui_kit::Div,
     locations: &[NetworkLocation],
+    pinned_unc_shares: &[PathBuf],
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
     on_nav: &NavHandler,
+    on_unpin: &UnpinHandler,
 ) -> gpui_kit::Div {
+    let pinned_set: HashSet<String> = pinned_unc_shares
+        .iter()
+        .map(|p| normalize_pin_key(p))
+        .collect();
     container = container
         .child(
             div()
@@ -425,23 +556,43 @@ fn render_network_locations_section(
         .child(section_header(tr(locale, TextKey::NetworkLocations), theme));
     for (idx, loc) in locations.iter().enumerate() {
         if loc.is_fs_path {
-            let target = Location::Fs(PathBuf::from(&loc.target));
+            let fs_path = PathBuf::from(&loc.target);
+            let is_user_pinned = pinned_set.contains(&normalize_pin_key(&fs_path));
+            let target = Location::Fs(fs_path.clone());
             let is_active = *current_location == target;
             let nav_cb = Rc::clone(on_nav);
 
-            container = container.child(
-                sidebar_nav_item(
-                    ("net-loc-item", idx),
-                    AppIcon::Network,
-                    palette::NETWORK,
-                    loc.name.to_string(),
-                    is_active,
-                    theme,
-                )
-                .on_click(move |_, window, cx| {
-                    nav_cb(target.clone(), window, cx);
-                }),
+            let mut item = sidebar_nav_item(
+                ("net-loc-item", idx),
+                AppIcon::Network,
+                palette::NETWORK,
+                loc.name.to_string(),
+                is_active,
+                theme,
             );
+            if is_user_pinned {
+                let unpin_cb = Rc::clone(on_unpin);
+                item = item.child(
+                    div()
+                        .id(("net-unpin-btn", idx))
+                        .w(px(20.0))
+                        .h(px(20.0))
+                        .rounded(px(4.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.bg_card_hover()))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            unpin_cb(fs_path.clone(), window, cx);
+                        })
+                        .child(render_icon(AppIcon::Pin, 12.0, theme.accent)),
+                );
+            }
+            container = container.child(item.on_click(move |_, window, cx| {
+                nav_cb(target.clone(), window, cx);
+            }));
         } else {
             let shell_target = loc.target.clone();
             container = container.child(
@@ -585,4 +736,31 @@ fn sidebar_nav_item(
         theme.dwm_dark,
     ))
     .child(div().flex_1().truncate().child(label.into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{SidebarState, normalize_pin_key};
+
+    #[test]
+    fn normalize_pin_key_folds_case_and_trailing_separators() {
+        assert_eq!(
+            normalize_pin_key(Path::new(r"F:\Yedek\")),
+            normalize_pin_key(Path::new(r"f:\yedek"))
+        );
+        assert_eq!(
+            normalize_pin_key(Path::new(r"C:\")),
+            normalize_pin_key(Path::new("c:"))
+        );
+    }
+
+    #[test]
+    fn sidebar_tracks_user_pinned_folders_case_insensitively() {
+        let mut state = SidebarState::default();
+        state.pinned_folders.push(PathBuf::from(r"F:\Yedek"));
+        assert!(state.is_pinned_folder(Path::new(r"f:\yedek\")));
+        assert!(!state.is_pinned_folder(Path::new(r"F:\Other")));
+    }
 }

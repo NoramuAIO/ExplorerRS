@@ -31,11 +31,11 @@ pub use model::{
 pub use ops::{
     ShellOpKind, ShellOpWorker, move_cross_volume_safe, move_same_volume_atomic, open_path_default,
     open_properties_dialog, open_shell_target, open_system_recycle_bin, replace_file_atomic,
-    system_ui_language_id,
+    system_ui_language_id, unpin_from_windows_quick_access,
 };
 pub use path::{canonicalize_win32, to_extended_win32_path};
 pub use reader::{
     DirChunk, ReadOptions, known_quick_access_dirs, list_drives, list_network_locations,
-    stream_directory,
+    list_windows_pinned_folders, stream_directory,
 };
 pub use watcher::{DirWatcher, WatchEvent};

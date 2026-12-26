@@ -1798,6 +1798,7 @@ dependencies = [
  "compact_str",
  "crossbeam-channel",
  "directories",
+ "embed-resource",
  "explorer-ai",
  "explorer-core",
  "explorer-fs",

@@ -1,13 +1,16 @@
 //! Custom frameless Mica Alt tab bar and global navigation/tab keybindings.
 
 use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use explorer_core::{Locale, TabId, TabState, TextKey, tr};
 use explorer_fs::Location;
 use gpui_kit::{
     AnyElement, App, InteractiveElement, IntoElement, KeyBinding, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, actions, div, px, rgb,
+    RenderImage, StatefulInteractiveElement, Styled, Window, WindowControlArea, actions, div, img,
+    px, rgb,
 };
+use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
 
 use crate::theme::FluentTheme;
 
@@ -112,6 +115,19 @@ pub fn render_titlebar(
         .pl(px(8.0))
         .pt(px(4.0));
 
+    if let Some(logo) = app_logo_image() {
+        tab_strip = tab_strip.child(
+            div()
+                .h(px(28.0))
+                .mb(px(2.0))
+                .px(px(4.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(img(logo).w(px(20.0)).h(px(20.0)).rounded(px(4.0))),
+        );
+    }
+
     for (idx, tab) in tabs.iter().enumerate() {
         tab_strip = tab_strip.child(render_tab_pill(
             tab,
@@ -168,6 +184,28 @@ pub fn render_titlebar(
         .child(drag_region)
         .child(render_window_controls(window.is_maximized(), theme))
         .into_any_element()
+}
+
+fn app_logo_image() -> Option<Arc<RenderImage>> {
+    static LOGO: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+    LOGO.get_or_init(|| {
+        let bytes = include_bytes!("../../../assets/logo.png");
+        let decoded = image::load_from_memory(bytes).ok()?;
+        let resized = decoded
+            .resize_exact(48, 48, FilterType::Triangle)
+            .to_rgba8();
+        let (w, h) = resized.dimensions();
+        let mut bgra = Vec::with_capacity((w * h * 4) as usize);
+        for chunk in resized.as_raw().as_chunks::<4>().0 {
+            bgra.push(chunk[2]);
+            bgra.push(chunk[1]);
+            bgra.push(chunk[0]);
+            bgra.push(chunk[3]);
+        }
+        let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(w, h, bgra)?;
+        Some(Arc::new(RenderImage::new(vec![Frame::new(buf)])))
+    })
+    .clone()
 }
 
 fn render_tab_pill(

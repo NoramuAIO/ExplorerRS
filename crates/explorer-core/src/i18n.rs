@@ -649,6 +649,10 @@ define_text_keys! {
     TransferMoving => ("Taşınıyor", "Moving"),
     /// Visual badge shown when dragging items to copy them.
     TransferCopying => ("Kopyalanıyor", "Copying"),
+    /// Live progress badge shown while files or Recycle Bin items are being deleted.
+    DeletingProgress => ("Siliniyor", "Deleting"),
+    /// Live progress badge shown while emptying the entire Recycle Bin.
+    EmptyingRecycleBin => ("Geri Dönüşüm Kutusu boşaltılıyor...", "Emptying Recycle Bin..."),
 }
 
 /// Returns the static localized UI string for `(locale, key)` with zero heap allocation.

@@ -30,8 +30,9 @@ pub use default_explorer::{
 pub use drag_drop::{DropEffect, DropSink, DropTargetRegistration, OleDragDropBridge};
 pub use error::FsError;
 pub use fast_ops::{
-    FastBatchOutcome, delete_recycle_bin_item, fast_copy_paths, fast_delete_permanent,
-    fast_move_paths, launch_executable_fast, open_folder_as_admin, pin_to_windows_quick_access,
+    FastBatchOutcome, RecycleDeleteOutcome, delete_recycle_bin_item,
+    delete_recycle_bin_items_parallel, fast_copy_paths, fast_delete_permanent, fast_move_paths,
+    launch_executable_fast, open_folder_as_admin, pin_to_windows_quick_access,
 };
 pub use icons::{
     DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, RgbaImage, ThumbnailCache,

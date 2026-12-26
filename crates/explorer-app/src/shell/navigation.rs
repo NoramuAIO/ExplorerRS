@@ -11,7 +11,7 @@ use compact_str::CompactString;
 use crossbeam_channel::{TryRecvError as CrossbeamTryRecvError, unbounded};
 use explorer_core::{
     ClipboardOp, CloseTabOutcome, RightDrawer, SortColumn, SortDirection, TabId, TabState, TextKey,
-    ViewMode, sort_entries, tr,
+    ViewMode, tr,
 };
 use explorer_fs::{Location, QuickAccessKind, is_recycle_bin_disk_path};
 use gpui_kit::{Context, KeyDownEvent, Pixels, ScrollStrategy, TaskExt, Window};
@@ -385,9 +385,7 @@ impl ExplorerWindow {
         fl.rename_error = None;
         fl.typeahead.clear();
         self.file_list.context_menu = None;
-        let interner = Arc::clone(&self.interner);
-        let entries = Arc::make_mut(self.pane_entries_mut(pane_idx));
-        sort_entries(entries, col, dir, true, &interner);
+        self.sort_pane_entries(pane_idx, col, dir);
         self.sync_preview(cx);
         cx.notify();
     }

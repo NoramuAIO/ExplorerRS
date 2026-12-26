@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use compact_str::CompactString;
@@ -16,9 +16,9 @@ use explorer_core::{
     save_settings_atomic, sort_entries, tr,
 };
 use explorer_fs::{
-    DropEffect, FileEntry, Location, ShellOpKind, delete_recycle_bin_item, empty_recycle_bin,
-    extract_archive_all, extract_archive_entry_to_temp, fast_copy_paths, fast_delete_permanent,
-    fast_move_paths, invoke_shell_item_verb, invoke_shell_item_verb_async,
+    DropEffect, FileEntry, Location, ShellOpKind, delete_recycle_bin_items_parallel,
+    empty_recycle_bin, extract_archive_all, extract_archive_entry_to_temp, fast_copy_paths,
+    fast_delete_permanent, fast_move_paths, invoke_shell_item_verb, invoke_shell_item_verb_async,
     is_filesystem_parsing_name, is_supported_archive_ext, open_folder_as_admin,
     open_path_default_async, open_properties_dialog_async, open_shell_target_async,
     pin_to_windows_quick_access, resolve_shortcut_target, set_file_read_only_hidden,
@@ -49,7 +49,9 @@ use crate::properties_modal::{
 };
 use crate::sidebar::{collect_sidebar_snapshot, normalize_pin_key};
 
-use super::{DeleteTarget, ExplorerWindow, PendingDeleteConfirmation, window_hwnd};
+use super::{
+    BusyOperationState, DeleteTarget, ExplorerWindow, PendingDeleteConfirmation, window_hwnd,
+};
 
 fn is_recycle_bin_location(loc: &Location) -> bool {
     matches!(
@@ -145,9 +147,7 @@ impl ExplorerWindow {
         fl.rename_error = None;
         fl.typeahead.clear();
         self.file_list.context_menu = None;
-        let interner = Arc::clone(&self.interner);
-        let entries = Arc::make_mut(self.pane_entries_mut(pane_idx));
-        sort_entries(entries, col, dir, true, &interner);
+        self.sort_pane_entries(pane_idx, col, dir);
         self.sync_preview(cx);
         cx.notify();
     }
@@ -380,11 +380,7 @@ impl ExplorerWindow {
                     return;
                 }
 
-                let Some(child_parsing) = self
-                    .pane_shell_parsing_names(pane_idx)
-                    .get(&entry.name)
-                    .cloned()
-                else {
+                let Some(child_parsing) = self.pane_shell_parsing_at(pane_idx, idx) else {
                     return;
                 };
                 if child_parsing.is_empty() {
@@ -920,12 +916,11 @@ impl ExplorerWindow {
         {
             let sel = self.pane_selection(pane_idx);
             let entries = self.pane_entries(pane_idx);
-            let parsing_map = self.pane_shell_parsing_names(pane_idx);
             let items: Vec<(CompactString, String)> = sel
                 .into_iter()
                 .filter_map(|idx| {
                     let entry = entries.get(idx)?;
-                    let parsing = parsing_map.get(&entry.name)?.clone();
+                    let parsing = self.pane_shell_parsing_at(pane_idx, idx)?;
                     Some((entry.name.clone(), parsing))
                 })
                 .collect();
@@ -957,46 +952,106 @@ impl ExplorerWindow {
         cx.notify();
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Drives parallel Recycle Bin & filesystem deletion with live progress toast and instant UI removal"
+    )]
     pub(super) fn execute_confirmed_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pending) = self.pending_delete.take() else {
             return;
         };
-        cx.notify();
 
         let hwnd = window_hwnd(window);
         match pending.target {
             DeleteTarget::RecycleBinItems(items) => {
+                let total = items.len();
+                let parsing_names: Vec<String> = items.into_iter().map(|(_, p)| p).collect();
+                let progress_done = Arc::new(AtomicUsize::new(0));
+                self.busy_op = Some(BusyOperationState {
+                    label_key: TextKey::DeletingProgress,
+                    done: Arc::clone(&progress_done),
+                    total,
+                });
+                cx.notify();
+
+                let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+                let progress_bg = Arc::clone(&progress_done);
+                let _ = std::thread::Builder::new()
+                    .name("explorer-recycle-delete".to_owned())
+                    .spawn(move || {
+                        let outcome =
+                            delete_recycle_bin_items_parallel(&parsing_names, &progress_bg, hwnd);
+                        let _ = done_tx.send(outcome);
+                    });
+
                 cx.spawn_in(window, async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let mut last_err = None;
-                            for (_, parsing) in items {
-                                if let Err(err) = delete_recycle_bin_item(&parsing, hwnd) {
-                                    last_err = Some(err);
-                                }
-                            }
-                            last_err
-                        })
-                        .await;
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        if let Some(err) = res {
-                            tracing::warn!(?err, "Recycle Bin permanent delete failed");
-                            if err.is_access_denied() {
-                                view.access_denied_modal = Some(AccessDeniedModalState {
-                                    context: AccessDeniedContext::FileOperation {
-                                        path: PathBuf::from(r"C:\$Recycle.Bin"),
-                                        detail: err.to_string(),
-                                    },
+                    loop {
+                        match done_rx.try_recv() {
+                            Ok(outcome) => {
+                                let _ = this.update_in(cx, |view, window, cx| {
+                                    view.busy_op = None;
+                                    if !outcome.deleted_parsing_names.is_empty() {
+                                        let deleted_set: HashSet<String> =
+                                            outcome.deleted_parsing_names.into_iter().collect();
+                                        view.remove_shell_entries_by_parsing(&deleted_set);
+                                    }
+                                    if let Some(err) = outcome.first_error {
+                                        tracing::warn!(
+                                            ?err,
+                                            failed = outcome.failed_count,
+                                            "Recycle Bin permanent delete had errors"
+                                        );
+                                        if err.is_access_denied() {
+                                            view.access_denied_modal =
+                                                Some(AccessDeniedModalState {
+                                                    context: AccessDeniedContext::FileOperation {
+                                                        path: PathBuf::from(r"C:\$Recycle.Bin"),
+                                                        detail: err.to_string(),
+                                                    },
+                                                });
+                                        }
+                                    }
+                                    view.sync_preview(cx);
+                                    view.sync_selection_size(window, cx);
+                                    cx.notify();
                                 });
+                                break;
+                            }
+                            Err(CrossbeamTryRecvError::Empty) => {
+                                let alive = this
+                                    .update(cx, |_, cx| {
+                                        cx.notify();
+                                    })
+                                    .is_ok();
+                                if !alive {
+                                    break;
+                                }
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(45))
+                                    .await;
+                            }
+                            Err(CrossbeamTryRecvError::Disconnected) => {
+                                let _ = this.update(cx, |view, cx| {
+                                    view.busy_op = None;
+                                    cx.notify();
+                                });
+                                break;
                             }
                         }
-                        view.refresh_all_panes(window, cx);
-                    });
+                    }
                 })
                 .detach();
             }
             DeleteTarget::FsPaths(paths) => {
+                let total = paths.len();
+                let progress_done = Arc::new(AtomicUsize::new(0));
+                self.busy_op = Some(BusyOperationState {
+                    label_key: TextKey::DeletingProgress,
+                    done: Arc::clone(&progress_done),
+                    total,
+                });
+                cx.notify();
+
                 let worker = self.services.shell_op_worker.clone();
                 let first_path = paths.first().cloned().unwrap_or_default();
                 let permanent = pending.permanent;
@@ -1007,6 +1062,7 @@ impl ExplorerWindow {
                         .spawn(async move {
                             if permanent {
                                 let fast = fast_delete_permanent(&paths);
+                                progress_done.store(fast.succeeded, Ordering::Relaxed);
                                 if fast.fallback.is_empty() {
                                     return Ok::<(), explorer_fs::FsError>(());
                                 }
@@ -1035,6 +1091,7 @@ impl ExplorerWindow {
                         })
                         .await;
                     let _ = this.update_in(cx, |view, window, cx| {
+                        view.busy_op = None;
                         if let Err(err) = res {
                             tracing::warn!(?err, "delete failed");
                             if err.is_access_denied() {
@@ -1044,7 +1101,6 @@ impl ExplorerWindow {
                                         detail: err.to_string(),
                                     },
                                 });
-                                cx.notify();
                             }
                         }
                         view.refresh_all_panes(window, cx);
@@ -1440,10 +1496,7 @@ impl ExplorerWindow {
                         if let Some(idx) = first_idx
                             && let Some(entry) = self.pane_entries(pane_idx).get(idx)
                         {
-                            let item_parsing = self
-                                .pane_shell_parsing_names(pane_idx)
-                                .get(&entry.name)
-                                .cloned();
+                            let item_parsing = self.pane_shell_parsing_at(pane_idx, idx);
                             let state = PropertiesModalState::from_virtual_entry(
                                 entry,
                                 display_name.to_string(),
@@ -1841,6 +1894,7 @@ impl ExplorerWindow {
             screen_x: pt.x,
             screen_y: pt.y,
             paths,
+            dark_mode: self.theme.dwm_dark,
         };
         cx.spawn_in(window, async move |this, cx| {
             let snap = cx
@@ -1925,10 +1979,7 @@ impl ExplorerWindow {
             && let Some(idx) = menu.and_then(|m| m.target_index)
             && let Some(entry) = self.pane_entries(pane_idx).get(idx).cloned()
             && entry.flags.is_dir()
-            && let Some(parsing) = self
-                .pane_shell_parsing_names(pane_idx)
-                .get(&entry.name)
-                .cloned()
+            && let Some(parsing) = self.pane_shell_parsing_at(pane_idx, idx)
             && !parsing.is_empty()
         {
             return Some(if is_filesystem_parsing_name(&parsing) {
@@ -2028,13 +2079,10 @@ impl ExplorerWindow {
             ContextMenuAction::DeletePermanent => self.delete_selected(true, window, cx),
             ContextMenuAction::RestoreItem => {
                 if let Some(idx) = menu.and_then(|m| m.target_index)
-                    && let Some(entry) = self.pane_entries(pane_idx).get(idx)
-                    && let Some(parsing) = self
-                        .pane_shell_parsing_names(pane_idx)
-                        .get(&entry.name)
-                        .cloned()
+                    && let Some(parsing) = self.pane_shell_parsing_at(pane_idx, idx)
                 {
                     let hwnd = window_hwnd(window);
+                    let parsing_for_rm = parsing.clone();
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
@@ -2046,7 +2094,12 @@ impl ExplorerWindow {
                             if let Err(err) = res {
                                 tracing::warn!(?err, "failed to restore item from Recycle Bin");
                             } else {
-                                view.refresh_active_tab(window, cx);
+                                let mut removed = HashSet::with_capacity(1);
+                                removed.insert(parsing_for_rm);
+                                view.remove_shell_entries_by_parsing(&removed);
+                                view.sync_preview(cx);
+                                view.sync_selection_size(window, cx);
+                                cx.notify();
                             }
                         });
                     })
@@ -2055,18 +2108,51 @@ impl ExplorerWindow {
             }
             ContextMenuAction::EmptyRecycleBin => {
                 let hwnd = window_hwnd(window);
-                cx.spawn_in(window, async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { empty_recycle_bin(hwnd) })
-                        .await;
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        if let Err(err) = res {
-                            tracing::warn!(?err, "failed to empty Recycle Bin");
-                        } else {
-                            view.refresh_active_tab(window, cx);
-                        }
+                let done = Arc::new(AtomicUsize::new(0));
+                self.busy_op = Some(BusyOperationState {
+                    label_key: TextKey::EmptyingRecycleBin,
+                    done,
+                    total: 0,
+                });
+                cx.notify();
+                let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+                let _ = std::thread::Builder::new()
+                    .name("explorer-empty-recycle".to_owned())
+                    .spawn(move || {
+                        let res = empty_recycle_bin(hwnd);
+                        let _ = done_tx.send(res);
                     });
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        match done_rx.try_recv() {
+                            Ok(res) => {
+                                let _ = this.update_in(cx, |view, window, cx| {
+                                    view.busy_op = None;
+                                    if let Err(err) = res {
+                                        tracing::warn!(?err, "failed to empty Recycle Bin");
+                                    } else {
+                                        view.clear_recycle_bin_panes();
+                                        view.sync_preview(cx);
+                                        view.sync_selection_size(window, cx);
+                                    }
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                            Err(CrossbeamTryRecvError::Empty) => {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(60))
+                                    .await;
+                            }
+                            Err(CrossbeamTryRecvError::Disconnected) => {
+                                let _ = this.update(cx, |view, cx| {
+                                    view.busy_op = None;
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                        }
+                    }
                 })
                 .detach();
             }

@@ -2,17 +2,21 @@
 //! permanent deletes, direct `.exe` launching with working directory, Recycle Bin item deletion,
 //! elevated folder launch, and native Windows 11 `IContextMenu` Quick Access pin/unpin).
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ELEVATION_REQUIRED, HWND, MAX_PATH, RPC_E_CHANGED_MODE, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
-    CopyFileW, DeleteFileW, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, RemoveDirectoryW, SetFileAttributesW,
+    CopyFileW, DeleteFileW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, RemoveDirectoryW, SetFileAttributesW,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -24,8 +28,8 @@ use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, BHID_SFUIObject, CMF_EXPLORE, CMINVOKECOMMANDINFO, GCS_VERBW, IContextMenu,
     IEnumShellItems, IShellFolder, IShellItem, SEE_MASK_FLAG_NO_UI, SHBindToParent,
-    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHParseDisplayName,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, ShellExecuteExW,
+    SHCNE_UPDATEDIR, SHCNF_PATHW, SHChangeNotify, SHCreateItemFromParsingName, SHELLEXECUTEINFOW,
+    SHParseDisplayName, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
@@ -492,7 +496,8 @@ fn delete_path_recursive_fast(path: &Path) -> Result<(), FsError> {
         source,
     })?;
 
-    if meta.file_type().is_symlink() {
+    let is_reparse = (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    if meta.file_type().is_symlink() || is_reparse {
         if meta.is_dir() {
             return remove_dir_win32(path);
         }
@@ -522,7 +527,10 @@ fn delete_path_recursive_fast(path: &Path) -> Result<(), FsError> {
                 path: child.clone(),
                 source,
             })?;
-            if ftype.is_symlink() {
+            let child_is_reparse = entry
+                .metadata()
+                .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0);
+            if ftype.is_symlink() || child_is_reparse {
                 if ftype.is_dir() {
                     remove_dir_win32(&child)?;
                 } else {
@@ -544,17 +552,19 @@ fn delete_path_recursive_fast(path: &Path) -> Result<(), FsError> {
 }
 
 fn clear_readonly_if_set(wide: &[u16]) {
+    const RESTRICTIVE_MASK: u32 =
+        FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
     #[expect(
         unsafe_code,
-        reason = "Checking FILE_ATTRIBUTE_READONLY before confirmed permanent delete"
+        reason = "Checking restrictive Win32 attributes before confirmed permanent delete"
     )]
     // SAFETY: `wide` is a NUL-terminated UTF-16 path.
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
-    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY.0) != 0 {
-        let next = attrs & !FILE_ATTRIBUTE_READONLY.0;
+    if attrs != INVALID_FILE_ATTRIBUTES && (attrs & RESTRICTIVE_MASK) != 0 {
+        let next = attrs & !RESTRICTIVE_MASK;
         #[expect(
             unsafe_code,
-            reason = "Clearing FILE_ATTRIBUTE_READONLY before confirmed permanent delete"
+            reason = "Clearing READONLY/HIDDEN/SYSTEM attributes before confirmed permanent delete"
         )]
         // SAFETY: `wide` is a NUL-terminated UTF-16 path.
         let _ =
@@ -589,11 +599,34 @@ fn remove_dir_win32(path: &Path) -> Result<(), FsError> {
     })
 }
 
+/// Outcome of [`delete_recycle_bin_items_parallel`].
+#[derive(Debug, Default)]
+pub struct RecycleDeleteOutcome {
+    /// Parsing names of Recycle Bin items deleted cleanly (safe to remove from UI immediately).
+    pub deleted_parsing_names: Vec<String>,
+    /// First error encountered for any item that failed deletion, if any.
+    pub first_error: Option<FsError>,
+    /// Number of items that failed to delete.
+    pub failed_count: usize,
+}
+
+fn strip_recycle_bin_clsid_prefix(parsing_name: &str) -> &str {
+    const PREFIX: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}\\";
+    if parsing_name.len() > PREFIX.len()
+        && parsing_name[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
+    {
+        &parsing_name[PREFIX.len()..]
+    } else {
+        parsing_name
+    }
+}
+
 /// Permanently deletes a single Recycle Bin item identified by its Windows Shell `parsing_name`.
 ///
-/// For on-disk `$Recycle.Bin` items (`$R...`), deletes both the data item and its companion `$I...`
-/// metadata record directly without displaying a white legacy Win32 confirmation popup. Falls back
-/// to silent `IContextMenu` `"delete"` verb invocation for non-filesystem virtual items.
+/// For on-disk `$Recycle.Bin` items (`$R...` or orphan `$I...`), deletes both the data item (even
+/// long `> 260` char paths, hidden/system/read-only files, or broken symlinks) and its companion
+/// `$I...` metadata record directly via Win32 without showing a legacy white confirmation popup.
+/// Falls back to silent `IContextMenu` `"delete"` verb invocation for non-filesystem virtual items.
 ///
 /// # Errors
 ///
@@ -607,23 +640,143 @@ pub fn delete_recycle_bin_item(
         return Err(FsError::InvalidPath(PathBuf::from(parsing_name)));
     }
 
-    let candidate = Path::new(parsing_name);
-    if is_recycle_bin_disk_path(candidate) && candidate.exists() {
-        delete_path_recursive_fast(candidate)?;
-        // Remove companion `$I...` metadata record if `$R...` was deleted so Recycle Bin stays clean.
+    let disk_str = strip_recycle_bin_clsid_prefix(parsing_name);
+    let candidate = Path::new(disk_str);
+    if is_recycle_bin_disk_path(candidate) {
+        let ext_candidate = extended_path_buf(candidate);
+        if fs::symlink_metadata(&ext_candidate).is_ok() {
+            delete_path_recursive_fast(candidate)?;
+        }
+        // Always remove the companion `$I...` (or `$R...`) record using extended `\\?\` paths so
+        // orphan metadata entries never linger in the Recycle Bin.
         if let Some(name) = candidate.file_name().and_then(|n| n.to_str())
-            && let Some(suffix) = name.strip_prefix("$R").or_else(|| name.strip_prefix("$r"))
             && let Some(parent) = candidate.parent()
         {
-            let meta_file = parent.join(format!("$I{suffix}"));
-            if meta_file.exists() {
-                let _ = delete_file_win32(&meta_file);
+            let companion =
+                if let Some(suffix) = name.strip_prefix("$R").or_else(|| name.strip_prefix("$r")) {
+                    Some(parent.join(format!("$I{suffix}")))
+                } else {
+                    name.strip_prefix("$I")
+                        .or_else(|| name.strip_prefix("$i"))
+                        .map(|suffix| parent.join(format!("$R{suffix}")))
+                };
+            if let Some(comp_path) = companion {
+                let comp_ext = extended_path_buf(&comp_path);
+                if fs::symlink_metadata(&comp_ext).is_ok() {
+                    let _ = delete_path_recursive_fast(&comp_path);
+                }
             }
         }
         return Ok(());
     }
 
     invoke_item_canonical_verb_by_parsing_name(parsing_name, "delete", owner_hwnd, true)
+}
+
+/// Permanently deletes a batch of Recycle Bin items in parallel (up to 4 worker threads), updating
+/// `progress_done` atomically after each item and notifying Windows Shell once on completion so
+/// the desktop Recycle Bin icon refreshes immediately.
+#[must_use]
+pub fn delete_recycle_bin_items_parallel(
+    parsing_names: &[String],
+    progress_done: &AtomicUsize,
+    owner_hwnd: Option<isize>,
+) -> RecycleDeleteOutcome {
+    if parsing_names.is_empty() {
+        return RecycleDeleteOutcome::default();
+    }
+
+    let worker_count = parsing_names.len().min(4);
+    let mut outcome = RecycleDeleteOutcome::default();
+    let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
+
+    if worker_count <= 1 {
+        for parsing in parsing_names {
+            match delete_recycle_bin_item(parsing, owner_hwnd) {
+                Ok(()) => {
+                    record_recycle_parent(parsing, &mut touched_dirs);
+                    outcome.deleted_parsing_names.push(parsing.clone());
+                }
+                Err(err) => {
+                    outcome.failed_count += 1;
+                    if outcome.first_error.is_none() {
+                        outcome.first_error = Some(err);
+                    }
+                }
+            }
+            progress_done.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let partial_results: Vec<RecycleDeleteOutcome> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(scope.spawn(|| {
+                    let mut local = RecycleDeleteOutcome::default();
+                    loop {
+                        let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(parsing) = parsing_names.get(i) else {
+                            break;
+                        };
+                        match delete_recycle_bin_item(parsing, owner_hwnd) {
+                            Ok(()) => local.deleted_parsing_names.push(parsing.clone()),
+                            Err(err) => {
+                                local.failed_count += 1;
+                                if local.first_error.is_none() {
+                                    local.first_error = Some(err);
+                                }
+                            }
+                        }
+                        progress_done.fetch_add(1, Ordering::Relaxed);
+                    }
+                    local
+                }));
+            }
+            handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        });
+
+        for part in partial_results {
+            for p in &part.deleted_parsing_names {
+                record_recycle_parent(p, &mut touched_dirs);
+            }
+            outcome
+                .deleted_parsing_names
+                .extend(part.deleted_parsing_names);
+            outcome.failed_count += part.failed_count;
+            if outcome.first_error.is_none() {
+                outcome.first_error = part.first_error;
+            }
+        }
+    }
+
+    for dir in touched_dirs {
+        if let Ok(wide) = to_shell_wide_path(&dir) {
+            #[expect(
+                unsafe_code,
+                reason = "Notifying Windows Shell that a $Recycle.Bin directory changed so desktop icon refreshes"
+            )]
+            // SAFETY: `wide` is a NUL-terminated UTF-16 path alive for the call.
+            unsafe {
+                SHChangeNotify(
+                    SHCNE_UPDATEDIR,
+                    SHCNF_PATHW,
+                    Some(wide.as_ptr().cast()),
+                    None,
+                );
+            }
+        }
+    }
+
+    outcome
+}
+
+fn record_recycle_parent(parsing: &str, dirs: &mut HashSet<PathBuf>) {
+    let p = Path::new(strip_recycle_bin_clsid_prefix(parsing));
+    if is_recycle_bin_disk_path(p)
+        && let Some(parent) = p.parent()
+    {
+        dirs.insert(parent.to_path_buf());
+    }
 }
 
 /// Pins `path` to Windows 11 Quick Access / File Explorer Home using the native `IContextMenu`
@@ -1061,5 +1214,48 @@ mod tests {
         assert_eq!(deleted.succeeded, 1);
         assert_eq!(deleted.fallback, Vec::<std::path::PathBuf>::new());
         assert!(!dst_parent.join("tree").exists());
+    }
+
+    #[test]
+    fn recycle_bin_delete_removes_data_and_metadata_pair_even_when_readonly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::{delete_recycle_bin_items_parallel, strip_recycle_bin_clsid_prefix};
+
+        assert_eq!(
+            strip_recycle_bin_clsid_prefix(
+                r"::{645FF040-5081-101B-9F08-00AA002F954E}\C:\$Recycle.Bin\S-1-5-21-1\$RABC123.txt"
+            ),
+            r"C:\$Recycle.Bin\S-1-5-21-1\$RABC123.txt"
+        );
+
+        let tmp = TempDir::new().unwrap();
+        let sid_dir = tmp.path().join("$Recycle.Bin").join("S-1-5-21-test");
+        fs::create_dir_all(&sid_dir).unwrap();
+
+        let data_file = sid_dir.join("$RXYZ01.txt");
+        let meta_file = sid_dir.join("$IXYZ01.txt");
+        fs::write(&data_file, b"deleted-payload").unwrap();
+        fs::write(&meta_file, b"meta-header").unwrap();
+        let mut perms = fs::metadata(&data_file).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&data_file, perms).unwrap();
+
+        let orphan_meta = sid_dir.join("$IORPH02.dat");
+        fs::write(&orphan_meta, b"orphan-meta").unwrap();
+        let orphan_data_parsing = sid_dir.join("$RORPH02.dat");
+
+        let items = vec![
+            data_file.to_string_lossy().into_owned(),
+            orphan_data_parsing.to_string_lossy().into_owned(),
+        ];
+        let progress = AtomicUsize::new(0);
+        let outcome = delete_recycle_bin_items_parallel(&items, &progress, None);
+        assert_eq!(progress.load(Ordering::Relaxed), 2);
+        assert_eq!(outcome.failed_count, 0);
+        assert_eq!(outcome.deleted_parsing_names.len(), 2);
+        assert!(!data_file.exists());
+        assert!(!meta_file.exists());
+        assert!(!orphan_meta.exists());
     }
 }

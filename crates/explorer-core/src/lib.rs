@@ -24,7 +24,7 @@ pub use shortcuts::{
     ShortcutAction, effective_shortcut_binding, format_shortcut_display, is_valid_shortcut_binding,
     normalize_shortcut_binding,
 };
-pub use sort::{SortColumn, SortDirection, compare_natural, sort_entries};
+pub use sort::{SortColumn, SortDirection, compare_natural, sort_entries, sort_entries_by_key};
 pub use state::{
     AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, MAX_HISTORY_LEN, RightDrawer, TabId,
     TabState, WindowId, WindowState,

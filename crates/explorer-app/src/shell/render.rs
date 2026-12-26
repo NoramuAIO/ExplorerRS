@@ -3,6 +3,7 @@
 //! Fluent 2 landing views for `This PC`, `Linux (WSL)`, and `Network Locations`.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use explorer_core::{ClipboardOp, TextKey, ViewMode, format_bytes, tr};
 use explorer_fs::Location;
@@ -160,7 +161,7 @@ impl Render for ExplorerWindow {
             selected_count,
             self.selection_size_summary,
             zoom_pct,
-            self.pane_is_loading(active_pane) || self.search_loading,
+            self.pane_is_loading(active_pane) || self.search_loading || self.busy_op.is_some(),
             view_mode,
             index_ready,
             self.ram_mb,
@@ -250,6 +251,10 @@ impl Render for ExplorerWindow {
 
         root = root.child(body).child(status_bar);
 
+        if let Some(toast) = self.render_busy_op_toast() {
+            root = root.child(toast);
+        }
+
         if let Some(modal) = self.render_ai_payload_modal(&entity, cx) {
             root = root.child(modal);
         }
@@ -331,6 +336,84 @@ impl Render for ExplorerWindow {
 }
 
 impl ExplorerWindow {
+    /// Renders a sleek Fluent 2 floating bottom-right progress card while deleting files or
+    /// emptying the Recycle Bin so the user always sees live operation feedback.
+    fn render_busy_op_toast(&self) -> Option<AnyElement> {
+        let op = self.busy_op.as_ref()?;
+        let theme = self.theme;
+        let done = op.done.load(Ordering::Relaxed);
+        let label = tr(self.locale, op.label_key);
+        let subtitle = if op.total > 0 {
+            format!("{label} • {done} / {}", op.total)
+        } else {
+            label.to_owned()
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let ratio = if op.total > 0 {
+            (done as f32 / op.total as f32).clamp(0.08, 1.0)
+        } else {
+            0.45
+        };
+
+        Some(
+            div()
+                .id("busy-op-toast")
+                .absolute()
+                .right(px(18.0))
+                .bottom(px(44.0))
+                .w(px(280.0))
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .bg(rgb(theme.surface))
+                .border_1()
+                .border_color(rgb(theme.border))
+                .shadow_lg()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(render_tinted_badge(
+                            AppIcon::Trash,
+                            30.0,
+                            15.0,
+                            theme.danger,
+                            theme.dwm_dark,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .truncate()
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(rgb(theme.text_primary))
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(5.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(theme.border))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative(ratio))
+                                .rounded(px(3.0))
+                                .bg(rgb(theme.danger)),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn build_titlebar(
         &self,
         entity: &Entity<Self>,

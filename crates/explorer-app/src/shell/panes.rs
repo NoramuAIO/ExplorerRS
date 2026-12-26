@@ -1,7 +1,7 @@
 //! Split-pane lifecycle (1..=6 simultaneous panes), pane state accessors, Win32 directory
 //! streaming, archive listing, virtual Shell namespace streaming, and `DirWatcher` wiring.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,9 @@ use std::time::Duration;
 
 use compact_str::CompactString;
 use crossbeam_channel::{TryRecvError as CrossbeamTryRecvError, unbounded};
-use explorer_core::{SortColumn, SortDirection, TabId, TabState, ViewMode, sort_entries};
+use explorer_core::{
+    SortColumn, SortDirection, TabId, TabState, ViewMode, sort_entries, sort_entries_by_key,
+};
 use explorer_fs::{
     DirChunk, DirWatcher, FileEntry, Location, ReadOptions, ShellEntry, WatchEvent,
     is_wsl_unc_path, list_archive_dir, stream_directory, stream_shell_namespace,
@@ -31,6 +33,7 @@ pub(super) struct SplitPane {
     pub(super) tab: TabState,
     pub(super) entries: Arc<Vec<FileEntry>>,
     pub(super) shell_parsing_names: Arc<HashMap<CompactString, String>>,
+    pub(super) shell_entry_parsing_by_index: Vec<String>,
     pub(super) loaded_location: Option<Location>,
     pub(super) watcher: Option<DirWatcher>,
     pub(super) scan_gen: Arc<AtomicU64>,
@@ -141,6 +144,158 @@ impl ExplorerWindow {
             self.extra_panes
                 .get(pane_idx - 1)
                 .map_or(&self.shell_parsing_names, |p| &p.shell_parsing_names)
+        }
+    }
+
+    /// Resolves the exact Windows Shell `parsing_name` for row `entry_idx` in `pane_idx`,
+    /// avoiding display-name collisions when multiple Recycle Bin items share identical names.
+    pub(super) fn pane_shell_parsing_at(
+        &self,
+        pane_idx: usize,
+        entry_idx: usize,
+    ) -> Option<String> {
+        let by_idx = if pane_idx == 0 {
+            &self.shell_entry_parsing_by_index
+        } else {
+            &self
+                .extra_panes
+                .get(pane_idx - 1)?
+                .shell_entry_parsing_by_index
+        };
+        if let Some(p) = by_idx.get(entry_idx)
+            && !p.is_empty()
+        {
+            return Some(p.clone());
+        }
+        let entry = self.pane_entries(pane_idx).get(entry_idx)?;
+        self.pane_shell_parsing_names(pane_idx)
+            .get(&entry.name)
+            .cloned()
+    }
+
+    /// Sorts `pane_idx`'s entries according to `(col, dir)`, keeping per-row Shell parsing names
+    /// in exact 1-to-1 alignment when viewing virtual Shell namespaces such as Recycle Bin.
+    pub(super) fn sort_pane_entries(
+        &mut self,
+        pane_idx: usize,
+        col: SortColumn,
+        dir: SortDirection,
+    ) {
+        let interner = Arc::clone(&self.interner);
+        let has_by_idx = if pane_idx == 0 {
+            self.shell_entry_parsing_by_index.len() == self.entries.len()
+                && !self.shell_entry_parsing_by_index.is_empty()
+        } else {
+            self.extra_panes.get(pane_idx - 1).is_some_and(|p| {
+                p.shell_entry_parsing_by_index.len() == p.entries.len()
+                    && !p.shell_entry_parsing_by_index.is_empty()
+            })
+        };
+
+        if has_by_idx {
+            let entries_vec = Arc::unwrap_or_clone(std::mem::take(self.pane_entries_mut(pane_idx)));
+            let parsing_vec = if pane_idx == 0 {
+                std::mem::take(&mut self.shell_entry_parsing_by_index)
+            } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                std::mem::take(&mut p.shell_entry_parsing_by_index)
+            } else {
+                Vec::new()
+            };
+            let mut paired: Vec<(FileEntry, String)> =
+                entries_vec.into_iter().zip(parsing_vec).collect();
+            sort_entries_by_key(&mut paired, |item| &item.0, col, dir, true, &interner);
+            let (sorted_entries, sorted_parsing): (Vec<FileEntry>, Vec<String>) =
+                paired.into_iter().unzip();
+            *self.pane_entries_mut(pane_idx) = Arc::new(sorted_entries);
+            if pane_idx == 0 {
+                self.shell_entry_parsing_by_index = sorted_parsing;
+            } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                p.shell_entry_parsing_by_index = sorted_parsing;
+            }
+        } else {
+            let entries = Arc::make_mut(self.pane_entries_mut(pane_idx));
+            sort_entries(entries, col, dir, true, &interner);
+        }
+    }
+
+    /// Removes permanently deleted Recycle Bin entries in place across all open Recycle Bin panes
+    /// for instant 0ms UI feedback without forcing a full COM re-enumeration.
+    pub(super) fn remove_shell_entries_by_parsing(&mut self, deleted: &HashSet<String>) {
+        if deleted.is_empty() {
+            return;
+        }
+        let deleted_lower: HashSet<String> =
+            deleted.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let pane_count = self.pane_count();
+        for pidx in 0..pane_count {
+            let is_shell = matches!(self.pane_location(pidx), Some(Location::Shell { .. }));
+            if !is_shell {
+                continue;
+            }
+            let old_entries = Arc::unwrap_or_clone(std::mem::take(self.pane_entries_mut(pidx)));
+            let old_by_idx = if pidx == 0 {
+                std::mem::take(&mut self.shell_entry_parsing_by_index)
+            } else if let Some(p) = self.extra_panes.get_mut(pidx - 1) {
+                std::mem::take(&mut p.shell_entry_parsing_by_index)
+            } else {
+                Vec::new()
+            };
+            let old_map = Arc::clone(self.pane_shell_parsing_names(pidx));
+
+            let mut new_entries = Vec::with_capacity(old_entries.len());
+            let mut new_by_idx = Vec::with_capacity(old_by_idx.len());
+            let mut new_map: HashMap<CompactString, String> =
+                HashMap::with_capacity(old_entries.len());
+
+            for (i, entry) in old_entries.into_iter().enumerate() {
+                let parsing = old_by_idx
+                    .get(i)
+                    .cloned()
+                    .or_else(|| old_map.get(&entry.name).cloned())
+                    .unwrap_or_default();
+                if deleted_lower.contains(&parsing.to_ascii_lowercase()) {
+                    continue;
+                }
+                if !parsing.is_empty() {
+                    new_map.insert(entry.name.clone(), parsing.clone());
+                }
+                new_entries.push(entry);
+                new_by_idx.push(parsing);
+            }
+
+            *self.pane_entries_mut(pidx) = Arc::new(new_entries);
+            if pidx == 0 {
+                self.shell_parsing_names = Arc::new(new_map);
+                self.shell_entry_parsing_by_index = new_by_idx;
+            } else if let Some(p) = self.extra_panes.get_mut(pidx - 1) {
+                p.shell_parsing_names = Arc::new(new_map);
+                p.shell_entry_parsing_by_index = new_by_idx;
+            }
+            self.clear_pane_selection(pidx);
+        }
+    }
+
+    /// Clears all entries in any open Recycle Bin pane immediately after emptying the Recycle Bin.
+    pub(super) fn clear_recycle_bin_panes(&mut self) {
+        let pane_count = self.pane_count();
+        for pidx in 0..pane_count {
+            let is_rb = matches!(
+                self.pane_location(pidx),
+                Some(Location::Shell { parsing_name, .. })
+                    if parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
+            );
+            if !is_rb {
+                continue;
+            }
+            *self.pane_entries_mut(pidx) = Arc::new(Vec::new());
+            if pidx == 0 {
+                self.shell_parsing_names = Arc::new(HashMap::new());
+                self.shell_entry_parsing_by_index.clear();
+            } else if let Some(p) = self.extra_panes.get_mut(pidx - 1) {
+                p.shell_parsing_names = Arc::new(HashMap::new());
+                p.shell_entry_parsing_by_index.clear();
+            }
+            self.clear_pane_selection(pidx);
         }
     }
 
@@ -412,6 +567,7 @@ impl ExplorerWindow {
             tab,
             entries: Arc::new(Vec::new()),
             shell_parsing_names: Arc::new(HashMap::new()),
+            shell_entry_parsing_by_index: Vec::new(),
             loaded_location: None,
             watcher: None,
             scan_gen: Arc::new(AtomicU64::new(0)),
@@ -575,9 +731,11 @@ impl ExplorerWindow {
             if pane_idx == 0 {
                 self.entries = Arc::new(Vec::new());
                 self.shell_parsing_names = Arc::new(HashMap::new());
+                self.shell_entry_parsing_by_index.clear();
             } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
                 p.entries = Arc::new(Vec::new());
                 p.shell_parsing_names = Arc::new(HashMap::new());
+                p.shell_entry_parsing_by_index.clear();
             }
             self.pane_file_list(pane_idx)
                 .scroll_handle
@@ -767,8 +925,9 @@ impl ExplorerWindow {
             });
 
         cx.spawn_in(window, async move |this, cx| {
-            let mut staged_files: Vec<FileEntry> = Vec::new();
+            let mut staged_pairs: Vec<(FileEntry, String)> = Vec::new();
             let mut staged_map: HashMap<CompactString, String> = HashMap::new();
+            let mut published_initial = false;
             loop {
                 let mut batches = Vec::new();
                 let mut disconnected = false;
@@ -787,27 +946,41 @@ impl ExplorerWindow {
                     let mut received_any = false;
                     for batch in batches {
                         for se in batch {
-                            staged_map.insert(se.file.name.clone(), se.parsing_name);
-                            staged_files.push(se.file);
+                            staged_map.insert(se.file.name.clone(), se.parsing_name.clone());
+                            staged_pairs.push((se.file, se.parsing_name));
                             received_any = true;
                         }
                     }
 
-                    let stream_err = if disconnected && staged_files.is_empty() {
+                    let stream_err = if disconnected && staged_pairs.is_empty() {
                         err_rx.try_recv().ok()
                     } else {
                         None
                     };
 
-                    let snapshot_files = if received_any || disconnected {
-                        let mut sorted = staged_files.clone();
-                        sort_entries(&mut sorted, sort_col, sort_dir, true, &interner);
-                        Some(Arc::new(sorted))
-                    } else {
-                        None
-                    };
-                    let snapshot_map = if received_any || disconnected {
-                        Some(Arc::new(staged_map.clone()))
+                    // Publish once early for fast first paint (and live updates for small Network
+                    // views), then sort once cleanly on disconnect to avoid O(N^2 log N) re-sorts
+                    // on large Recycle Bins.
+                    let should_publish = disconnected
+                        || (received_any && (!published_initial || staged_pairs.len() <= 128));
+                    let snapshot = if should_publish {
+                        published_initial = true;
+                        let mut pairs = if disconnected {
+                            std::mem::take(&mut staged_pairs)
+                        } else {
+                            staged_pairs.clone()
+                        };
+                        sort_entries_by_key(
+                            &mut pairs,
+                            |p| &p.0,
+                            sort_col,
+                            sort_dir,
+                            true,
+                            &interner,
+                        );
+                        let (files, by_idx): (Vec<FileEntry>, Vec<String>) =
+                            pairs.into_iter().unzip();
+                        Some((Arc::new(files), by_idx, Arc::new(staged_map.clone())))
                     } else {
                         None
                     };
@@ -820,14 +993,14 @@ impl ExplorerWindow {
                             if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
                                 return;
                             }
-                            if let Some(map) = snapshot_map {
+                            if let Some((entries, by_idx, map)) = snapshot {
                                 if pidx == 0 {
                                     view.shell_parsing_names = map;
+                                    view.shell_entry_parsing_by_index = by_idx;
                                 } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
                                     p.shell_parsing_names = map;
+                                    p.shell_entry_parsing_by_index = by_idx;
                                 }
-                            }
-                            if let Some(entries) = snapshot_files {
                                 *view.pane_entries_mut(pidx) = entries;
                             }
                             if disconnected {

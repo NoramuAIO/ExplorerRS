@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::sync::mpsc::TryRecvError;
 use std::time::Duration;
 
@@ -279,6 +279,13 @@ pub(super) struct PendingDeleteConfirmation {
     pub(super) permanent: bool,
 }
 
+/// Live progress indicator state for background deletions or Recycle Bin emptying.
+pub(super) struct BusyOperationState {
+    pub(super) label_key: TextKey,
+    pub(super) done: Arc<AtomicUsize>,
+    pub(super) total: usize,
+}
+
 struct WindowDropSink {
     tx: Sender<OleDropEvent>,
 }
@@ -314,6 +321,7 @@ pub struct ExplorerWindow {
     services: SharedServices,
     entries: Arc<Vec<FileEntry>>,
     shell_parsing_names: Arc<HashMap<CompactString, String>>,
+    shell_entry_parsing_by_index: Vec<String>,
     loaded_location: Option<Location>,
     interner: Arc<ExtInterner>,
     watcher: Option<DirWatcher>,
@@ -323,6 +331,7 @@ pub struct ExplorerWindow {
     load_error_is_access_denied: bool,
     pending_refresh: bool,
     pending_delete: Option<PendingDeleteConfirmation>,
+    busy_op: Option<BusyOperationState>,
     properties_modal: Option<PropertiesModalState>,
     access_denied_modal: Option<AccessDeniedModalState>,
     extra_panes: Vec<SplitPane>,
@@ -598,6 +607,7 @@ impl ExplorerWindow {
             services,
             entries: Arc::new(Vec::new()),
             shell_parsing_names: Arc::new(HashMap::new()),
+            shell_entry_parsing_by_index: Vec::new(),
             loaded_location: None,
             interner,
             watcher: None,
@@ -607,6 +617,7 @@ impl ExplorerWindow {
             load_error_is_access_denied: false,
             pending_refresh: false,
             pending_delete: None,
+            busy_op: None,
             properties_modal: None,
             access_denied_modal: None,
             extra_panes: Vec::new(),

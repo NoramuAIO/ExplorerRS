@@ -355,6 +355,8 @@ pub struct ShellMenuRequestPayload {
     pub screen_y: i32,
     /// Target filesystem paths for the classic Windows Shell context menu.
     pub paths: Vec<PathBuf>,
+    /// Whether the classic Windows Shell menu should render in Windows Dark Mode.
+    pub dark_mode: bool,
 }
 
 /// Executes a prepared `explorer-shell-helper` [`Command`] with `payload` piped to stdin.
@@ -3514,6 +3516,7 @@ mod tests {
                 screen_x: 100,
                 screen_y: 200,
                 paths: vec![PathBuf::from(r"C:\test.txt")],
+                dark_mode: true,
             };
 
             let result = run_shell_menu_command(&mut cmd, &payload);

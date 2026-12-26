@@ -19,6 +19,9 @@ pub struct ShellMenuRequest {
     pub screen_y: i32,
     /// Target filesystem paths for the context menu.
     pub paths: Vec<PathBuf>,
+    /// Optional dark-mode override matching the caller's Fluent 2 theme (`None` = follow Windows).
+    #[serde(default)]
+    pub dark_mode: Option<bool>,
 }
 
 /// Parses a JSON-encoded [`ShellMenuRequest`] from standard input.
@@ -83,8 +86,9 @@ mod win32 {
     use anyhow::{Context as _, Result};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
     use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
     use windows::Win32::UI::Shell::Common::ITEMIDLIST;
     use windows::Win32::UI::Shell::{
         CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, IContextMenu,
@@ -93,10 +97,10 @@ mod win32 {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        GWLP_USERDATA, GetWindowLongPtrW, HMENU, HWND_MESSAGE, PostMessageW, RegisterClassW,
-        SW_SHOWNORMAL, SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        TrackPopupMenuEx, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DRAWITEM, WM_INITMENUPOPUP,
-        WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW,
+        GWLP_USERDATA, GetWindowLongPtrW, HMENU, PostMessageW, RegisterClassW, SW_SHOWNORMAL,
+        SetForegroundWindow, SetWindowLongPtrW, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx,
+        WM_DRAWITEM, WM_INITMENUPOPUP, WM_MEASUREITEM, WM_MENUCHAR, WM_NULL, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{Interface as _, PCSTR, PCWSTR, w};
 
@@ -198,11 +202,75 @@ mod win32 {
         }
     }
 
+    fn system_prefers_dark_mode() -> bool {
+        let mut value: u32 = 1;
+        let mut size = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+        // SAFETY: `RegGetValueW` writes a DWORD into `value` when the key exists.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+                w!("AppsUseLightTheme"),
+                RRF_RT_REG_DWORD,
+                None,
+                Some((&raw mut value).cast::<c_void>()),
+                Some(&raw mut size),
+            )
+        };
+        status.is_ok() && value == 0
+    }
+
+    fn apply_menu_dark_mode(helper_hwnd: HWND, dark_mode: bool) {
+        type AllowDarkModeForWindowFn = unsafe extern "system" fn(HWND, i32) -> i32;
+        type SetPreferredAppModeFn = unsafe extern "system" fn(i32) -> i32;
+        type RefreshImmersiveColorPolicyStateFn = unsafe extern "system" fn();
+        type FlushMenuThemesFn = unsafe extern "system" fn();
+
+        // SAFETY: `uxtheme.dll` is a core Windows system DLL; ordinals 104/133/135/136 are the
+        // standard Windows 10 1903+ / Windows 11 Win32 dark-menu theme APIs.
+        let Ok(uxtheme) = (unsafe { LoadLibraryW(w!("uxtheme.dll")) }) else {
+            return;
+        };
+        // SAFETY: Ordinal 135 = `SetPreferredAppMode(2 = ForceDark, 3 = ForceLight)`.
+        if let Some(raw_fn) = unsafe { GetProcAddress(uxtheme, PCSTR(135usize as *const u8)) } {
+            // SAFETY: Validated Win10/11 signature for uxtheme ordinal 135.
+            let set_preferred: SetPreferredAppModeFn = unsafe { std::mem::transmute(raw_fn) };
+            let _ = unsafe { set_preferred(if dark_mode { 2 } else { 3 }) };
+        }
+        // SAFETY: Ordinal 104 = `RefreshImmersiveColorPolicyState()`.
+        if let Some(raw_refresh) = unsafe { GetProcAddress(uxtheme, PCSTR(104usize as *const u8)) }
+        {
+            // SAFETY: Validated Win10/11 signature for uxtheme ordinal 104.
+            let refresh_policy: RefreshImmersiveColorPolicyStateFn =
+                unsafe { std::mem::transmute(raw_refresh) };
+            unsafe { refresh_policy() };
+        }
+        // SAFETY: Ordinal 133 = `AllowDarkModeForWindow(HWND, BOOL)`.
+        if !helper_hwnd.is_invalid()
+            && let Some(raw_allow) =
+                unsafe { GetProcAddress(uxtheme, PCSTR(133usize as *const u8)) }
+        {
+            // SAFETY: Validated Win10/11 signature for uxtheme ordinal 133.
+            let allow_wnd: AllowDarkModeForWindowFn = unsafe { std::mem::transmute(raw_allow) };
+            let _ = unsafe { allow_wnd(helper_hwnd, i32::from(dark_mode)) };
+        }
+        // SAFETY: Ordinal 136 = `FlushMenuThemes()`.
+        if let Some(raw_flush) = unsafe { GetProcAddress(uxtheme, PCSTR(136usize as *const u8)) } {
+            // SAFETY: Validated Win10/11 signature for uxtheme ordinal 136.
+            let flush_menus: FlushMenuThemesFn = unsafe { std::mem::transmute(raw_flush) };
+            unsafe { flush_menus() };
+        }
+    }
+
     /// Displays the Windows shell context menu for `request.paths` and invokes the chosen command.
     pub fn show_context_menu(request: &ShellMenuRequest, _parent_dir: &Path) -> Result<()> {
+        let use_dark = request.dark_mode.unwrap_or_else(system_prefers_dark_mode);
+        apply_menu_dark_mode(HWND::default(), use_dark);
+
         let _ole = OleInitGuard::new()?;
 
-        let helper_hwnd = create_message_window()?;
+        let helper_hwnd = create_helper_window(request.screen_x, request.screen_y)?;
+        apply_menu_dark_mode(helper_hwnd.0, use_dark);
         let pidls: Vec<OwnedPidl> = request
             .paths
             .iter()
@@ -314,7 +382,7 @@ mod win32 {
         Ok(())
     }
 
-    fn create_message_window() -> Result<OwnedWindow> {
+    fn create_helper_window(screen_x: i32, screen_y: i32) -> Result<OwnedWindow> {
         let class_name = w!("ExplorerShellHelperMsgWnd");
         // SAFETY: `GetModuleHandleW(None)` returns the current executable's HMODULE.
         let hinstance = unsafe { GetModuleHandleW(None) }.context("GetModuleHandleW failed")?;
@@ -329,24 +397,26 @@ mod win32 {
         // SAFETY: `wnd_class` has a valid `lpfnWndProc` and static `lpszClassName`.
         unsafe { RegisterClassW(&raw const wnd_class) };
 
-        // SAFETY: Creates a hidden `HWND_MESSAGE` window for forwarding menu messages.
+        // SAFETY: Creates an invisible 0x0 top-level tool popup window (never shown via
+        // `ShowWindow`) so `SetForegroundWindow`, `AllowDarkModeForWindow`, and owner-drawn
+        // `IContextMenu2`/`IContextMenu3` dark-mode menus work reliably on Windows 11.
         let hwnd = unsafe {
             CreateWindowExW(
-                WINDOW_EX_STYLE(0),
+                WS_EX_TOOLWINDOW,
                 class_name,
                 w!(""),
-                WINDOW_STYLE(0),
+                WS_POPUP,
+                screen_x,
+                screen_y,
                 0,
                 0,
-                0,
-                0,
-                Some(HWND_MESSAGE),
+                None,
                 None,
                 Some(hinstance.into()),
                 None,
             )
         }
-        .context("CreateWindowExW(HWND_MESSAGE) failed")?;
+        .context("CreateWindowExW(helper) failed")?;
 
         Ok(OwnedWindow(hwnd))
     }
@@ -458,6 +528,29 @@ mod tests {
             ];
             validate_paths_share_parent(&mismatched_paths)
                 .expect_err("paths with different parents must be rejected");
+        }
+
+        #[test]
+        fn parses_optional_dark_mode_override() {
+            let dark_json = r#"{
+                "owner_hwnd": 42,
+                "screen_x": 100,
+                "screen_y": 200,
+                "paths": ["C:\\Temp\\a.txt"],
+                "dark_mode": true
+            }"#;
+            let dark_req = parse_request(dark_json).expect("dark_mode payload should parse");
+            assert_eq!(dark_req.dark_mode, Some(true));
+
+            let default_json = r#"{
+                "owner_hwnd": 42,
+                "screen_x": 100,
+                "screen_y": 200,
+                "paths": ["C:\\Temp\\a.txt"]
+            }"#;
+            let default_req =
+                parse_request(default_json).expect("omitted dark_mode should default");
+            assert_eq!(default_req.dark_mode, None);
         }
     }
 }

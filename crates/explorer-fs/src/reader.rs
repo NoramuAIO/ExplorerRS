@@ -972,7 +972,7 @@ pub fn stream_shell_namespace(
         path: Some(PathBuf::from(parsing_name)),
     })?;
 
-    let mut pending = Vec::with_capacity(32);
+    let mut pending = Vec::with_capacity(64);
     let mut first_batch_sent = false;
     let mut last_flush = Instant::now();
 
@@ -981,33 +981,38 @@ pub fn stream_shell_namespace(
             return Err(FsError::Cancelled);
         }
 
-        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut batch: [Option<IShellItem>; 64] = std::array::from_fn(|_| None);
         let mut fetched = 0_u32;
         #[expect(
             unsafe_code,
-            reason = "Fetching next child IShellItem from virtual Shell IEnumShellItems"
+            reason = "Batch-fetching child IShellItems from virtual Shell IEnumShellItems"
         )]
-        // SAFETY: `batch` has length 1 and `fetched` is a valid stack output pointer.
+        // SAFETY: `batch` has length 64 and `fetched` is a valid stack output pointer.
         let hr = unsafe { enum_items.Next(&mut batch, Some(&raw mut fetched)) };
         if hr.is_err() || fetched == 0 {
             break;
         }
-        let Some(item) = batch[0].take() else {
-            break;
-        };
 
-        if let Some(entry) = build_shell_entry(&item, is_recycle_bin, false, interner) {
-            pending.push(entry);
-            let flush_threshold = if first_batch_sent { 64 } else { 16 };
-            if pending.len() >= flush_threshold
-                || last_flush.elapsed() >= Duration::from_millis(120)
-            {
-                let to_send = std::mem::take(&mut pending);
-                if sink.send(to_send).is_err() {
-                    return Err(FsError::Cancelled);
+        for slot in batch.iter_mut().take(fetched as usize) {
+            if is_cancelled(generation, current_gen) {
+                return Err(FsError::Cancelled);
+            }
+            let Some(item) = slot.take() else {
+                continue;
+            };
+            if let Some(entry) = build_shell_entry(&item, is_recycle_bin, false, interner) {
+                pending.push(entry);
+                let flush_threshold = if first_batch_sent { 128 } else { 32 };
+                if pending.len() >= flush_threshold
+                    || last_flush.elapsed() >= Duration::from_millis(120)
+                {
+                    let to_send = std::mem::take(&mut pending);
+                    if sink.send(to_send).is_err() {
+                        return Err(FsError::Cancelled);
+                    }
+                    first_batch_sent = true;
+                    last_flush = Instant::now();
                 }
-                first_batch_sent = true;
-                last_flush = Instant::now();
             }
         }
     }
@@ -1414,9 +1419,15 @@ fn build_shell_entry(
     };
 
     let display = shell_item_display_name(item, SIGDN_NORMALDISPLAY)?;
-    let mut child_parsing = shell_item_display_name(item, SIGDN_DESKTOPABSOLUTEPARSING)
-        .or_else(|| shell_item_display_name(item, SIGDN_FILESYSPATH))
-        .unwrap_or_default();
+    let mut child_parsing = if query_fs_props {
+        shell_item_display_name(item, SIGDN_FILESYSPATH)
+            .or_else(|| shell_item_display_name(item, SIGDN_DESKTOPABSOLUTEPARSING))
+            .unwrap_or_default()
+    } else {
+        shell_item_display_name(item, SIGDN_DESKTOPABSOLUTEPARSING)
+            .or_else(|| shell_item_display_name(item, SIGDN_FILESYSPATH))
+            .unwrap_or_default()
+    };
 
     let attr_mask = SFGAO_FOLDER | SFGAO_STREAM | SFGAO_FILESYSTEM;
     #[expect(

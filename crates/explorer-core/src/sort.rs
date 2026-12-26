@@ -115,17 +115,47 @@ pub fn sort_entries(
     folders_first: bool,
     interner: &ExtInterner,
 ) {
-    if entries.len() <= 1 {
+    sort_entries_by_key(entries, |e| e, column, direction, folders_first, interner);
+}
+
+/// Sorts arbitrary `items` in place by extracting a [`FileEntry`] reference via `get_entry` (for
+/// example sorting `(FileEntry, String)` pairs for virtual Shell namespaces so per-row parsing
+/// names stay aligned with duplicate display names).
+pub fn sort_entries_by_key<T>(
+    items: &mut [T],
+    get_entry: impl Fn(&T) -> &FileEntry,
+    column: SortColumn,
+    direction: SortDirection,
+    folders_first: bool,
+    interner: &ExtInterner,
+) {
+    if items.len() <= 1 {
         return;
     }
 
     let ext_cache = if column == SortColumn::Kind {
-        build_extension_cache(entries, interner)
+        let mut cache = HashMap::new();
+        for item in items.iter() {
+            let entry = get_entry(item);
+            if entry.flags.is_dir() || entry.ext_id == ExtId::NONE {
+                continue;
+            }
+            cache.entry(entry.ext_id).or_insert_with(|| {
+                interner
+                    .resolve(entry.ext_id)
+                    .map_or_else(CompactString::default, |ext| {
+                        CompactString::new(ext.to_lowercase())
+                    })
+            });
+        }
+        cache
     } else {
         HashMap::new()
     };
 
-    entries.sort_by(|a, b| {
+    items.sort_by(|lhs, rhs| {
+        let a = get_entry(lhs);
+        let b = get_entry(rhs);
         if folders_first {
             let folder_ord = b.flags.is_dir().cmp(&a.flags.is_dir());
             if folder_ord != Ordering::Equal {
@@ -173,21 +203,6 @@ fn compare_kind_entries(
     let ext_a = ext_cache.get(&a.ext_id).map_or("", CompactString::as_str);
     let ext_b = ext_cache.get(&b.ext_id).map_or("", CompactString::as_str);
     ext_a.cmp(ext_b)
-}
-
-fn build_extension_cache(
-    entries: &[FileEntry],
-    interner: &ExtInterner,
-) -> HashMap<ExtId, CompactString> {
-    let mut cache = HashMap::new();
-    for entry in entries {
-        if !entry.flags.is_dir() && !entry.ext_id.is_none() {
-            cache
-                .entry(entry.ext_id)
-                .or_insert_with(|| interner.resolve(entry.ext_id).unwrap_or_default());
-        }
-    }
-    cache
 }
 
 const fn apply_direction(ord: Ordering, direction: SortDirection) -> Ordering {

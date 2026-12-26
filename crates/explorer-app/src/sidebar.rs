@@ -9,8 +9,7 @@ use compact_str::CompactString;
 use explorer_core::{Locale, TextKey, format_bytes, tr};
 use explorer_fs::{
     DriveInfo, DriveKind, Location, NetworkLocation, QuickAccessKind, known_quick_access_dirs,
-    list_drives, list_network_locations, list_windows_pinned_folders, open_shell_target,
-    open_system_recycle_bin,
+    list_drives, list_network_locations, list_windows_pinned_folders,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -225,18 +224,16 @@ pub fn render_sidebar(
         locale,
         &on_nav,
     );
-    if !state.network_locations.is_empty() {
-        top_sections = render_network_locations_section(
-            top_sections,
-            &state.network_locations,
-            &state.pinned_unc_shares,
-            current_location,
-            theme,
-            locale,
-            &on_nav,
-            &on_unpin_cb,
-        );
-    }
+    top_sections = render_network_locations_section(
+        top_sections,
+        &state.network_locations,
+        &state.pinned_unc_shares,
+        current_location,
+        theme,
+        locale,
+        &on_nav,
+        &on_unpin_cb,
+    );
 
     div()
         .w(px(244.0))
@@ -254,7 +251,12 @@ pub fn render_sidebar(
                 .overflow_y_scroll()
                 .child(top_sections),
         )
-        .child(render_recycle_bin_footer(theme, locale))
+        .child(render_recycle_bin_footer(
+            current_location,
+            theme,
+            locale,
+            &on_nav,
+        ))
         .into_any_element()
 }
 
@@ -554,6 +556,27 @@ fn render_network_locations_section(
                 .bg(rgb(theme.border_subtle)),
         )
         .child(section_header(tr(locale, TextKey::NetworkLocations), theme));
+
+    let network_root_loc = Location::Shell {
+        parsing_name: "shell:NetworkPlacesFolder".to_owned(),
+        display_name: CompactString::from(tr(locale, TextKey::Network)),
+    };
+    let network_root_active = *current_location == network_root_loc;
+    let nav_net_root = Rc::clone(on_nav);
+    container = container.child(
+        sidebar_nav_item(
+            ("net-root-item", 0),
+            AppIcon::Network,
+            palette::NETWORK,
+            tr(locale, TextKey::Network),
+            network_root_active,
+            theme,
+        )
+        .on_click(move |_, window, cx| {
+            nav_net_root(network_root_loc.clone(), window, cx);
+        }),
+    );
+
     for (idx, loc) in locations.iter().enumerate() {
         if loc.is_fs_path {
             let fs_path = PathBuf::from(&loc.target);
@@ -594,25 +617,23 @@ fn render_network_locations_section(
                 nav_cb(target.clone(), window, cx);
             }));
         } else {
-            let shell_target = loc.target.clone();
+            let shell_loc = Location::Shell {
+                parsing_name: loc.target.clone(),
+                display_name: loc.name.clone(),
+            };
+            let is_active = *current_location == shell_loc;
+            let nav_cb = Rc::clone(on_nav);
             container = container.child(
                 sidebar_nav_item(
                     ("net-loc-item", idx),
                     AppIcon::Network,
                     palette::NETWORK,
                     loc.name.to_string(),
-                    false,
+                    is_active,
                     theme,
                 )
-                .child(render_icon(AppIcon::ExternalLink, 12.0, theme.text_muted))
-                .on_click(move |_, _, _| {
-                    if let Err(err) = open_shell_target(&shell_target, None) {
-                        tracing::warn!(
-                            ?err,
-                            target = %shell_target,
-                            "failed to open network location"
-                        );
-                    }
+                .on_click(move |_, window, cx| {
+                    nav_cb(shell_loc.clone(), window, cx);
                 }),
             );
         }
@@ -620,7 +641,19 @@ fn render_network_locations_section(
     container
 }
 
-fn render_recycle_bin_footer(theme: FluentTheme, locale: Locale) -> gpui_kit::Div {
+fn render_recycle_bin_footer(
+    current_location: &Location,
+    theme: FluentTheme,
+    locale: Locale,
+    on_nav: &NavHandler,
+) -> gpui_kit::Div {
+    let recycle_loc = Location::Shell {
+        parsing_name: "shell:RecycleBinFolder".to_owned(),
+        display_name: CompactString::from(tr(locale, TextKey::RecycleBin)),
+    };
+    let is_active = *current_location == recycle_loc;
+    let nav_cb = Rc::clone(on_nav);
+
     div()
         .w_full()
         .px(px(10.0))
@@ -628,45 +661,17 @@ fn render_recycle_bin_footer(theme: FluentTheme, locale: Locale) -> gpui_kit::Di
         .border_t_1()
         .border_color(rgb(theme.border_subtle))
         .child(
-            div()
-                .id("sidebar-recycle-bin")
-                .w_full()
-                .px(px(8.0))
-                .py(px(6.0))
-                .rounded(px(7.0))
-                .cursor_pointer()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .hover(|s| s.bg(theme.hover_bg()))
-                .on_click(|_, _, _| {
-                    if let Err(err) = open_system_recycle_bin() {
-                        tracing::warn!(?err, "failed to open system Recycle Bin");
-                    }
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(9.0))
-                        .child(render_tinted_badge(
-                            AppIcon::Recycle,
-                            24.0,
-                            13.0,
-                            palette::RECYCLE,
-                            theme.dwm_dark,
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(rgb(theme.text_secondary))
-                                .child(tr(locale, TextKey::RecycleBin)),
-                        ),
-                )
-                .child(render_icon(AppIcon::ExternalLink, 12.0, theme.text_muted)),
+            sidebar_nav_item(
+                ("sidebar-recycle-bin", 0),
+                AppIcon::Recycle,
+                palette::RECYCLE,
+                tr(locale, TextKey::RecycleBin),
+                is_active,
+                theme,
+            )
+            .on_click(move |_, window, cx| {
+                nav_cb(recycle_loc.clone(), window, cx);
+            }),
         )
 }
 

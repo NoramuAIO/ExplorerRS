@@ -26,13 +26,30 @@ pub enum Location {
     Fs(PathBuf),
     /// The virtual "This PC" view displaying logical drives and capacity bars.
     ThisPc,
-    /// A read-only directory view inside a `.zip` archive.
+    /// A read-only directory view inside an archive (`.zip`, `.rar`, `.7z`, `.tar`, etc.).
     ZipArchive {
-        /// Path to the host `.zip` archive on disk.
+        /// Path to the host archive on disk.
         archive_path: PathBuf,
         /// Forward-slash-delimited directory prefix inside the archive (empty for archive root).
         inner_dir: CompactString,
     },
+    /// A virtual Windows Shell namespace folder (Recycle Bin, Network neighborhood, Media Servers,
+    /// MTP devices, etc.) browsed natively inside `ExplorerRS`.
+    Shell {
+        /// Windows Shell parsing name (for example `"shell:RecycleBinFolder"` or `"::{...}"`).
+        parsing_name: String,
+        /// Human-readable display title shown in tabs and breadcrumbs.
+        display_name: CompactString,
+    },
+}
+
+/// Entry enumerated inside a virtual Windows Shell namespace ([`Location::Shell`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellEntry {
+    /// Standardized file/folder metadata for sorting and list rendering.
+    pub file: FileEntry,
+    /// Windows Shell parsing name used to navigate deeper into subfolders or invoke shell verbs.
+    pub parsing_name: String,
 }
 
 /// Compact 2-byte handle identifying an interned lowercase file extension.

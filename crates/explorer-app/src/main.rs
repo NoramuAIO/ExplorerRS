@@ -1,5 +1,7 @@
 //! `ExplorerRS` GPUI desktop application entry point.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 mod ai_drawer;
 mod file_list;
 mod icons;
@@ -79,6 +81,9 @@ impl CliArgs {
 
 fn main() -> Result<()> {
     let cli = CliArgs::parse();
+    if cli.measure_idle_ram {
+        crate::win32_chrome::attach_parent_console_if_available();
+    }
     let settings = if let Some(settings_path) = default_settings_path() {
         match load_settings(&settings_path) {
             Ok(loaded) => loaded,

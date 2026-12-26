@@ -70,6 +70,7 @@ pub fn tab_title(location: &Location, locale: Locale) -> String {
                 || path.to_string_lossy().into_owned(),
                 |name| name.to_string_lossy().into_owned(),
             ),
+        Location::Shell { display_name, .. } => display_name.to_string(),
         Location::ZipArchive {
             archive_path,
             inner_dir,

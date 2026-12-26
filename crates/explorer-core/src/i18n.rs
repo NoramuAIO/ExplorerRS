@@ -135,8 +135,10 @@ define_text_keys! {
     SearchScopePinnedFolders => ("Sabitlenen Klasörler", "Pinned Folders"),
     /// Search results parent location column header.
     ColumnLocation => ("Konum", "Location"),
+    /// Progress state message while a search is running.
+    Searching => ("Aranıyor...", "Searching..."),
     /// Empty-state message when a search yields no matches.
-    SearchNoResults => ("Sonuç bulunamadı", "No results found"),
+    SearchNoResults => ("Dosya bulunamadı", "No files found"),
     /// Context menu action to open the parent folder of a search result.
     OpenFileLocation => ("Dosya konumunu aç", "Open file location"),
     /// Status bar badge when the current folder's hot search index is warm.
@@ -168,13 +170,25 @@ define_text_keys! {
     NetworkShares => ("Ağ Paylaşımları", "Network Shares"),
     /// Section header for Windows Network Locations (mapped drives, `NetHood`, media/network servers).
     NetworkLocations => ("Ağ Konumları", "Network locations"),
+    /// Windows Network neighborhood browsing entry.
+    Network => ("Ağ", "Network"),
     /// System Recycle Bin shortcut label.
     RecycleBin => ("Geri Dönüşüm Kutusu", "Recycle Bin"),
+    /// Context menu action to empty the Windows Recycle Bin.
+    EmptyRecycleBin => ("Geri Dönüşüm Kutusu'nu Boşalt", "Empty Recycle Bin"),
+    /// Context menu action to restore a deleted item from Recycle Bin.
+    RestoreItem => ("Geri Yükle", "Restore"),
 
     /// Create a new folder action.
     NewFolder => ("Yeni Klasör", "New Folder"),
     /// Open selected item action.
     Open => ("Aç", "Open"),
+    /// Open selected folder in a new explorer tab.
+    OpenInNewTab => ("Yeni Sekmede Aç", "Open in New Tab"),
+    /// Copy selected file or folder path to the clipboard.
+    CopyPath => ("Yolu Kopyala", "Copy Path"),
+    /// Extract selected archive in place.
+    ExtractHere => ("Buraya Ayıkla", "Extract Here"),
     /// Cut selected items action.
     Cut => ("Kes", "Cut"),
     /// Copy selected items action.

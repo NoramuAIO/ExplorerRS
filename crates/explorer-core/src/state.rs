@@ -593,6 +593,7 @@ fn parent_location(location: &Location) -> Option<Location> {
     match location {
         Location::ThisPc => None,
         Location::Fs(path) => parent_fs_location(path),
+        Location::Shell { .. } => Some(Location::ThisPc),
         Location::ZipArchive {
             archive_path,
             inner_dir,

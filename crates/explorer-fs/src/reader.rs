@@ -26,22 +26,25 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::Debug::{
     SEM_FAILCRITICALERRORS, SetThreadErrorMode, THREAD_ERROR_MODE,
 };
-use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER};
+use windows::Win32::System::SystemServices::{
+    SFGAO_FILESYSTEM, SFGAO_FLAGS, SFGAO_FOLDER, SFGAO_STREAM,
+};
 use windows::Win32::System::WindowsProgramming::{
     DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOTE, DRIVE_REMOVABLE,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_ComputerFolder, FOLDERID_Desktop, FOLDERID_Documents,
-    FOLDERID_Downloads, FOLDERID_Music, FOLDERID_NetHood, FOLDERID_Pictures, FOLDERID_Videos,
-    IEnumShellItems, IShellItem, IShellItem2, IShellLinkW, KF_FLAG_DEFAULT,
-    SHCreateItemFromParsingName, SHGetKnownFolderItem, SHGetKnownFolderPath,
-    SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellLink,
+    FOLDERID_Downloads, FOLDERID_Music, FOLDERID_NetHood, FOLDERID_NetworkFolder,
+    FOLDERID_Pictures, FOLDERID_RecycleBinFolder, FOLDERID_Videos, IEnumShellItems, IShellItem,
+    IShellItem2, IShellLinkW, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetKnownFolderItem,
+    SHGetKnownFolderPath, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY,
+    ShellLink,
 };
 use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, FsError, NetworkLocation,
-    QuickAccessKind, to_extended_win32_path,
+    QuickAccessKind, ShellEntry, to_extended_win32_path,
 };
 
 const BACKSLASH: u16 = b'\\' as u16;
@@ -705,6 +708,331 @@ fn probe_drive(letter: u8) -> DriveInfo {
         total_bytes,
         free_bytes,
     }
+}
+
+/// Zero-channel, low-allocation Win32 directory visitor using `FindFirstFileExW`
+/// (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`) designed for ultra-fast parallel search.
+///
+/// Reuses caller-provided scratch buffers and skips `ExtInterner` lock acquisition completely.
+/// Returning `false` from `visitor` stops scanning the directory immediately.
+///
+/// # Errors
+///
+/// Returns [`FsError::InvalidPath`] or [`FsError::Win32`] if `dir` cannot be enumerated.
+pub fn visit_directory_fast<F>(
+    dir: &Path,
+    name_scratch: &mut String,
+    fold_scratch: &mut String,
+    mut visitor: F,
+) -> Result<(), FsError>
+where
+    F: FnMut(&str, &str, EntryFlags, u64, i64) -> bool,
+{
+    let pattern = build_search_pattern(dir)?;
+    let mut find_data = WIN32_FIND_DATAW::default();
+
+    #[expect(
+        unsafe_code,
+        reason = "Fast Win32 FindFirstFileExW directory scan with FindExInfoBasic and LARGE_FETCH"
+    )]
+    // SAFETY: `pattern` is NUL-terminated UTF-16 and `find_data` is zero-initialized.
+    let raw_handle = unsafe {
+        FindFirstFileExW(
+            PCWSTR(pattern.as_ptr()),
+            FindExInfoBasic,
+            (&raw mut find_data).cast(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    };
+
+    let handle = match raw_handle {
+        Ok(h) => FindHandle(h),
+        Err(err) => {
+            let code = win32_code_from_error(&err);
+            if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_NO_MORE_FILES.0 {
+                return Ok(());
+            }
+            return Err(FsError::Win32 {
+                api: "FindFirstFileExW",
+                code,
+                path: Some(dir.to_path_buf()),
+            });
+        }
+    };
+
+    loop {
+        let name_len = find_data
+            .cFileName
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name_utf16 = &find_data.cFileName[..name_len];
+
+        if !name_utf16.is_empty() && name_utf16 != [DOT] && name_utf16 != [DOT, DOT] {
+            let mut flags = EntryFlags::from_win32_attrs(find_data.dwFileAttributes);
+            if flags.contains(EntryFlags::REPARSE)
+                && find_data.dwReserved0 == IO_REPARSE_TAG_SYMLINK
+            {
+                flags |= EntryFlags::SYMLINK;
+            }
+            decode_utf16_into_scratch(name_utf16, name_scratch, fold_scratch);
+            let is_dir = flags.is_dir();
+            let size = if is_dir {
+                0
+            } else {
+                (u64::from(find_data.nFileSizeHigh) << 32) | u64::from(find_data.nFileSizeLow)
+            };
+            let modified_ns = filetime_to_unix_ns(find_data.ftLastWriteTime);
+            if !visitor(
+                name_scratch.as_str(),
+                fold_scratch.as_str(),
+                flags,
+                size,
+                modified_ns,
+            ) {
+                break;
+            }
+        }
+
+        #[expect(
+            unsafe_code,
+            reason = "Advancing fast Win32 directory enumeration handle via FindNextFileW"
+        )]
+        // SAFETY: `handle.0` is an open `FindFirstFileExW` handle and `find_data` is valid.
+        match unsafe { FindNextFileW(handle.0, &raw mut find_data) } {
+            Ok(()) => {}
+            Err(err) => {
+                let code = win32_code_from_error(&err);
+                if code == ERROR_NO_MORE_FILES.0 {
+                    break;
+                }
+                return Err(FsError::Win32 {
+                    api: "FindNextFileW",
+                    code,
+                    path: Some(dir.to_path_buf()),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn decode_utf16_into_scratch(utf16: &[u16], name_scratch: &mut String, fold_scratch: &mut String) {
+    name_scratch.clear();
+    fold_scratch.clear();
+
+    let mut ascii_end = 0;
+    for &unit in utf16 {
+        if let Ok(byte) = u8::try_from(unit)
+            && byte.is_ascii()
+        {
+            name_scratch.push(char::from(byte));
+            fold_scratch.push(char::from(byte.to_ascii_lowercase()));
+            ascii_end += 1;
+        } else {
+            break;
+        }
+    }
+
+    if ascii_end < utf16.len() {
+        for decoded in char::decode_utf16(utf16[ascii_end..].iter().copied()) {
+            let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+            name_scratch.push(ch);
+            if ch.is_ascii() {
+                fold_scratch.push(ch.to_ascii_lowercase());
+            } else {
+                for lower in ch.to_lowercase() {
+                    fold_scratch.push(lower);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a Windows `.lnk` shortcut file's target path via `IShellLinkW`, returning `None` if
+/// the shortcut does not point to a filesystem path or cannot be parsed.
+#[must_use]
+pub fn resolve_shortcut_target(lnk_path: &Path) -> Option<PathBuf> {
+    let _com = ComApartmentGuard::init_sta()?;
+    resolve_shell_link_target(lnk_path).map(PathBuf::from)
+}
+
+/// Enumerates child items of a virtual Windows Shell namespace folder (such as
+/// `"shell:RecycleBinFolder"`, `"shell:NetworkPlacesFolder"`, UPnP/DLNA Media Servers, or MTP
+/// devices) via `IShellItem` and `BHID_EnumItems`.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `parsing_name` is empty or contains an interior NUL.
+/// - Returns [`FsError::Win32`] if COM initialization, shell item binding, or enumeration fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Enumerates virtual Windows Shell namespaces with size and modification date properties"
+)]
+pub fn list_shell_namespace(
+    parsing_name: &str,
+    interner: &ExtInterner,
+) -> Result<Vec<ShellEntry>, FsError> {
+    // `System.Size` (`PKEY_Size`: `{B725F130-47EF-101A-A5F1-02608C9EEBAC}`, PID 12).
+    const PKEY_SIZE: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xB725_F130_47EF_101A_A5F1_0260_8C9E_EBAC),
+        pid: 12,
+    };
+    // `System.DateModified` (`PKEY_DateModified`: `{B725F130-47EF-101A-A5F1-02608C9EEBAC}`, PID 14).
+    const PKEY_DATE_MODIFIED: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xB725_F130_47EF_101A_A5F1_0260_8C9E_EBAC),
+        pid: 14,
+    };
+
+    if parsing_name.is_empty() || parsing_name.contains('\0') {
+        return Err(FsError::InvalidPath(PathBuf::from(parsing_name)));
+    }
+
+    let Some(_com) = ComApartmentGuard::init_sta() else {
+        return Err(FsError::Win32 {
+            api: "CoInitializeEx",
+            code: 0,
+            path: Some(PathBuf::from(parsing_name)),
+        });
+    };
+
+    let folder_item: IShellItem = if parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder") {
+        #[expect(
+            unsafe_code,
+            reason = "Opening FOLDERID_RecycleBinFolder shell item for native Recycle Bin browsing"
+        )]
+        // SAFETY: STA COM is active and `FOLDERID_RecycleBinFolder` is a valid known-folder GUID.
+        unsafe {
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+        }
+    } else if parsing_name.eq_ignore_ascii_case("shell:NetworkPlacesFolder") {
+        #[expect(
+            unsafe_code,
+            reason = "Opening FOLDERID_NetworkFolder shell item for native Network browsing"
+        )]
+        // SAFETY: STA COM is active and `FOLDERID_NetworkFolder` is a valid known-folder GUID.
+        unsafe {
+            SHGetKnownFolderItem(&FOLDERID_NetworkFolder, KF_FLAG_DEFAULT, None)
+        }
+    } else {
+        let mut wide: Vec<u16> = parsing_name.encode_utf16().collect();
+        wide.push(0);
+        #[expect(
+            unsafe_code,
+            reason = "Binding virtual Windows Shell parsing name to IShellItem"
+        )]
+        // SAFETY: `wide` is NUL-terminated UTF-16 and STA COM is active on this thread.
+        unsafe {
+            SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)
+        }
+    }
+    .map_err(|err| FsError::Win32 {
+        api: "SHCreateItemFromParsingName",
+        code: win32_code_from_error(&err),
+        path: Some(PathBuf::from(parsing_name)),
+    })?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Enumerating child items inside a virtual Shell folder via BHID_EnumItems"
+    )]
+    // SAFETY: `folder_item` is a valid `IShellItem` COM pointer and `BHID_EnumItems` is a valid BHID.
+    let enum_items: IEnumShellItems = unsafe { folder_item.BindToHandler(None, &BHID_EnumItems) }
+        .map_err(|err| FsError::Win32 {
+        api: "IShellItem::BindToHandler(BHID_EnumItems)",
+        code: win32_code_from_error(&err),
+        path: Some(PathBuf::from(parsing_name)),
+    })?;
+
+    let mut entries = Vec::new();
+    let folder_stream_mask = SFGAO_FOLDER | SFGAO_STREAM;
+
+    loop {
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0_u32;
+        #[expect(
+            unsafe_code,
+            reason = "Fetching next child IShellItem from virtual Shell IEnumShellItems"
+        )]
+        // SAFETY: `batch` has length 1 and `fetched` is a valid stack output pointer.
+        let hr = unsafe { enum_items.Next(&mut batch, Some(&raw mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = batch[0].take() else {
+            break;
+        };
+
+        let Some(display) = shell_item_display_name(&item, SIGDN_NORMALDISPLAY) else {
+            continue;
+        };
+        let child_parsing = shell_item_display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING)
+            .or_else(|| shell_item_display_name(&item, SIGDN_FILESYSPATH))
+            .unwrap_or_default();
+
+        #[expect(
+            unsafe_code,
+            reason = "Querying SFGAO_FOLDER | SFGAO_STREAM attributes on Shell child item"
+        )]
+        // SAFETY: `item` is a valid `IShellItem` COM interface pointer.
+        let attrs = unsafe { item.GetAttributes(folder_stream_mask) }.unwrap_or(SFGAO_FLAGS(0));
+        let is_dir =
+            (attrs & SFGAO_FOLDER) != SFGAO_FLAGS(0) && (attrs & SFGAO_STREAM) == SFGAO_FLAGS(0);
+
+        let (size, modified_ns) = if let Ok(item2) = item.cast::<IShellItem2>() {
+            #[expect(
+                unsafe_code,
+                reason = "Reading PKEY_Size and PKEY_DateModified from IShellItem2"
+            )]
+            // SAFETY: `item2` is a valid `IShellItem2` and property keys are static.
+            let sz = if is_dir {
+                0
+            } else {
+                unsafe { item2.GetUInt64(&PKEY_SIZE) }.unwrap_or(0)
+            };
+            #[expect(
+                unsafe_code,
+                reason = "Reading PKEY_DateModified FILETIME from IShellItem2"
+            )]
+            // SAFETY: `item2` is a valid `IShellItem2` and `PKEY_DATE_MODIFIED` is static.
+            let mtime =
+                unsafe { item2.GetFileTime(&PKEY_DATE_MODIFIED) }.map_or(0, filetime_to_unix_ns);
+            (sz, mtime)
+        } else {
+            (0, 0)
+        };
+
+        let name = CompactString::new(&display);
+        let name_fold = CompactString::new(display.to_lowercase());
+        let ext_id = if is_dir {
+            ExtId::NONE
+        } else {
+            extract_extension(&name_fold).map_or(ExtId::NONE, |ext| interner.intern(ext))
+        };
+        let flags = if is_dir {
+            EntryFlags::DIR
+        } else {
+            EntryFlags::EMPTY
+        };
+
+        entries.push(ShellEntry {
+            file: FileEntry {
+                name,
+                name_fold,
+                ext_id,
+                size,
+                modified_ns,
+                created_ns: 0,
+                flags,
+            },
+            parsing_name: child_parsing,
+        });
+    }
+
+    Ok(entries)
 }
 
 /// Discovers Windows Quick Access pinned folders (`shell:::{679f85cb-0220-4080-b29b-5540cc05aab6}`)

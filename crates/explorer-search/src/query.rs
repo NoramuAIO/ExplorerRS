@@ -1,7 +1,7 @@
 //! Structured search query parser and Turkish-safe filter matcher.
 
 use compact_str::CompactString;
-use explorer_fs::{ExtInterner, FileEntry};
+use explorer_fs::{EntryFlags, ExtInterner, FileEntry};
 
 const DAY_NS: i64 = 86_400 * 1_000_000_000;
 const COMBINING_DOT_ABOVE: char = '\u{0307}';
@@ -248,6 +248,76 @@ pub fn matches_filters(entry: &FileEntry, interner: &ExtInterner, query: &Parsed
 
     if let Some(modified_after_ns) = query.modified_after_ns
         && entry.modified_ns < modified_after_ns
+    {
+        return false;
+    }
+
+    true
+}
+
+/// Lock-free filter matcher used by the parallel Win32 scanner without querying [`ExtInterner`].
+#[must_use]
+pub(crate) fn matches_filters_fast(
+    folded_name: &str,
+    flags: EntryFlags,
+    size: u64,
+    modified_ns: i64,
+    query: &ParsedQuery,
+) -> bool {
+    let ext_opt = if flags.is_dir() {
+        None
+    } else {
+        folded_name
+            .rfind('.')
+            .filter(|&dot| dot > 0)
+            .map(|dot| &folded_name[dot + 1..])
+            .filter(|ext| !ext.is_empty())
+    };
+
+    if let Some(kind) = query.kind {
+        if kind == FileKind::Folder {
+            if !flags.is_dir() {
+                return false;
+            }
+        } else {
+            if flags.is_dir() {
+                return false;
+            }
+            let Some(ext) = ext_opt else {
+                return false;
+            };
+            if !kind.extensions().contains(&ext) {
+                return false;
+            }
+        }
+    }
+
+    if !query.extensions.is_empty() {
+        if flags.is_dir() {
+            return false;
+        }
+        let Some(ext) = ext_opt else {
+            return false;
+        };
+        if !query.extensions.iter().any(|wanted| wanted == ext) {
+            return false;
+        }
+    }
+
+    if let Some(min_size) = query.min_size
+        && size < min_size
+    {
+        return false;
+    }
+
+    if let Some(max_size) = query.max_size
+        && size > max_size
+    {
+        return false;
+    }
+
+    if let Some(modified_after_ns) = query.modified_after_ns
+        && modified_ns < modified_after_ns
     {
         return false;
     }

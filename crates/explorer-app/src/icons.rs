@@ -167,6 +167,13 @@ pub fn location_icon_and_color(loc: &Location) -> (AppIcon, u32) {
     match loc {
         Location::ThisPc => (AppIcon::Pc, palette::THIS_PC),
         Location::ZipArchive { .. } => (AppIcon::Archive, palette::ARCHIVE),
+        Location::Shell { parsing_name, .. } => {
+            if parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder") {
+                (AppIcon::Recycle, palette::RECYCLE)
+            } else {
+                (AppIcon::Network, palette::NETWORK)
+            }
+        }
         Location::Fs(path) => {
             if path.parent().is_none() {
                 (AppIcon::HardDrive, palette::DRIVE)

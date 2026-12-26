@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::io::Write as _;
 use std::num::NonZeroUsize;
 use std::ops::Range;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -21,9 +22,9 @@ use gpui_kit::base::StyledExt;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::{
     AnyElement, App, Context, Entity, FocusHandle, ImageSource, InteractiveElement, IntoElement,
-    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Point,
-    RenderImage, StatefulInteractiveElement, Styled, UniformListScrollHandle, Window, actions,
-    deferred, div, img, px, rgb, uniform_list,
+    KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit, ParentElement, Pixels,
+    Point, RenderImage, Size, StatefulInteractiveElement, Styled, StyledImage,
+    UniformListScrollHandle, Window, actions, deferred, div, img, px, rgb, uniform_list,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use lru::LruCache;
@@ -34,9 +35,12 @@ use crate::theme::FluentTheme;
 
 const DETAILS_ROW_HEIGHT: f32 = 28.0;
 const LIST_ROW_HEIGHT: f32 = 26.0;
-const LARGE_ICON_ROW_HEIGHT: f32 = 128.0;
-const LARGE_ICON_COLUMNS: usize = 5;
-const THUMBNAIL_EDGE_PX: u32 = 96;
+const LARGE_ICON_ROW_HEIGHT: f32 = 152.0;
+const LARGE_ICON_TILE_WIDTH: f32 = 132.0;
+const LARGE_ICON_GAP: f32 = 12.0;
+const THUMBNAIL_EDGE_PX: u32 = 160;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const RENDER_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_PATH_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_THUMB_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
@@ -192,6 +196,7 @@ pub fn run_shell_menu_command(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|err| format!("failed to spawn explorer-shell-helper: {err}"))?;
 
@@ -250,21 +255,49 @@ fn resolve_shell_helper_path() -> PathBuf {
     PathBuf::from("explorer-shell-helper.exe")
 }
 
-/// Opens `dir` in Windows Terminal (`wt.exe`), falling back to `powershell.exe`.
+/// Opens `dir` in Windows Terminal (`wt.exe`), falling back to a new PowerShell or `cmd.exe`
+/// console window (`CREATE_NEW_CONSOLE`) so it always launches reliably from a GUI subsystem app.
 pub fn open_in_terminal(dir: &Path) {
-    let wt_res = Command::new("wt.exe").arg("-d").arg(dir).spawn();
-    if wt_res.is_ok() {
+    let target_dir = if dir.is_dir() {
+        dir
+    } else {
+        dir.parent().unwrap_or(dir)
+    };
+    let raw = target_dir.to_string_lossy();
+    let trimmed = raw.trim_end_matches('\\');
+    let wt_arg = if trimmed.len() == 2 && trimmed.ends_with(':') {
+        format!("{trimmed}\\.")
+    } else {
+        trimmed.to_owned()
+    };
+
+    if Command::new("wt.exe")
+        .arg("-d")
+        .arg(&wt_arg)
+        .current_dir(target_dir)
+        .spawn()
+        .is_ok()
+    {
         return;
     }
-    let ps_cmd = format!(
-        "Set-Location -LiteralPath '{}'",
-        dir.to_string_lossy().replace('\'', "''")
-    );
-    if let Err(err) = Command::new("powershell.exe")
-        .args(["-NoExit", "-Command", &ps_cmd])
+
+    if Command::new("powershell.exe")
+        .arg("-NoExit")
+        .current_dir(target_dir)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .is_ok()
+    {
+        return;
+    }
+
+    if let Err(err) = Command::new("cmd.exe")
+        .arg("/K")
+        .current_dir(target_dir)
+        .creation_flags(CREATE_NEW_CONSOLE)
         .spawn()
     {
-        tracing::warn!(?err, path = %dir.display(), "failed to launch terminal");
+        tracing::warn!(?err, path = %target_dir.display(), "failed to launch terminal");
     }
 }
 
@@ -338,12 +371,15 @@ pub struct FileListRenderCaches {
     icon_cache: Arc<IconCache>,
     thumbnail_cache: Arc<ThumbnailCache>,
     render_icons: RenderIconLru,
+    render_large_icons: RenderIconLru,
     render_path_icons: RenderPathIconLru,
     render_thumbs: RenderThumbLru,
     failed_icons: HashSet<(ExtId, bool)>,
+    failed_large_icons: HashSet<(ExtId, bool)>,
     failed_path_icons: HashSet<PathBuf>,
     failed_thumbs: HashSet<(PathBuf, u32)>,
     pending_icons: HashSet<(ExtId, bool)>,
+    pending_large_icons: HashSet<(ExtId, bool)>,
     pending_path_icons: HashSet<PathBuf>,
     pending_thumbs: HashSet<(PathBuf, u32)>,
 }
@@ -356,12 +392,15 @@ impl FileListRenderCaches {
             icon_cache,
             thumbnail_cache,
             render_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
+            render_large_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
             render_path_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
             render_thumbs: Rc::new(RefCell::new(LruCache::new(RENDER_THUMB_CACHE_CAP))),
             failed_icons: HashSet::new(),
+            failed_large_icons: HashSet::new(),
             failed_path_icons: HashSet::new(),
             failed_thumbs: HashSet::new(),
             pending_icons: HashSet::new(),
+            pending_large_icons: HashSet::new(),
             pending_path_icons: HashSet::new(),
             pending_thumbs: HashSet::new(),
         }
@@ -370,6 +409,7 @@ impl FileListRenderCaches {
     /// Clears negative-cache entries so a manual directory refresh can retry failed loads.
     pub fn clear_failed(&mut self) {
         self.failed_icons.clear();
+        self.failed_large_icons.clear();
         self.failed_path_icons.clear();
         self.failed_thumbs.clear();
     }
@@ -397,12 +437,17 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Option<Arc<RenderImage>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContextMenuAction {
     Open,
+    OpenInNewTab,
     OpenFileLocation,
+    CopyPath,
+    ExtractHere,
     Cut,
     Copy,
     Paste,
     Rename,
     Delete,
+    RestoreItem,
+    EmptyRecycleBin,
     OpenInTerminal,
     OpenInVsCode,
     PinToggle,
@@ -411,6 +456,8 @@ pub enum ContextMenuAction {
     WindowsShellMenu,
 }
 
+/// Callback invoked when clicking empty background space to clear the current selection.
+pub type ClearSelectionCallback = Box<dyn Fn(&mut Window, &mut App)>;
 /// Callback invoked when selecting a row/tile by index (`ctrl`, `shift`).
 pub type SelectEntryCallback = Box<dyn Fn(usize, bool, bool, &mut Window, &mut App)>;
 /// Callback invoked when opening a row/tile by index.
@@ -435,11 +482,13 @@ pub type DragStartCallback = Box<dyn Fn(usize, &mut Window, &mut App)>;
     reason = "Callback fields use standard on_* event naming"
 )]
 pub struct FileListCallbacks {
+    pub on_clear_selection: ClearSelectionCallback,
     pub on_select: SelectEntryCallback,
     pub on_open_index: OpenIndexCallback,
     pub on_open_context_menu: OpenContextMenuCallback,
     pub on_sort_column: SortColumnCallback,
     pub on_request_icon: RequestIconCallback,
+    pub on_request_large_icon: RequestIconCallback,
     pub on_request_path_icon: RequestPathIconCallback,
     pub on_request_thumbnail: RequestThumbnailCallback,
     pub on_drag_start: DragStartCallback,
@@ -531,6 +580,51 @@ impl FileListState {
                     cx.notify();
                 } else {
                     win.file_list.caches.failed_icons.insert(key);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Requests a high-resolution icon (`SHIL_JUMBO`) for Large Icons grid view in the background.
+    pub fn ensure_large_icon_requested(
+        &mut self,
+        ext_id: ExtId,
+        ext: Option<String>,
+        is_dir: bool,
+        generation: u64,
+        cx: &mut Context<crate::shell::ExplorerWindow>,
+    ) {
+        let key = (ext_id, is_dir);
+        if self.caches.render_large_icons.borrow().contains(&key)
+            || self.caches.failed_large_icons.contains(&key)
+            || !self.caches.pending_large_icons.insert(key)
+        {
+            return;
+        }
+        let icon_cache = Arc::clone(&self.caches.icon_cache);
+        cx.spawn(async move |weak, cx| {
+            let ext_owned = ext.unwrap_or_default();
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { icon_cache.get_or_load_ext_large(ext_id, &ext_owned, is_dir) })
+                .await;
+            let _ = weak.update(cx, |win, cx| {
+                win.file_list.caches.pending_large_icons.remove(&key);
+                if win.active_generation() != generation {
+                    return;
+                }
+                if let Ok(rgba) = loaded
+                    && let Some(render_img) = rgba_to_render_image(&rgba)
+                {
+                    win.file_list
+                        .caches
+                        .render_large_icons
+                        .borrow_mut()
+                        .put(key, render_img);
+                    cx.notify();
+                } else {
+                    win.file_list.caches.failed_large_icons.insert(key);
                 }
             });
         })
@@ -643,6 +737,7 @@ pub struct FileListRenderProps<'a> {
     pub search_active: bool,
     pub search_hits: &'a Arc<Vec<SearchHit>>,
     pub search_root: Option<&'a Path>,
+    pub viewport_width: Pixels,
     pub theme: FluentTheme,
     pub locale: Locale,
 }
@@ -661,6 +756,7 @@ pub fn render_file_list(
     let selected_set: HashSet<usize> = props.selection.iter().copied().collect();
     let cb = Rc::new(cb);
 
+    let cb_clear = Rc::clone(&cb);
     let cb_bg = Rc::clone(&cb);
     let cb_drag = Rc::clone(&cb);
     let pending_drag_move = Rc::clone(&state.pending_drag);
@@ -676,6 +772,9 @@ pub fn render_file_list(
         .bg(props.theme.bg_canvas())
         .key_context("FileList")
         .track_focus(&state.focus_handle)
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            (cb_clear.on_clear_selection)(window, cx);
+        })
         .on_mouse_down(
             MouseButton::Right,
             move |event: &MouseDownEvent, window, cx| {
@@ -709,10 +808,10 @@ pub fn render_file_list(
     }
 
     if props.search_active {
-        if props.search_hits.is_empty() && !props.is_loading {
+        if props.search_hits.is_empty() && props.is_loading {
             container = container.child(
                 div()
-                    .id("file-list-search-empty")
+                    .id("file-list-search-loading")
                     .flex_1()
                     .size_full()
                     .flex()
@@ -730,11 +829,64 @@ pub fn render_file_list(
                     .child(
                         div()
                             .text_sm()
+                            .font_medium()
+                            .text_color(rgb(props.theme.text_primary))
+                            .child(tr(props.locale, TextKey::Searching)),
+                    ),
+            );
+        } else if props.search_hits.is_empty() && !props.is_loading {
+            container = container.child(
+                div()
+                    .id("file-list-search-empty")
+                    .flex_1()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .child(render_tinted_badge(
+                        AppIcon::Search,
+                        48.0,
+                        22.0,
+                        props.theme.text_muted,
+                        props.theme.dwm_dark,
+                    ))
+                    .child(
+                        div()
+                            .text_sm()
                             .text_color(rgb(props.theme.text_muted))
                             .child(tr(props.locale, TextKey::SearchNoResults)),
                     ),
             );
         } else {
+            if props.is_loading {
+                container = container.child(
+                    div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(5.0))
+                        .bg(props.theme.selection_bg())
+                        .border_b_1()
+                        .border_color(props.theme.selection_border())
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(render_icon(AppIcon::Search, 13.0, props.theme.accent))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(rgb(props.theme.text_primary))
+                                .child(format!(
+                                    "{} ({})",
+                                    tr(props.locale, TextKey::Searching),
+                                    props.search_hits.len()
+                                )),
+                        ),
+                );
+            }
             container = container
                 .child(render_search_header(props.theme, props.locale))
                 .child(render_search_rows(state, props, &selected_set, &cb));
@@ -1098,6 +1250,7 @@ fn render_row_item(
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     if event.click_count >= 2 {
                         pending_drag.set(None);
                         (cb_left.on_open_index)(idx, window, cx);
@@ -1372,6 +1525,7 @@ fn render_search_hit_row(
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
                 if event.click_count >= 2 {
                     (cb_left.on_open_index)(idx, window, cx);
                 } else {
@@ -1435,6 +1589,13 @@ fn search_meta_cell(
     cell.child(text)
 }
 
+fn compute_grid_columns(avail_width_px: f32) -> usize {
+    let usable = (avail_width_px - 24.0 + LARGE_ICON_GAP).max(LARGE_ICON_TILE_WIDTH);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let cols = (usable / (LARGE_ICON_TILE_WIDTH + LARGE_ICON_GAP)).floor() as usize;
+    cols.max(1)
+}
+
 fn render_uniform_grid(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
@@ -1452,17 +1613,18 @@ fn render_uniform_grid(
     let selected_set = selected_set.clone();
     let pending_drag = Rc::clone(&state.pending_drag);
     let cb = Rc::clone(cb);
-    let row_count = entries.len().div_ceil(LARGE_ICON_COLUMNS);
+    let columns = compute_grid_columns(f32::from(props.viewport_width));
+    let row_count = entries.len().div_ceil(columns);
 
-    let render_icons = Rc::clone(&state.caches.render_icons);
+    let render_large_icons = Rc::clone(&state.caches.render_large_icons);
     let render_path_icons = Rc::clone(&state.caches.render_path_icons);
     let render_thumbs = Rc::clone(&state.caches.render_thumbs);
 
     uniform_list("file-list-grid", row_count, move |range, _window, cx| {
         let mut grid_rows = Vec::with_capacity(range.len());
         for grid_row in range {
-            let start = grid_row * LARGE_ICON_COLUMNS;
-            let end = (start + LARGE_ICON_COLUMNS).min(entries.len());
+            let start = grid_row * columns;
+            let end = (start + columns).min(entries.len());
             let mut row_div = div()
                 .h(px(LARGE_ICON_ROW_HEIGHT))
                 .w_full()
@@ -1470,7 +1632,7 @@ fn render_uniform_grid(
                 .py(px(6.0))
                 .flex()
                 .flex_row()
-                .gap(px(12.0));
+                .gap(px(LARGE_ICON_GAP));
 
             for idx in start..end {
                 let Some(entry) = entries.get(idx) else {
@@ -1484,6 +1646,7 @@ fn render_uniform_grid(
                     && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
 
                 let mut visual = None;
+                let mut is_thumbnail = false;
                 if !entry.flags.is_dir()
                     && let Location::Fs(dir) = &location
                 {
@@ -1499,17 +1662,18 @@ fn render_uniform_grid(
                         .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
                     {
                         visual = Some(Arc::clone(thumb));
+                        is_thumbnail = true;
                     } else {
                         (cb.on_request_thumbnail)(full_path, entry.flags, cx);
                     }
                 }
                 if visual.is_none() && !uses_path_icon {
-                    visual = render_icons
+                    visual = render_large_icons
                         .borrow_mut()
                         .get(&(entry.ext_id, entry.flags.is_dir()))
                         .cloned();
                     if visual.is_none() {
-                        (cb.on_request_icon)(entry.ext_id, ext_str, entry.flags.is_dir(), cx);
+                        (cb.on_request_large_icon)(entry.ext_id, ext_str, entry.flags.is_dir(), cx);
                     }
                 }
 
@@ -1517,6 +1681,7 @@ fn render_uniform_grid(
                     idx,
                     entry,
                     visual,
+                    is_thumbnail,
                     is_selected,
                     is_renaming,
                     &rename_input,
@@ -1546,6 +1711,7 @@ fn render_grid_tile(
     idx: usize,
     entry: &FileEntry,
     visual: Option<Arc<RenderImage>>,
+    is_thumbnail: bool,
     is_selected: bool,
     is_renaming: bool,
     rename_input: &Entity<InputState>,
@@ -1560,16 +1726,69 @@ fn render_grid_tile(
     let pending_drag = Rc::clone(pending_drag);
 
     let preview_el = if let Some(render_img) = visual {
-        img(ImageSource::Render(render_img))
-            .w(px(64.0))
-            .h(px(64.0))
-            .rounded(px(6.0))
-            .into_any_element()
+        if is_thumbnail {
+            div()
+                .w(px(114.0))
+                .h(px(86.0))
+                .rounded(px(8.0))
+                .bg(theme.bg_card())
+                .border_1()
+                .border_color(rgb(theme.border_subtle))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(ImageSource::Render(render_img))
+                        .w_full()
+                        .h_full()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(114.0))
+                .h(px(86.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(ImageSource::Render(render_img))
+                        .w(px(68.0))
+                        .h(px(68.0))
+                        .object_fit(ObjectFit::Contain),
+                )
+                .into_any_element()
+        }
     } else if entry.flags.is_dir() {
-        render_tinted_badge(AppIcon::Folder, 60.0, 28.0, palette::FOLDER, theme.dwm_dark)
+        div()
+            .w(px(114.0))
+            .h(px(86.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(render_tinted_badge(
+                AppIcon::Folder,
+                64.0,
+                30.0,
+                palette::FOLDER,
+                theme.dwm_dark,
+            ))
             .into_any_element()
     } else {
-        render_tinted_badge(AppIcon::File, 60.0, 26.0, theme.accent, theme.dwm_dark)
+        div()
+            .w(px(114.0))
+            .h(px(86.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(render_tinted_badge(
+                AppIcon::File,
+                64.0,
+                28.0,
+                theme.accent,
+                theme.dwm_dark,
+            ))
             .into_any_element()
     };
 
@@ -1603,14 +1822,14 @@ fn render_grid_tile(
 
     let mut tile = div()
         .id(("file-tile", idx))
-        .w(px(118.0))
-        .h(px(114.0))
+        .w(px(LARGE_ICON_TILE_WIDTH))
+        .h(px(138.0))
         .p(px(8.0))
         .flex()
         .flex_col()
         .items_center()
         .justify_start()
-        .gap(px(6.0))
+        .gap(px(8.0))
         .rounded(px(10.0))
         .cursor_pointer()
         .bg(if is_selected {
@@ -1634,6 +1853,7 @@ fn render_grid_tile(
             .on_mouse_down(
                 MouseButton::Left,
                 move |event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
                     if event.click_count >= 2 {
                         pending_drag.set(None);
                         (cb_left.on_open_index)(idx, window, cx);
@@ -1667,20 +1887,33 @@ fn render_grid_tile(
     tile.child(preview_el).child(label_el)
 }
 
-/// Renders the floating GPUI context menu overlay when [`FileListState::context_menu`] is open.
+/// Context state describing available actions and viewport bounds for [`render_context_menu_overlay`].
 #[expect(
-    clippy::too_many_arguments,
+    clippy::struct_excessive_bools,
+    reason = "Context menu capability flags control Windows 11-style menu visibility"
+)]
+#[derive(Debug, Clone, Copy)]
+pub struct ContextMenuProps {
+    pub has_selection: bool,
+    pub has_clipboard: bool,
+    pub has_vscode: bool,
+    pub search_active: bool,
+    pub is_folder_target: bool,
+    pub is_archive_target: bool,
+    pub is_recycle_bin: bool,
+    pub pin_state: Option<bool>,
+    pub viewport: Size<Pixels>,
+}
+
+/// Renders the Windows 11-style floating GPUI context menu overlay with automatic viewport clamping
+/// so right-clicking near the bottom or right window edges never hides the menu off-screen.
+#[expect(
     clippy::too_many_lines,
-    clippy::fn_params_excessive_bools,
-    reason = "GPUI context menu overlay builder"
+    reason = "Windows 11-style context menu builds quick-action bar, context rows, and viewport clamping"
 )]
 pub fn render_context_menu_overlay(
     menu: &ContextMenuState,
-    has_selection: bool,
-    has_clipboard: bool,
-    has_vscode: bool,
-    search_active: bool,
-    pin_state: Option<bool>,
+    props: ContextMenuProps,
     theme: FluentTheme,
     locale: Locale,
     on_action: impl Fn(ContextMenuAction, &mut Window, &mut App) + 'static,
@@ -1689,6 +1922,45 @@ pub fn render_context_menu_overlay(
     let on_action = Rc::new(on_action);
     let on_dismiss = Rc::new(on_dismiss);
     let on_dismiss_bg = Rc::clone(&on_dismiss);
+
+    let quick_btn = |id: &'static str,
+                     icon: AppIcon,
+                     action: ContextMenuAction,
+                     enabled: bool,
+                     danger: bool| {
+        let on_act = Rc::clone(&on_action);
+        let icon_color = if !enabled {
+            theme.border
+        } else if danger {
+            theme.danger
+        } else {
+            theme.text_primary
+        };
+        let mut btn = div()
+            .id(id)
+            .flex_1()
+            .h(px(32.0))
+            .rounded(px(6.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(render_icon(icon, 15.0, icon_color));
+        if enabled {
+            btn = btn
+                .cursor_pointer()
+                .hover(move |s| {
+                    if danger {
+                        s.bg(theme.danger_hover_bg())
+                    } else {
+                        s.bg(theme.hover_bg())
+                    }
+                })
+                .on_click(move |_, window, cx| {
+                    on_act(action, window, cx);
+                });
+        }
+        btn
+    };
 
     let item = |id: &'static str,
                 icon: AppIcon,
@@ -1738,13 +2010,314 @@ pub fn render_context_menu_overlay(
         row
     };
 
+    let divider = || {
+        div()
+            .h(px(1.0))
+            .w_full()
+            .my(px(3.0))
+            .bg(rgb(theme.border_subtle))
+    };
+
+    let mut row_count: usize = 0;
+    let mut divider_count: usize = 0;
+
+    let mut rows: Vec<AnyElement> = Vec::new();
+    if props.is_recycle_bin {
+        if props.has_selection {
+            rows.push(
+                item(
+                    "ctx-restore",
+                    AppIcon::Refresh,
+                    theme.accent,
+                    TextKey::RestoreItem,
+                    ContextMenuAction::RestoreItem,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+        rows.push(
+            item(
+                "ctx-empty-recycle",
+                AppIcon::Trash,
+                theme.danger,
+                TextKey::EmptyRecycleBin,
+                ContextMenuAction::EmptyRecycleBin,
+                true,
+                true,
+            )
+            .into_any_element(),
+        );
+        row_count += 1;
+        if props.has_selection {
+            rows.push(divider().into_any_element());
+            divider_count += 1;
+            rows.push(
+                item(
+                    "ctx-props",
+                    AppIcon::Info,
+                    theme.text_secondary,
+                    TextKey::Properties,
+                    ContextMenuAction::Properties,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+    } else {
+        // Windows 11 top quick-action icon strip: Cut | Copy | Paste | Rename | Delete
+        let quick_bar = div()
+            .w_full()
+            .px(px(2.0))
+            .py(px(2.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .child(quick_btn(
+                "ctx-q-cut",
+                AppIcon::Scissors,
+                ContextMenuAction::Cut,
+                props.has_selection,
+                false,
+            ))
+            .child(quick_btn(
+                "ctx-q-copy",
+                AppIcon::Copy,
+                ContextMenuAction::Copy,
+                props.has_selection,
+                false,
+            ))
+            .child(quick_btn(
+                "ctx-q-paste",
+                AppIcon::Clipboard,
+                ContextMenuAction::Paste,
+                props.has_clipboard,
+                false,
+            ))
+            .child(quick_btn(
+                "ctx-q-rename",
+                AppIcon::Pencil,
+                ContextMenuAction::Rename,
+                props.has_selection && !props.search_active,
+                false,
+            ))
+            .child(quick_btn(
+                "ctx-q-delete",
+                AppIcon::Trash,
+                ContextMenuAction::Delete,
+                props.has_selection,
+                true,
+            ));
+        rows.push(quick_bar.into_any_element());
+        rows.push(divider().into_any_element());
+        divider_count += 1;
+
+        if props.has_selection {
+            rows.push(
+                item(
+                    "ctx-open",
+                    AppIcon::FolderOpen,
+                    palette::FOLDER,
+                    TextKey::Open,
+                    ContextMenuAction::Open,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+        if props.is_folder_target && menu.target_index.is_some() {
+            rows.push(
+                item(
+                    "ctx-open-tab",
+                    AppIcon::Plus,
+                    theme.accent,
+                    TextKey::OpenInNewTab,
+                    ContextMenuAction::OpenInNewTab,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+        if props.search_active && menu.target_index.is_some() {
+            rows.push(
+                item(
+                    "ctx-open-location",
+                    AppIcon::ExternalLink,
+                    theme.accent,
+                    TextKey::OpenFileLocation,
+                    ContextMenuAction::OpenFileLocation,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+        if props.is_archive_target {
+            rows.push(
+                item(
+                    "ctx-extract-here",
+                    AppIcon::Archive,
+                    palette::ARCHIVE,
+                    TextKey::ExtractHere,
+                    ContextMenuAction::ExtractHere,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+        if props.has_selection {
+            rows.push(
+                item(
+                    "ctx-copy-path",
+                    AppIcon::Copy,
+                    theme.text_secondary,
+                    TextKey::CopyPath,
+                    ContextMenuAction::CopyPath,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+        if let Some(is_pinned) = props.pin_state {
+            let (key, color) = if is_pinned {
+                (TextKey::UnpinFromQuickAccess, theme.accent)
+            } else {
+                (TextKey::PinToQuickAccess, palette::FOLDER)
+            };
+            rows.push(
+                item(
+                    "ctx-pin-toggle",
+                    AppIcon::Pin,
+                    color,
+                    key,
+                    ContextMenuAction::PinToggle,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+
+        rows.push(divider().into_any_element());
+        divider_count += 1;
+
+        rows.push(
+            item(
+                "ctx-term",
+                AppIcon::Terminal,
+                theme.text_secondary,
+                TextKey::OpenInTerminal,
+                ContextMenuAction::OpenInTerminal,
+                true,
+                false,
+            )
+            .into_any_element(),
+        );
+        row_count += 1;
+
+        if props.has_vscode {
+            rows.push(
+                item(
+                    "ctx-vscode",
+                    AppIcon::Code,
+                    palette::THIS_PC,
+                    TextKey::OpenInVsCode,
+                    ContextMenuAction::OpenInVsCode,
+                    true,
+                    false,
+                )
+                .into_any_element(),
+            );
+            row_count += 1;
+        }
+
+        rows.push(
+            item(
+                "ctx-ai",
+                AppIcon::Sparkles,
+                palette::AI,
+                TextKey::AiOrganizeWithAi,
+                ContextMenuAction::AiOrganize,
+                true,
+                false,
+            )
+            .into_any_element(),
+        );
+        row_count += 1;
+
+        rows.push(divider().into_any_element());
+        divider_count += 1;
+
+        rows.push(
+            item(
+                "ctx-props",
+                AppIcon::Info,
+                theme.text_secondary,
+                TextKey::Properties,
+                ContextMenuAction::Properties,
+                props.has_selection,
+                false,
+            )
+            .into_any_element(),
+        );
+        row_count += 1;
+
+        rows.push(
+            item(
+                "ctx-win-menu",
+                AppIcon::Layers,
+                theme.text_secondary,
+                TextKey::WindowsShellMenu,
+                ContextMenuAction::WindowsShellMenu,
+                props.has_selection,
+                false,
+            )
+            .into_any_element(),
+        );
+        row_count += 1;
+    }
+
+    let menu_w: f32 = 256.0;
+    let quick_bar_h: f32 = if props.is_recycle_bin { 0.0 } else { 38.0 };
+    #[allow(clippy::cast_precision_loss)]
+    let menu_h: f32 = quick_bar_h + (row_count as f32) * 30.0 + (divider_count as f32) * 8.0 + 18.0;
+
+    let vp_w = f32::from(props.viewport.width).max(320.0);
+    let vp_h = f32::from(props.viewport.height).max(240.0);
+    let clamped_x = f32::from(menu.position.x)
+        .min((vp_w - menu_w - 8.0).max(8.0))
+        .max(8.0);
+    let raw_y = f32::from(menu.position.y);
+    let clamped_y = if raw_y + menu_h + 8.0 > vp_h {
+        (raw_y - menu_h)
+            .max(8.0)
+            .min((vp_h - menu_h - 8.0).max(8.0))
+    } else {
+        raw_y.max(8.0)
+    };
+
     let mut panel = div()
         .id("context-menu-panel")
         .absolute()
-        .left(menu.position.x)
-        .top(menu.position.y)
-        .w(px(244.0))
-        .p(px(5.0))
+        .left(px(clamped_x))
+        .top(px(clamped_y))
+        .w(px(menu_w))
+        .p(px(6.0))
         .flex()
         .flex_col()
         .gap(px(2.0))
@@ -1752,154 +2325,10 @@ pub fn render_context_menu_overlay(
         .bg(rgb(theme.surface))
         .border_1()
         .border_color(rgb(theme.border))
-        .shadow_lg()
-        .child(item(
-            "ctx-open",
-            AppIcon::FolderOpen,
-            palette::FOLDER,
-            TextKey::Open,
-            ContextMenuAction::Open,
-            has_selection,
-            false,
-        ));
-    if search_active && menu.target_index.is_some() {
-        panel = panel.child(item(
-            "ctx-open-location",
-            AppIcon::ExternalLink,
-            theme.accent,
-            TextKey::OpenFileLocation,
-            ContextMenuAction::OpenFileLocation,
-            has_selection,
-            false,
-        ));
+        .shadow_lg();
+    for el in rows {
+        panel = panel.child(el);
     }
-    panel = panel
-        .child(item(
-            "ctx-cut",
-            AppIcon::Scissors,
-            theme.text_secondary,
-            TextKey::Cut,
-            ContextMenuAction::Cut,
-            has_selection,
-            false,
-        ))
-        .child(item(
-            "ctx-copy",
-            AppIcon::Copy,
-            theme.text_secondary,
-            TextKey::Copy,
-            ContextMenuAction::Copy,
-            has_selection,
-            false,
-        ))
-        .child(item(
-            "ctx-paste",
-            AppIcon::Clipboard,
-            theme.text_secondary,
-            TextKey::Paste,
-            ContextMenuAction::Paste,
-            has_clipboard,
-            false,
-        ))
-        .child(item(
-            "ctx-rename",
-            AppIcon::Pencil,
-            theme.text_secondary,
-            TextKey::Rename,
-            ContextMenuAction::Rename,
-            has_selection && !search_active,
-            false,
-        ))
-        .child(item(
-            "ctx-delete",
-            AppIcon::Trash,
-            theme.danger,
-            TextKey::Delete,
-            ContextMenuAction::Delete,
-            has_selection,
-            true,
-        ))
-        .child(
-            div()
-                .h(px(1.0))
-                .w_full()
-                .my(px(3.0))
-                .bg(rgb(theme.border_subtle)),
-        )
-        .child(item(
-            "ctx-term",
-            AppIcon::Terminal,
-            theme.text_secondary,
-            TextKey::OpenInTerminal,
-            ContextMenuAction::OpenInTerminal,
-            true,
-            false,
-        ));
-
-    if has_vscode {
-        panel = panel.child(item(
-            "ctx-vscode",
-            AppIcon::Code,
-            palette::THIS_PC,
-            TextKey::OpenInVsCode,
-            ContextMenuAction::OpenInVsCode,
-            true,
-            false,
-        ));
-    }
-
-    if let Some(is_pinned) = pin_state {
-        let (key, color) = if is_pinned {
-            (TextKey::UnpinFromQuickAccess, theme.accent)
-        } else {
-            (TextKey::PinToQuickAccess, palette::FOLDER)
-        };
-        panel = panel.child(item(
-            "ctx-pin-toggle",
-            AppIcon::Pin,
-            color,
-            key,
-            ContextMenuAction::PinToggle,
-            true,
-            false,
-        ));
-    }
-
-    panel = panel
-        .child(item(
-            "ctx-ai",
-            AppIcon::Sparkles,
-            palette::AI,
-            TextKey::AiOrganizeWithAi,
-            ContextMenuAction::AiOrganize,
-            true,
-            false,
-        ))
-        .child(
-            div()
-                .h(px(1.0))
-                .w_full()
-                .my(px(3.0))
-                .bg(rgb(theme.border_subtle)),
-        )
-        .child(item(
-            "ctx-props",
-            AppIcon::Info,
-            theme.text_secondary,
-            TextKey::Properties,
-            ContextMenuAction::Properties,
-            has_selection,
-            false,
-        ))
-        .child(item(
-            "ctx-win-menu",
-            AppIcon::Layers,
-            theme.text_secondary,
-            TextKey::WindowsShellMenu,
-            ContextMenuAction::WindowsShellMenu,
-            has_selection,
-            false,
-        ));
 
     deferred(
         div()

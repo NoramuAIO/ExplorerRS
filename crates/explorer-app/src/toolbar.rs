@@ -39,6 +39,13 @@ pub fn breadcrumb_segments(loc: &Location, locale: Locale) -> Vec<BreadcrumbSegm
             push_fs_segments(path, &mut segments);
             segments
         }
+        Location::Shell { display_name, .. } => {
+            segments.push(BreadcrumbSegment {
+                label: display_name.to_string(),
+                location: loc.clone(),
+            });
+            segments
+        }
         Location::ZipArchive {
             archive_path,
             inner_dir,
@@ -126,26 +133,43 @@ pub fn parse_address_input(raw: &str) -> Location {
     {
         return Location::ThisPc;
     }
+    if trimmed.eq_ignore_ascii_case("recycle bin")
+        || trimmed.eq_ignore_ascii_case("geri dönüşüm kutusu")
+        || trimmed.eq_ignore_ascii_case("shell:recyclebinfolder")
+    {
+        return Location::Shell {
+            parsing_name: "shell:RecycleBinFolder".to_owned(),
+            display_name: CompactString::new(trimmed),
+        };
+    }
+    if trimmed.starts_with("::") || trimmed.starts_with("shell:") {
+        return Location::Shell {
+            parsing_name: trimmed.to_owned(),
+            display_name: CompactString::new(trimmed),
+        };
+    }
 
     let lower = trimmed.to_ascii_lowercase();
-    for (idx, _) in lower.match_indices(".zip") {
-        let end = idx + 4;
-        let at_boundary =
-            end == trimmed.len() || matches!(trimmed.as_bytes().get(end), Some(b'\\' | b'/'));
-        if at_boundary {
-            let archive_part = &trimmed[..end];
-            let rest = trimmed[end..]
-                .trim_start_matches(['\\', '/'])
-                .trim_end_matches(['\\', '/']);
-            let inner_dir = if rest.is_empty() {
-                CompactString::default()
-            } else {
-                CompactString::new(rest.replace('\\', "/"))
-            };
-            return Location::ZipArchive {
-                archive_path: normalize_fs_path(archive_part),
-                inner_dir,
-            };
+    for ext in [".zip", ".rar", ".7z", ".tar", ".tgz"] {
+        for (idx, _) in lower.match_indices(ext) {
+            let end = idx + ext.len();
+            let at_boundary =
+                end == trimmed.len() || matches!(trimmed.as_bytes().get(end), Some(b'\\' | b'/'));
+            if at_boundary {
+                let archive_part = &trimmed[..end];
+                let rest = trimmed[end..]
+                    .trim_start_matches(['\\', '/'])
+                    .trim_end_matches(['\\', '/']);
+                let inner_dir = if rest.is_empty() {
+                    CompactString::default()
+                } else {
+                    CompactString::new(rest.replace('\\', "/"))
+                };
+                return Location::ZipArchive {
+                    archive_path: normalize_fs_path(archive_part),
+                    inner_dir,
+                };
+            }
         }
     }
 
@@ -167,6 +191,7 @@ pub fn location_display_string(loc: &Location, locale: Locale) -> String {
     match loc {
         Location::ThisPc => tr(locale, TextKey::ThisPc).to_owned(),
         Location::Fs(path) => path.to_string_lossy().into_owned(),
+        Location::Shell { display_name, .. } => display_name.to_string(),
         Location::ZipArchive {
             archive_path,
             inner_dir,

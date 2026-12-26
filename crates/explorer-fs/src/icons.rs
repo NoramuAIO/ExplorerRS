@@ -22,10 +22,12 @@ use windows::Win32::Storage::FileSystem::{
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
+use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
+    SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList, SHIL_EXTRALARGE,
+    SHIL_JUMBO, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SIIGBF_INCACHEONLY,
+    SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{HRESULT, PCWSTR};
@@ -146,6 +148,7 @@ pub fn is_per_file_icon_ext(ext: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum IconKey {
     Ext(ExtId, bool),
+    ExtLarge(ExtId, bool),
     Path(PathBuf),
 }
 
@@ -183,6 +186,32 @@ impl IconCache {
         }
 
         let loaded = load_ext_icon(ext, is_dir)?;
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.get(&key) {
+            return Ok(cached);
+        }
+        inner.insert_bounded(key, loaded.clone(), self.max_bytes);
+        Ok(loaded)
+    }
+
+    /// Returns the cached high-resolution icon (`SHIL_JUMBO` / `SHIL_EXTRALARGE`) for
+    /// `(ext_id, is_dir)` used in Large Icons grid view so folder and file icons stay crisp.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::Win32`] if Win32 icon extraction or GDI bitmap conversion fails.
+    pub fn get_or_load_ext_large(
+        &self,
+        ext_id: ExtId,
+        ext: &str,
+        is_dir: bool,
+    ) -> Result<RgbaImage, FsError> {
+        let key = IconKey::ExtLarge(ext_id, is_dir);
+        if let Some(cached) = self.inner.lock().get(&key) {
+            return Ok(cached);
+        }
+
+        let loaded = load_ext_icon_large(ext, is_dir)?;
         let mut inner = self.inner.lock();
         if let Some(cached) = inner.get(&key) {
             return Ok(cached);
@@ -365,6 +394,11 @@ enum ShellImageRequest {
         is_dir: bool,
         reply: Sender<Result<RgbaImage, FsError>>,
     },
+    ExtIconLarge {
+        ext: String,
+        is_dir: bool,
+        reply: Sender<Result<RgbaImage, FsError>>,
+    },
     PathIcon {
         path: PathBuf,
         flags: EntryFlags,
@@ -393,6 +427,9 @@ fn shell_image_worker() -> &'static Sender<ShellImageRequest> {
                     match req {
                         ShellImageRequest::ExtIcon { ext, is_dir, reply } => {
                             let _ = reply.send(load_ext_icon_on_sta(&ext, is_dir));
+                        }
+                        ShellImageRequest::ExtIconLarge { ext, is_dir, reply } => {
+                            let _ = reply.send(load_ext_icon_large_on_sta(&ext, is_dir));
                         }
                         ShellImageRequest::PathIcon { path, flags, reply } => {
                             let _ = reply.send(load_path_icon_on_sta(&path, flags));
@@ -517,6 +554,18 @@ fn load_ext_icon(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
     reply_rx.recv().map_err(|_| worker_unavailable_err(None))?
 }
 
+fn load_ext_icon_large(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
+    let (reply_tx, reply_rx) = bounded(1);
+    shell_image_worker()
+        .send(ShellImageRequest::ExtIconLarge {
+            ext: ext.to_owned(),
+            is_dir,
+            reply: reply_tx,
+        })
+        .map_err(|_| worker_unavailable_err(None))?;
+    reply_rx.recv().map_err(|_| worker_unavailable_err(None))?
+}
+
 fn load_path_icon(path: &Path, flags: EntryFlags) -> Result<RgbaImage, FsError> {
     let (reply_tx, reply_rx) = bounded(1);
     shell_image_worker()
@@ -594,6 +643,106 @@ fn load_ext_icon_on_sta(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
 
     let icon = IconGuard(shfi.hIcon);
     hicon_to_rgba(icon.0)
+}
+
+fn load_ext_icon_large_on_sta(ext: &str, is_dir: bool) -> Result<RgbaImage, FsError> {
+    let (dummy_name, attrs) = if is_dir {
+        ("folder".to_owned(), FILE_ATTRIBUTE_DIRECTORY)
+    } else {
+        let trimmed = ext.trim_start_matches('.');
+        if trimmed.is_empty() {
+            ("file".to_owned(), FILE_ATTRIBUTE_NORMAL)
+        } else {
+            (format!("file.{trimmed}"), FILE_ATTRIBUTE_NORMAL)
+        }
+    };
+
+    let mut wide: Vec<u16> = dummy_name.encode_utf16().collect();
+    wide.push(0);
+
+    let mut shfi = SHFILEINFOW::default();
+    let cb_size = u32::try_from(size_of::<SHFILEINFOW>()).unwrap_or(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Querying Shell system image list index without touching disk"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `shfi` has exact size `cb_size`.
+    let res = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(wide.as_ptr()),
+            attrs,
+            Some(&raw mut shfi),
+            cb_size,
+            SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES,
+        )
+    };
+
+    if res != 0 {
+        for shil in [SHIL_JUMBO, SHIL_EXTRALARGE] {
+            let shil_i32 = shil.cast_signed();
+            #[expect(
+                unsafe_code,
+                reason = "Retrieving high-resolution Windows Shell IImageList via SHGetImageList"
+            )]
+            // SAFETY: Running on dedicated STA shell worker thread; `SHIL_*` is valid.
+            if let Ok(image_list) = unsafe { SHGetImageList::<IImageList>(shil_i32) } {
+                #[expect(
+                    unsafe_code,
+                    reason = "Extracting high-resolution HICON from Shell IImageList"
+                )]
+                // SAFETY: `image_list` is valid and `shfi.iIcon` came from `SHGetFileInfoW`.
+                if let Ok(hicon) = unsafe { image_list.GetIcon(shfi.iIcon, ILD_TRANSPARENT.0) }
+                    && !hicon.is_invalid()
+                {
+                    let guard = IconGuard(hicon);
+                    if let Ok(img) = hicon_to_rgba(guard.0) {
+                        return Ok(crop_jumbo_corner_if_small(img));
+                    }
+                }
+            }
+        }
+    }
+
+    load_ext_icon_on_sta(ext, is_dir)
+}
+
+/// Windows `SHIL_JUMBO` (256x256) places legacy 48x48 icons in the top-left corner with empty
+/// transparent padding. Cropping to the occupied top-left square keeps legacy icons centered and
+/// full-size while preserving native 256x256 Fluent icons untouched.
+fn crop_jumbo_corner_if_small(img: RgbaImage) -> RgbaImage {
+    if img.width < 128 || img.height < 128 {
+        return img;
+    }
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let mut max_x = 0usize;
+    let mut max_y = 0usize;
+    for y in 0..h {
+        let row_start = y * w * 4;
+        for x in 0..w {
+            if img.pixels[row_start + x * 4 + 3] > 8 {
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    let used_edge = (max_x.max(max_y) + 1).max(32);
+    if used_edge * 2 > w.min(h) {
+        return img;
+    }
+    let crop_edge = used_edge.min(w).min(h);
+    let mut cropped = Vec::with_capacity(crop_edge * crop_edge * 4);
+    for y in 0..crop_edge {
+        let start = y * w * 4;
+        cropped.extend_from_slice(&img.pixels[start..start + crop_edge * 4]);
+    }
+    let edge_u32 = u32::try_from(crop_edge).unwrap_or(img.width);
+    RgbaImage {
+        width: edge_u32,
+        height: edge_u32,
+        pixels: Arc::from(cropped),
+    }
 }
 
 fn load_path_icon_on_sta(path: &Path, flags: EntryFlags) -> Result<RgbaImage, FsError> {

@@ -8,12 +8,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use compact_str::{CompactString, format_compact};
 use explorer_core::{Locale, TextKey, format_bytes, tr};
-use explorer_fs::{ExtInterner, FileEntry, RgbaImage, ThumbnailCache, list_zip_dir};
+use explorer_fs::{
+    ExtInterner, FileEntry, IconCache, RgbaImage, ThumbnailCache, is_per_file_icon_ext,
+    is_supported_archive_ext, list_archive_dir,
+};
 use gpui_kit::base::StyledExt;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, ImageSource, InteractiveElement, IntoElement, ParentElement, RenderImage,
-    StatefulInteractiveElement, Styled, div, img, px, rgb,
+    AnyElement, Context, ImageSource, InteractiveElement, IntoElement, ObjectFit, ParentElement,
+    RenderImage, StatefulInteractiveElement, Styled, StyledImage, div, img, px, rgb,
 };
 
 use crate::file_list::rgba_to_render_image;
@@ -23,7 +26,7 @@ use crate::theme::FluentTheme;
 /// Maximum UTF-8 text preview size in bytes (`64 KB`).
 pub const DEFAULT_MAX_TEXT_BYTES: usize = 65_536;
 /// Thumbnail / image preview edge size in pixels.
-const PREVIEW_IMAGE_EDGE_PX: u32 = 256;
+const PREVIEW_IMAGE_EDGE_PX: u32 = 512;
 
 /// Decoded preview payload for the currently selected entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +118,7 @@ impl PreviewState {
         path: PathBuf,
         entry: FileEntry,
         thumbnail_cache: Arc<ThumbnailCache>,
+        icon_cache: Arc<IconCache>,
         cx: &mut Context<ExplorerWindow>,
     ) {
         if self.selected_path.as_ref() == Some(&path)
@@ -149,11 +153,12 @@ impl PreviewState {
                     if latest_gen.load(Ordering::Acquire) != generation {
                         return None;
                     }
-                    Some(load_preview_with_cache(
+                    Some(load_preview_with_caches(
                         &path,
                         &entry,
                         DEFAULT_MAX_TEXT_BYTES,
                         Some(&thumbnail_cache),
+                        Some(&icon_cache),
                     ))
                 })
                 .await;
@@ -188,17 +193,18 @@ impl PreviewState {
 )]
 #[must_use]
 pub fn load_preview(path: &Path, entry: &FileEntry, max_text_bytes: usize) -> PreviewPayload {
-    load_preview_with_cache(path, entry, max_text_bytes, None)
+    load_preview_with_caches(path, entry, max_text_bytes, None, None)
 }
 
 /// Loads a bounded, cloud-safe preview for `entry` at `path`, optionally using `thumbnail_cache`
-/// for image decoding.
+/// and `icon_cache` for image, video, PDF, and shortcut icon previews.
 #[must_use]
-pub fn load_preview_with_cache(
+pub fn load_preview_with_caches(
     path: &Path,
     entry: &FileEntry,
     max_text_bytes: usize,
     thumbnail_cache: Option<&ThumbnailCache>,
+    icon_cache: Option<&IconCache>,
 ) -> PreviewPayload {
     // CRITICAL: Never open, stat, or hydrate cloud-only placeholders.
     if entry.flags.is_cloud_placeholder() {
@@ -221,9 +227,9 @@ pub fn load_preview_with_cache(
         .and_then(|s| s.to_str())
         .map(str::to_ascii_lowercase);
 
-    if ext.as_deref() == Some("zip") {
+    if ext.as_deref().is_some_and(is_supported_archive_ext) {
         let interner = ExtInterner::new();
-        if let Ok(entries) = list_zip_dir(path, "", &interner) {
+        if let Ok(entries) = list_archive_dir(path, "", &interner) {
             return PreviewPayload::SummaryCard {
                 kind: TextKey::PreviewZipArchive,
                 size: entry.size,
@@ -235,7 +241,7 @@ pub fn load_preview_with_cache(
         }
     }
 
-    if ext.as_deref().is_some_and(is_image_extension) {
+    if ext.as_deref().is_some_and(is_visual_preview_extension) {
         if let Some(cache) = thumbnail_cache
             && let Ok(Some(rgba)) = cache.get_or_load(path, entry.flags, PREVIEW_IMAGE_EDGE_PX)
         {
@@ -248,6 +254,15 @@ pub fn load_preview_with_cache(
         };
     }
 
+    if ext.as_deref().is_some_and(is_per_file_icon_ext) {
+        if let Some(cache) = icon_cache
+            && let Ok(rgba) = cache.get_or_load_path(path, entry.flags)
+        {
+            return PreviewPayload::Image(rgba);
+        }
+        return summary_for_entry(entry, ext.as_deref());
+    }
+
     if let Some(text_payload) = read_bounded_utf8_text(path, entry.size, max_text_bytes) {
         return text_payload;
     }
@@ -255,11 +270,34 @@ pub fn load_preview_with_cache(
     summary_for_entry(entry, ext.as_deref())
 }
 
-fn is_image_extension(ext: &str) -> bool {
+fn is_visual_preview_extension(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "tif" | "tiff" | "avif" | "heic"
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "bmp"
+            | "webp"
+            | "ico"
+            | "tif"
+            | "tiff"
+            | "avif"
+            | "heic"
+            | "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "webm"
+            | "wmv"
+            | "m4v"
+            | "flv"
+            | "pdf"
     )
+}
+
+fn is_image_extension(ext: &str) -> bool {
+    is_visual_preview_extension(ext)
 }
 
 fn extension_details(ext: Option<&str>) -> Vec<(TextKey, CompactString)> {
@@ -397,7 +435,7 @@ pub fn render_preview_drawer(
     };
 
     div()
-        .w(px(300.0))
+        .w(px(380.0))
         .h_full()
         .flex_shrink_0()
         .flex()
@@ -518,7 +556,8 @@ fn render_image_preview(
 ) -> AnyElement {
     let mut container = div()
         .flex_1()
-        .p(px(14.0))
+        .w_full()
+        .p(px(16.0))
         .flex()
         .items_center()
         .justify_center()
@@ -526,15 +565,20 @@ fn render_image_preview(
     if let Some(render_img) = rendered_image {
         container = container.child(
             div()
-                .p(px(8.0))
-                .rounded(px(6.0))
+                .w_full()
+                .p(px(10.0))
+                .rounded(px(10.0))
                 .bg(rgb(theme.surface))
                 .border_1()
                 .border_color(rgb(theme.border))
+                .flex()
+                .items_center()
+                .justify_center()
                 .child(
                     img(ImageSource::Render(render_img))
-                        .max_w(px(256.0))
-                        .max_h(px(256.0)),
+                        .w_full()
+                        .h(px(360.0))
+                        .object_fit(ObjectFit::Contain),
                 ),
         );
     }

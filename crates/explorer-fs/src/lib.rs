@@ -14,7 +14,10 @@ pub mod path;
 pub mod reader;
 pub mod watcher;
 
-pub use archive::{extract_zip_entries, list_zip_dir};
+pub use archive::{
+    extract_archive_all, extract_archive_entry_to_temp, extract_zip_entries,
+    is_supported_archive_ext, list_archive_dir, list_zip_dir,
+};
 pub use credentials::{
     CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,
 };
@@ -26,16 +29,19 @@ pub use icons::{
 };
 pub use model::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, Location, NetworkLocation,
-    QuickAccessKind,
+    QuickAccessKind, ShellEntry,
 };
 pub use ops::{
-    ShellOpKind, ShellOpWorker, move_cross_volume_safe, move_same_volume_atomic, open_path_default,
-    open_properties_dialog, open_shell_target, open_system_recycle_bin, replace_file_atomic,
-    system_ui_language_id, unpin_from_windows_quick_access,
+    ShellOpKind, ShellOpWorker, empty_recycle_bin, invoke_shell_item_verb, move_cross_volume_safe,
+    move_same_volume_atomic, open_path_default, open_path_default_async, open_properties_dialog,
+    open_properties_dialog_async, open_shell_target, open_shell_target_async,
+    open_system_recycle_bin, replace_file_atomic, system_ui_language_id,
+    unpin_from_windows_quick_access,
 };
 pub use path::{canonicalize_win32, to_extended_win32_path};
 pub use reader::{
     DirChunk, ReadOptions, known_quick_access_dirs, list_drives, list_network_locations,
-    list_windows_pinned_folders, stream_directory,
+    list_shell_namespace, list_windows_pinned_folders, resolve_shortcut_target, stream_directory,
+    visit_directory_fast,
 };
 pub use watcher::{DirWatcher, WatchEvent};

@@ -12,6 +12,7 @@ use windows::Win32::Graphics::Dwm::{
     DWM_SYSTEMBACKDROP_TYPE, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
 };
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PSAPI_WORKING_SET_INFORMATION,
@@ -21,6 +22,14 @@ use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegG
 use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 use windows::Win32::System::Threading::GetCurrentProcess;
 use windows::core::{BOOL, PCSTR, w};
+
+/// Attaches stdout/stderr to the parent terminal when `ExplorerRS` is invoked from a CLI with
+/// diagnostic flags (such as `--measure-idle-ram`) despite running under the `windows` subsystem.
+pub fn attach_parent_console_if_available() {
+    // SAFETY: `AttachConsole(ATTACH_PARENT_PROCESS)` safely attaches if a parent console exists
+    // and returns an error (ignored) when launched from Explorer/taskbar.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
 
 /// Configures Windows 10/11 process-wide dark-mode preference in `uxtheme.dll` (`SetPreferredAppMode`
 /// ordinal 135 + `FlushMenuThemes` ordinal 136) so Win32 menus and Shell dialogs match the app theme.

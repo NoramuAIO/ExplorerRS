@@ -1,5 +1,7 @@
 //! Isolated out-of-process Windows shell context menu helper binary.
 
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
 use std::io::Read as _;
 use std::path::PathBuf;
 

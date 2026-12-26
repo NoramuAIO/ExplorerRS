@@ -3,30 +3,32 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{SendTimeoutError, Sender, unbounded};
-use explorer_fs::{EntryFlags, ExtInterner, ReadOptions, stream_directory};
+use compact_str::CompactString;
+use crossbeam_channel::{SendTimeoutError, Sender};
+use explorer_fs::{EntryFlags, ExtInterner, visit_directory_fast};
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use rayon::{Scope, ThreadPool, ThreadPoolBuilder};
 
+use crate::query::matches_filters_fast;
 use crate::{ParsedQuery, SearchBackend, SearchError, SearchHit, SearchStats, fold_search_text};
 
 const MAX_WORKER_THREADS: usize = 8;
 const SINK_SEND_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 thread_local! {
-    static WORKER_MATCHER: RefCell<MatcherState> = RefCell::new(MatcherState::new());
+    static WORKER_STATE: RefCell<WorkerScratch> = RefCell::new(WorkerScratch::new());
 }
 
-struct MatcherState {
+struct WorkerScratch {
     matcher: Matcher,
     utf32_buf: Vec<char>,
 }
 
-impl MatcherState {
+impl WorkerScratch {
     fn new() -> Self {
         Self {
             matcher: Matcher::new(Config::DEFAULT),
@@ -54,7 +56,7 @@ pub const fn should_descend(flags: EntryFlags) -> bool {
 /// Cancellable parallel Win32 filesystem search backend backed by a bounded `rayon` pool.
 #[derive(Debug)]
 pub struct ParallelWin32Backend {
-    interner: Arc<ExtInterner>,
+    _interner: Arc<ExtInterner>,
     pool: ThreadPool,
     worker_threads: usize,
 }
@@ -78,7 +80,7 @@ impl ParallelWin32Backend {
             .build()?;
 
         Ok(Self {
-            interner,
+            _interner: interner,
             pool,
             worker_threads,
         })
@@ -92,7 +94,6 @@ impl ParallelWin32Backend {
 }
 
 struct SearchContext<'a> {
-    interner: &'a ExtInterner,
     query: &'a ParsedQuery,
     pattern: Option<Pattern>,
     cancel: &'a AtomicBool,
@@ -130,74 +131,69 @@ fn scan_directory<'scope>(scope: &Scope<'scope>, dir: &Path, ctx: &'scope Search
         return;
     }
 
-    let (chunk_tx, chunk_rx) = unbounded();
-    let current_gen = AtomicU64::new(1);
-    let opts = ReadOptions {
-        first_chunk_size: 1024,
-        chunk_size: 2048,
-        include_hidden: true,
-        include_system: true,
-    };
+    let mut local_name = String::new();
+    let mut local_fold = String::new();
+    let mut local_scanned = 0usize;
 
-    if stream_directory(dir, ctx.interner, opts, 1, &current_gen, &chunk_tx).is_err() {
-        return;
-    }
-    drop(chunk_tx);
-
-    for chunk in chunk_rx {
-        if ctx.is_stopped() {
-            return;
-        }
-        for entry in chunk.entries {
+    let _ = visit_directory_fast(
+        dir,
+        &mut local_name,
+        &mut local_fold,
+        |name, fold, flags, size, modified_ns| {
             if ctx.is_stopped() {
-                return;
+                return false;
             }
-            ctx.scanned.fetch_add(1, Ordering::Relaxed);
+            local_scanned += 1;
 
-            if should_descend(entry.flags) {
-                let child_dir = dir.join(entry.name.as_str());
+            if should_descend(flags) {
+                let child_dir = dir.join(name);
                 scope.spawn(move |inner_scope| {
                     scan_directory(inner_scope, &child_dir, ctx);
                 });
             }
 
-            if !crate::matches_filters(&entry, ctx.interner, ctx.query) {
-                continue;
+            if !matches_filters_fast(fold, flags, size, modified_ns, ctx.query) {
+                return true;
             }
 
             let match_score = match ctx.pattern.as_ref() {
                 None => 0,
                 Some(pattern) => {
                     let folded_storage;
-                    let folded_name: &str = if entry.name.is_ascii() {
-                        &entry.name_fold
+                    let folded_name: &str = if name.is_ascii() {
+                        fold
                     } else {
-                        folded_storage = fold_search_text(&entry.name);
+                        folded_storage = fold_search_text(name);
                         &folded_storage
                     };
                     let Some(val) =
-                        WORKER_MATCHER.with(|cell| cell.borrow_mut().score(pattern, folded_name))
+                        WORKER_STATE.with(|cell| cell.borrow_mut().score(pattern, folded_name))
                     else {
-                        continue;
+                        return true;
                     };
                     val
                 }
             };
 
             let hit = SearchHit {
-                path: dir.join(entry.name.as_str()),
-                name: entry.name,
-                size: entry.size,
-                modified_ns: entry.modified_ns,
-                flags: entry.flags,
+                path: dir.join(name),
+                name: CompactString::new(name),
+                size,
+                modified_ns,
+                flags,
                 score: match_score,
             };
 
             if !ctx.send_hit(hit) {
-                return;
+                return false;
             }
             ctx.matched.fetch_add(1, Ordering::Relaxed);
-        }
+            true
+        },
+    );
+
+    if local_scanned > 0 {
+        ctx.scanned.fetch_add(local_scanned, Ordering::Relaxed);
     }
 }
 
@@ -250,7 +246,6 @@ impl SearchBackend for ParallelWin32Backend {
         });
 
         let ctx = SearchContext {
-            interner: &self.interner,
             query,
             pattern,
             cancel,

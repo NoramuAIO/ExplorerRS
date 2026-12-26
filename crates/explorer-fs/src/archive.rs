@@ -6,13 +6,264 @@ use std::fs::{self, File};
 use std::io::{self, BufReader};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
+use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 
 use compact_str::CompactString;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use zip::ZipArchive;
 
 use crate::{EntryFlags, ExtId, ExtInterner, FileEntry, FsError, to_extended_win32_path};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Returns `true` when `ext` is an archive format browsable natively inside `ExplorerRS`
+/// (`.zip`, `.rar`, `.7z`, `.tar`, `.tgz`, `.gz`, `.bz2`, `.xz`, `.zst`).
+#[must_use]
+pub fn is_supported_archive_ext(ext: &str) -> bool {
+    let trimmed = ext.trim_start_matches('.');
+    trimmed.eq_ignore_ascii_case("zip")
+        || trimmed.eq_ignore_ascii_case("rar")
+        || trimmed.eq_ignore_ascii_case("7z")
+        || trimmed.eq_ignore_ascii_case("tar")
+        || trimmed.eq_ignore_ascii_case("tgz")
+        || trimmed.eq_ignore_ascii_case("gz")
+        || trimmed.eq_ignore_ascii_case("bz2")
+        || trimmed.eq_ignore_ascii_case("xz")
+        || trimmed.eq_ignore_ascii_case("zst")
+}
+
+/// Lists immediate child entries at `inner_dir` inside any supported archive (`.zip`, `.rar`,
+/// `.7z`, `.tar`, etc.), using native Rust zip parsing for `.zip` and Windows 11's built-in
+/// `tar.exe` (`libarchive`) for `.rar`/`.7z`/`.tar` formats.
+///
+/// # Errors
+///
+/// Returns [`FsError::InvalidPath`], [`FsError::Io`], or [`FsError::Zip`] if listing fails or any
+/// entry violates Zip-Slip path containment.
+pub fn list_archive_dir(
+    archive_path: &Path,
+    inner_dir: &str,
+    interner: &ExtInterner,
+) -> Result<Vec<FileEntry>, FsError> {
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip && let Ok(entries) = list_zip_dir(archive_path, inner_dir, interner) {
+        return Ok(entries);
+    }
+    list_bsdtar_dir(archive_path, inner_dir, interner)
+}
+
+fn list_bsdtar_dir(
+    archive_path: &Path,
+    inner_dir: &str,
+    interner: &ExtInterner,
+) -> Result<Vec<FileEntry>, FsError> {
+    validate_host_path(archive_path)?;
+    let folded_prefix: Vec<CompactString> = normalize_inner_dir(inner_dir)?
+        .into_iter()
+        .map(|seg| fold_name(&seg))
+        .collect();
+
+    let output = Command::new("tar.exe")
+        .arg("-tf")
+        .arg(archive_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|source| FsError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(FsError::Io {
+            path: archive_path.to_path_buf(),
+            source: io::Error::other(format!("tar.exe failed: {}", stderr.trim())),
+        });
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut dirs: HashMap<CompactString, FileEntry> = HashMap::new();
+    let mut files: HashMap<CompactString, FileEntry> = HashMap::new();
+
+    for raw_line in stdout.lines() {
+        let raw_name = raw_line.trim_end_matches('\r');
+        if raw_name.is_empty() {
+            continue;
+        }
+        let cleaned = raw_name.trim_start_matches("./").trim_start_matches(".\\");
+        if cleaned.is_empty() {
+            continue;
+        }
+        let Ok(segments) = validate_archive_entry_name(cleaned, Some(PathBuf::from(cleaned)))
+        else {
+            continue;
+        };
+        if !prefix_matches_folded(&segments, &folded_prefix) {
+            continue;
+        }
+
+        let child = &segments[folded_prefix.len()];
+        let is_nested = segments.len() > folded_prefix.len() + 1;
+        let is_explicit_dir = !is_nested && (cleaned.ends_with('/') || cleaned.ends_with('\\'));
+
+        if is_nested || is_explicit_dir {
+            let name_fold = fold_name(child);
+            dirs.entry(name_fold.clone()).or_insert_with(|| FileEntry {
+                name: CompactString::new(child),
+                name_fold,
+                ext_id: ExtId::NONE,
+                size: 0,
+                modified_ns: 0,
+                created_ns: 0,
+                flags: EntryFlags::DIR,
+            });
+        } else {
+            let name_fold = fold_name(child);
+            let ext_id =
+                extract_extension(&name_fold).map_or(ExtId::NONE, |ext| interner.intern(ext));
+            files.entry(name_fold.clone()).or_insert_with(|| FileEntry {
+                name: CompactString::new(child),
+                name_fold,
+                ext_id,
+                size: 0,
+                modified_ns: 0,
+                created_ns: 0,
+                flags: EntryFlags::EMPTY,
+            });
+        }
+    }
+
+    let mut entries = Vec::with_capacity(dirs.len() + files.len());
+    entries.extend(dirs.into_values());
+    entries.extend(files.into_values());
+    entries.sort_by(|a, b| {
+        b.flags
+            .is_dir()
+            .cmp(&a.flags.is_dir())
+            .then_with(|| a.name_fold.cmp(&b.name_fold))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+/// Extracts a single file `inner_path` from `archive_path` into a per-user temporary directory and
+/// returns the extracted file path so the user can open files directly from inside `.zip`/`.rar`/
+/// `.7z`/`.tar` archives.
+///
+/// # Errors
+///
+/// Returns [`FsError::InvalidPath`], [`FsError::Io`], or [`FsError::Zip`] on extraction failure.
+pub fn extract_archive_entry_to_temp(
+    archive_path: &Path,
+    inner_path: &str,
+) -> Result<PathBuf, FsError> {
+    validate_host_path(archive_path)?;
+    let segments = normalize_inner_dir(inner_path)?;
+    if segments.is_empty() {
+        return Err(FsError::InvalidPath(PathBuf::from(inner_path)));
+    }
+    let rel = path_from_segments(&segments);
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let temp_root = std::env::temp_dir().join(format!("ExplorerRS_arc_{stamp:x}"));
+    fs::create_dir_all(&temp_root).map_err(|source| FsError::Io {
+        path: temp_root.clone(),
+        source,
+    })?;
+
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    let normalized_inner = segments.join("/");
+
+    if is_zip
+        && extract_zip_entries(archive_path, Some(&[normalized_inner.as_str()]), &temp_root).is_ok()
+    {
+        let candidate = temp_root.join(&rel);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    let output = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&temp_root)
+        .arg(&normalized_inner)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|source| FsError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(FsError::Io {
+            path: archive_path.to_path_buf(),
+            source: io::Error::other(format!("tar.exe extract failed: {}", stderr.trim())),
+        });
+    }
+
+    let extracted = temp_root.join(&rel);
+    if extracted.exists() {
+        Ok(extracted)
+    } else {
+        Err(FsError::Io {
+            path: extracted,
+            source: io::Error::new(io::ErrorKind::NotFound, "extracted archive entry not found"),
+        })
+    }
+}
+
+/// Extracts all entries of `archive_path` (`.zip`, `.rar`, `.7z`, `.tar`, etc.) into `dest_dir`.
+///
+/// # Errors
+///
+/// Returns [`FsError::InvalidPath`], [`FsError::Io`], or [`FsError::Zip`] on extraction failure.
+pub fn extract_archive_all(archive_path: &Path, dest_dir: &Path) -> Result<(), FsError> {
+    validate_host_path(archive_path)?;
+    validate_host_path(dest_dir)?;
+    fs::create_dir_all(dest_dir).map_err(|source| FsError::Io {
+        path: dest_dir.to_path_buf(),
+        source,
+    })?;
+
+    let is_zip = archive_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"));
+    if is_zip && extract_zip_entries(archive_path, None, dest_dir).is_ok() {
+        return Ok(());
+    }
+
+    let output = Command::new("tar.exe")
+        .arg("-xf")
+        .arg(archive_path)
+        .arg("-C")
+        .arg(dest_dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|source| FsError::Io {
+            path: archive_path.to_path_buf(),
+            source,
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(FsError::Io {
+            path: archive_path.to_path_buf(),
+            source: io::Error::other(format!("tar.exe extract failed: {}", stderr.trim())),
+        });
+    }
+    Ok(())
+}
 
 /// Lists the immediate child directories and files at `inner_dir` inside a `.zip` archive.
 ///

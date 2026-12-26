@@ -19,13 +19,15 @@ use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Shell::{
+    BHID_SFUIObject, CMF_DEFAULTONLY, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
     COPYENGINE_E_USER_CANCELLED, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_SILENT,
     FOF_WANTNUKEWARNING, FOFX_RECYCLEONDELETE, FOFX_SHOWELEVATIONPROMPT, FileOperation,
-    IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SHCreateItemFromParsingName,
-    SHELLEXECUTEINFOW, ShellExecuteExW,
+    IContextMenu, IFileOperation, IShellItem, SEE_MASK_INVOKEIDLIST, SEE_MASK_UNICODE,
+    SHCreateItemFromParsingName, SHELLEXECUTEINFOW, SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
+    SHERB_NOSOUND, SHEmptyRecycleBinW, ShellExecuteExW,
 };
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{PCWSTR, w};
+use windows::core::{PCSTR, PCWSTR, w};
 
 use crate::{FsError, to_extended_win32_path};
 
@@ -615,6 +617,146 @@ pub fn open_shell_target(target: &str, owner_hwnd: Option<isize>) -> Result<(), 
     }
 
     open_path_default(Path::new(target), owner_hwnd)
+}
+
+/// Launches [`open_path_default`] asynchronously on a short-lived STA worker thread so Win32
+/// Shell message pumping (especially for `.lnk` shortcuts) never re-enters a GPUI UI borrow.
+pub fn open_path_default_async(path: PathBuf, owner_hwnd: Option<isize>) {
+    let _ = thread::Builder::new()
+        .name("explorer-shell-open".to_owned())
+        .spawn(move || {
+            let _com = ComStaGuard::init();
+            if let Err(err) = open_path_default(&path, owner_hwnd) {
+                tracing::warn!(?err, path = %path.display(), "async open_path_default failed");
+            }
+        });
+}
+
+/// Launches [`open_properties_dialog`] asynchronously on a short-lived STA worker thread.
+pub fn open_properties_dialog_async(path: PathBuf, owner_hwnd: Option<isize>) {
+    let _ = thread::Builder::new()
+        .name("explorer-shell-props".to_owned())
+        .spawn(move || {
+            let _com = ComStaGuard::init();
+            if let Err(err) = open_properties_dialog(&path, owner_hwnd) {
+                tracing::warn!(?err, path = %path.display(), "async open_properties_dialog failed");
+            }
+        });
+}
+
+/// Launches [`open_shell_target`] asynchronously on a short-lived STA worker thread.
+pub fn open_shell_target_async(target: String, owner_hwnd: Option<isize>) {
+    let _ = thread::Builder::new()
+        .name("explorer-shell-target".to_owned())
+        .spawn(move || {
+            let _com = ComStaGuard::init();
+            if let Err(err) = open_shell_target(&target, owner_hwnd) {
+                tracing::warn!(?err, %target, "async open_shell_target failed");
+            }
+        });
+}
+
+/// Empties the Windows Recycle Bin silently without showing a legacy white Win32 dialog.
+///
+/// # Errors
+///
+/// Returns [`FsError::Win32`] if `SHEmptyRecycleBinW` fails.
+pub fn empty_recycle_bin(owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    let hwnd = owner_hwnd.map(hwnd_from_isize);
+    #[expect(
+        unsafe_code,
+        reason = "Emptying Windows Recycle Bin via SHEmptyRecycleBinW"
+    )]
+    // SAFETY: `hwnd` is an optional window handle and `PCWSTR::null()` targets all drives.
+    unsafe {
+        SHEmptyRecycleBinW(
+            hwnd,
+            PCWSTR::null(),
+            SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI | SHERB_NOSOUND,
+        )
+    }
+    .map_err(|err| FsError::Win32 {
+        api: "SHEmptyRecycleBinW",
+        code: win32_code_from_error(&err),
+        path: None,
+    })
+}
+
+/// Invokes a Windows Shell context-menu verb (such as `"undelete"` for Recycle Bin restore,
+/// `"delete"`, or `"open"`) on a virtual Shell item identified by `parsing_name`.
+///
+/// # Errors
+///
+/// - Returns [`FsError::InvalidPath`] if `parsing_name` or `verb` is empty or contains NUL.
+/// - Returns [`FsError::Win32`] if COM binding or `IContextMenu::InvokeCommand` fails.
+pub fn invoke_shell_item_verb(
+    parsing_name: &str,
+    verb: &str,
+    owner_hwnd: Option<isize>,
+) -> Result<(), FsError> {
+    if parsing_name.is_empty() || parsing_name.contains('\0') {
+        return Err(FsError::InvalidPath(PathBuf::from(parsing_name)));
+    }
+    if verb.is_empty() || verb.contains('\0') {
+        return Err(FsError::InvalidPath(PathBuf::from(verb)));
+    }
+
+    let _com = ComStaGuard::init()?;
+    let mut wide_name: Vec<u16> = parsing_name.encode_utf16().collect();
+    wide_name.push(0);
+
+    #[expect(
+        unsafe_code,
+        reason = "Binding virtual Shell parsing name to IShellItem for verb invocation"
+    )]
+    // SAFETY: `wide_name` is NUL-terminated UTF-16 and STA COM is initialized.
+    let item: IShellItem = unsafe { SHCreateItemFromParsingName(PCWSTR(wide_name.as_ptr()), None) }
+        .map_err(|err| FsError::Win32 {
+            api: "SHCreateItemFromParsingName",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(parsing_name)),
+        })?;
+
+    #[expect(
+        unsafe_code,
+        reason = "Binding IContextMenu via BHID_SFUIObject to invoke a shell verb"
+    )]
+    // SAFETY: `item` is a valid `IShellItem` COM interface pointer.
+    let menu: IContextMenu =
+        unsafe { item.BindToHandler(None, &BHID_SFUIObject) }.map_err(|err| FsError::Win32 {
+            api: "IShellItem::BindToHandler(IContextMenu)",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(parsing_name)),
+        })?;
+
+    let verb_cstr =
+        std::ffi::CString::new(verb).map_err(|_| FsError::InvalidPath(PathBuf::from(verb)))?;
+    let mut verb_wide: Vec<u16> = verb.encode_utf16().collect();
+    verb_wide.push(0);
+
+    let cb_size = u32::try_from(std::mem::size_of::<CMINVOKECOMMANDINFOEX>()).unwrap_or(0);
+    let info = CMINVOKECOMMANDINFOEX {
+        cbSize: cb_size,
+        fMask: SEE_MASK_UNICODE | CMF_DEFAULTONLY,
+        hwnd: owner_hwnd.map_or(HWND::default(), hwnd_from_isize),
+        lpVerb: PCSTR(verb_cstr.as_ptr().cast::<u8>()),
+        lpVerbW: PCWSTR(verb_wide.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Invoking shell verb via IContextMenu::InvokeCommand"
+    )]
+    // SAFETY: `menu` is valid and `info` points to stack-owned C/UTF-16 verb strings alive for the call.
+    unsafe { menu.InvokeCommand((&raw const info).cast::<CMINVOKECOMMANDINFO>()) }.map_err(|err| {
+        FsError::Win32 {
+            api: "IContextMenu::InvokeCommand",
+            code: win32_code_from_error(&err),
+            path: Some(PathBuf::from(parsing_name)),
+        }
+    })
 }
 
 /// Unpins `path` from Windows Quick Access using the `"unpinfromhome"` Shell verb.

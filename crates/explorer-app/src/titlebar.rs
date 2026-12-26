@@ -18,7 +18,7 @@ use gpui_kit::{
 };
 use image::{Frame, ImageBuffer, Rgba, imageops::FilterType};
 
-use crate::icons::{AppIcon, location_icon_and_color, render_icon, render_icon_inherited};
+use crate::icons::{AppIcon, location_icon_and_color, render_icon};
 use crate::theme::FluentTheme;
 use crate::workspaces_modal::workspace_app_icon;
 
@@ -345,6 +345,7 @@ pub fn render_titlebar(
     left_cluster = left_cluster.child(
         div()
             .id("tab-new-btn")
+            .group("tab-new-btn")
             .w(px(28.0))
             .h(px(28.0))
             .ml(px(2.0))
@@ -356,11 +357,9 @@ pub fn render_titlebar(
             .border_1()
             .border_color(rgba(0x0000_0000))
             .cursor_pointer()
-            .text_color(rgb(theme.text_secondary))
             .hover(move |s| {
                 s.bg(theme.bg_card_hover())
                     .border_color(rgb(theme.border_subtle))
-                    .text_color(rgb(theme.text_primary))
             })
             .drag_over::<DraggedTab>(move |style, dragged, _, _| {
                 if dragged.from_index == last_slot {
@@ -377,7 +376,12 @@ pub fn render_titlebar(
             .on_click(move |_, window, cx| {
                 on_new(window, cx);
             })
-            .child(render_icon_inherited(AppIcon::Plus, 14.0)),
+            .child(
+                render_icon(AppIcon::Plus, 14.0, theme.text_secondary)
+                    .group_hover("tab-new-btn", move |s| {
+                        s.text_color(rgb(theme.text_primary))
+                    }),
+            ),
     );
 
     // Middle: Native drag & double-click maximize region
@@ -619,9 +623,11 @@ fn render_floating_tab(
                 ))
                 .child(div().flex_1().min_w(px(0.0)).truncate().child(title)),
         )
-        .child(
+        .child({
+            let close_group = gpui_kit::SharedString::from(format!("tab-close-{}", tab_id.0));
             div()
                 .id(("tab-close", tab_id.0))
+                .group(close_group.clone())
                 .w(px(18.0))
                 .h(px(18.0))
                 .flex_shrink_0()
@@ -629,11 +635,7 @@ fn render_floating_tab(
                 .items_center()
                 .justify_center()
                 .rounded(px(5.0))
-                .text_color(rgb(close_idle_color))
-                .hover(move |s| {
-                    s.bg(theme.bg_card_hover())
-                        .text_color(rgb(theme.text_primary))
-                })
+                .hover(move |s| s.bg(theme.bg_card_hover()))
                 .on_mouse_down(MouseButton::Left, |_, window, cx| {
                     window.prevent_default();
                     cx.stop_propagation();
@@ -642,8 +644,11 @@ fn render_floating_tab(
                     cx.stop_propagation();
                     on_close(tab_id, window, cx);
                 })
-                .child(render_icon_inherited(AppIcon::WindowClose, 11.0)),
-        );
+                .child(
+                    render_icon(AppIcon::WindowClose, 11.0, close_idle_color)
+                        .group_hover(close_group, move |s| s.text_color(rgb(theme.text_primary))),
+                )
+        });
 
     if is_active {
         inner = inner.child(
@@ -706,8 +711,14 @@ fn win_control_btn(
     is_close: bool,
     theme: FluentTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let idle_glyph = if theme.dwm_dark {
+        0x00CB_D5E1
+    } else {
+        0x0033_4155
+    };
     let base = div()
         .id(id)
+        .group(id)
         .w(px(34.0))
         .h(px(28.0))
         .flex_shrink_0()
@@ -721,23 +732,22 @@ fn win_control_btn(
         .window_control_area(area);
 
     if is_close {
-        base.text_color(rgb(theme.text_secondary))
-            .hover(|s| {
-                s.bg(rgb(0x00E8_1123))
-                    .border_color(rgb(0x00F1_3B4A))
-                    .text_color(rgb(0x00FF_FFFF))
-            })
-            .active(|s| s.bg(rgb(0x00B8_0E1C)).text_color(rgb(0x00FF_FFFF)))
-            .child(render_icon_inherited(icon, 14.0))
+        base.hover(|s| s.bg(rgb(0x00E8_1123)).border_color(rgb(0x00F1_3B4A)))
+            .active(|s| s.bg(rgb(0x00B8_0E1C)))
+            .child(
+                render_icon(icon, 14.0, idle_glyph)
+                    .group_hover(id, |s| s.text_color(rgb(0x00FF_FFFF))),
+            )
     } else {
-        base.text_color(rgb(theme.text_secondary))
-            .hover(move |s| {
-                s.bg(theme.bg_card_hover())
-                    .border_color(rgb(theme.border_subtle))
-                    .text_color(rgb(theme.text_primary))
-            })
-            .active(move |s| s.bg(theme.hover_bg()).text_color(rgb(theme.text_primary)))
-            .child(render_icon_inherited(icon, 14.0))
+        base.hover(move |s| {
+            s.bg(theme.bg_card_hover())
+                .border_color(rgb(theme.border_subtle))
+        })
+        .active(move |s| s.bg(theme.hover_bg()))
+        .child(
+            render_icon(icon, 14.0, idle_glyph)
+                .group_hover(id, move |s| s.text_color(rgb(theme.text_primary))),
+        )
     }
 }
 

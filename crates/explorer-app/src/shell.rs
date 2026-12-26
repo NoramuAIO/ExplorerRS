@@ -388,8 +388,8 @@ impl ExplorerWindow {
                 load_provider_profiles(&p)
             });
         let journal_dir = ProjectDirs::from("", "", "ExplorerRS").map_or_else(
-            || std::env::temp_dir().join("ExplorerRS_ai_journals"),
-            |d| d.data_local_dir().join("ai_journals"),
+            || std::env::temp_dir().join("ExplorerRS_journals"),
+            |d| d.data_local_dir().join("journals"),
         );
         let journal_store = Arc::new(JournalStore::new(journal_dir, journal_retention));
         let incomplete_txs = journal_store
@@ -2891,10 +2891,13 @@ impl ExplorerWindow {
 
 impl ExplorerWindow {
     fn active_provider_config(&self) -> ProviderConfig {
-        self.provider_store
+        let mut cfg = self
+            .provider_store
             .active_profile()
             .cloned()
-            .unwrap_or_else(|| ProviderProfileStore::default().profiles[0].clone())
+            .unwrap_or_else(|| ProviderProfileStore::default().profiles[0].clone());
+        cfg.is_local = cfg.kind == ProviderKind::OpenAiCompat && cfg.is_local;
+        cfg
     }
 
     fn current_fs_dir(&self) -> Option<PathBuf> {
@@ -3150,7 +3153,8 @@ impl ExplorerWindow {
                         {
                             let snap = snapshot.clone();
                             let inc = *include_snippets;
-                            this.start_ai_planning(snap, inc, window, cx);
+                            let active_cfg = this.active_provider_config();
+                            this.start_ai_planning(snap, inc, active_cfg, window, cx);
                         }
                     });
                 }),
@@ -3258,8 +3262,6 @@ impl ExplorerWindow {
 
         let cfg = self.ai_drawer.build_scan_config();
         let interner = Arc::clone(&self.interner);
-        let is_local = self.active_provider_config().is_local;
-        let auto_proceed = self.ai_drawer.auto_proceed_local;
 
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
@@ -3272,13 +3274,16 @@ impl ExplorerWindow {
                 }
                 match res {
                     Ok(snapshot) => {
+                        let active_cfg = view.active_provider_config();
+                        let is_local = active_cfg.is_local;
+                        let auto_proceed = view.ai_drawer.auto_proceed_local;
                         view.ai_drawer
                             .on_scan_complete(snapshot, is_local, auto_proceed);
                         if matches!(view.ai_drawer.stage, AiDrawerStage::Planning)
                             && let Some(snap) = view.ai_drawer.pending_local_snapshot.take()
                         {
-                            let inc = view.ai_drawer.deep_summary;
-                            view.start_ai_planning(snap, inc, window, cx);
+                            let inc = snap.peeked_count > 0 || view.ai_drawer.deep_summary;
+                            view.start_ai_planning(snap, inc, active_cfg, window, cx);
                             return;
                         }
                     }
@@ -3296,6 +3301,7 @@ impl ExplorerWindow {
         &mut self,
         snapshot: ScanSnapshot,
         include_snippets: bool,
+        provider_cfg: ProviderConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -3308,7 +3314,6 @@ impl ExplorerWindow {
         self.ai_drawer.stage = AiDrawerStage::Planning;
         cx.notify();
 
-        let provider_cfg = self.active_provider_config();
         let api_key = read_provider_api_key(&provider_cfg.id);
         let custom = self.ai_instruction_input.read(cx).value().to_string();
         let opts = self
@@ -3416,6 +3421,12 @@ impl ExplorerWindow {
     }
 
     fn undo_ai_transaction(&mut self, tx_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ai_drawer.undo_in_flight {
+            return;
+        }
+        self.ai_drawer.undo_in_flight = true;
+        cx.notify();
+
         let store = Arc::clone(&self.journal_store);
         let affected_dirs = self.ai_drawer.affected_directories();
 
@@ -3425,9 +3436,12 @@ impl ExplorerWindow {
                 .spawn(async move { store.undo_transaction(tx_id) })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.ai_drawer.undo_in_flight = false;
                 match res {
                     Ok(report) => {
-                        view.incomplete_txs.retain(|tx| tx.tx_id != tx_id);
+                        if report.failed_restores.is_empty() {
+                            view.incomplete_txs.retain(|tx| tx.tx_id != tx_id);
+                        }
                         view.ai_drawer.last_undo_report = Some(report);
                         if let Ok(txs) = view.journal_store.list_recent() {
                             view.ai_drawer.recent_transactions = txs;
@@ -3501,8 +3515,19 @@ impl ExplorerWindow {
         }
     }
 
-    fn save_settings_modal(&mut self, cx: &mut Context<Self>) {
+    fn save_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_active_profile_from_inputs(cx);
+        let pending_key = self.settings_api_key_input.read(cx).value().to_string();
+        if !pending_key.trim().is_empty() {
+            if let Err(err) = self.settings_modal.save_active_api_key(&pending_key) {
+                self.settings_modal.status_message = Some(err);
+                cx.notify();
+                return;
+            }
+            self.settings_api_key_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+        }
         let new_settings = self.settings_modal.draft_settings.clone().clamped();
 
         if let Some(path) = default_settings_path()
@@ -3566,8 +3591,8 @@ impl ExplorerWindow {
                         cx.notify();
                     });
                 }),
-                on_save: Box::new(move |_, cx| {
-                    e_save.update(cx, ExplorerWindow::save_settings_modal);
+                on_save: Box::new(move |window, cx| {
+                    e_save.update(cx, |this, cx| this.save_settings_modal(window, cx));
                 }),
                 on_set_locale: Box::new(move |loc, _, cx| {
                     e_locale.update(cx, |this, cx| {
@@ -3639,6 +3664,9 @@ impl ExplorerWindow {
                         let idx = this.settings_modal.provider_store.active_index;
                         if let Some(p) = this.settings_modal.provider_store.profiles.get_mut(idx) {
                             p.kind = kind;
+                            if kind != ProviderKind::OpenAiCompat {
+                                p.is_local = false;
+                            }
                         }
                         cx.notify();
                     });
@@ -3647,7 +3675,11 @@ impl ExplorerWindow {
                     e_local.update(cx, |this, cx| {
                         let idx = this.settings_modal.provider_store.active_index;
                         if let Some(p) = this.settings_modal.provider_store.profiles.get_mut(idx) {
-                            p.is_local = !p.is_local;
+                            if p.kind == ProviderKind::OpenAiCompat {
+                                p.is_local = !p.is_local;
+                            } else {
+                                p.is_local = false;
+                            }
                         }
                         cx.notify();
                     });
@@ -3656,10 +3688,11 @@ impl ExplorerWindow {
                     e_save_key.update(cx, |this, cx| {
                         let key_val = this.settings_api_key_input.read(cx).value().to_string();
                         if !key_val.trim().is_empty() {
-                            this.settings_modal.save_active_api_key(&key_val);
-                            this.settings_api_key_input.update(cx, |input, cx| {
-                                input.set_value(String::new(), window, cx);
-                            });
+                            if this.settings_modal.save_active_api_key(&key_val).is_ok() {
+                                this.settings_api_key_input.update(cx, |input, cx| {
+                                    input.set_value(String::new(), window, cx);
+                                });
+                            }
                             cx.notify();
                         }
                     });

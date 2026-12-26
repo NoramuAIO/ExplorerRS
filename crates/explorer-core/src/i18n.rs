@@ -403,6 +403,12 @@ define_text_keys! {
     AiMovesCount => ("taşıma", "moves"),
     /// Unit label for removed/created directory counts in AI undo banners.
     AiDirsCount => ("klasör", "dirs"),
+    /// Badge shown when AI plan execution was cancelled early.
+    AiCancelled => ("İşlem kullanıcı tarafından iptal edildi", "Operation cancelled by user"),
+    /// Label for system instruction in the outbound payload preview modal.
+    AiSystemInstruction => ("Sistem Talimatı", "System Instruction"),
+    /// Truncation notice when outbound payload preview exceeds 120 items.
+    AiPayloadTruncated => ("Önizleme sınırlandı (ilk 120 öğe)", "Preview truncated (first 120 items)"),
 
     /// Settings section heading for AI provider profiles.
     SettingsProviderProfiles => ("AI Sağlayıcı Profilleri", "AI Provider Profiles"),

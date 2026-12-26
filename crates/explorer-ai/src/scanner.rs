@@ -165,6 +165,22 @@ fn scan_root(
     }
 
     let root_entries = read_dir_entries(root, interner)?;
+    if let Some(kind) = detect_atomic_unit(&root_entries) {
+        snapshot.items.push(ScannedItem {
+            rel_path: CompactString::const_new(""),
+            root_index,
+            is_dir: true,
+            is_atomic_unit: true,
+            atomic_kind: Some(kind),
+            is_cloud_placeholder: false,
+            is_ambiguous: false,
+            size: 0,
+            modified_ns: 0,
+            local_summary: None,
+        });
+        return Ok(());
+    }
+
     let mut stack = vec![DirFrame {
         path: root.to_path_buf(),
         rel_prefix: CompactString::const_new(""),
@@ -452,6 +468,31 @@ mod tests {
                 .iter()
                 .any(|item| item.rel_path == "loose_scan_001.txt")
         );
+    }
+
+    #[test]
+    fn treats_atomic_source_root_itself_as_atomic_unit_without_recursing() {
+        let dir = test_tempdir();
+        let repo = dir.path().join("direct_repo");
+        fs::create_dir_all(repo.join(".git")).expect("create .git");
+        fs::create_dir_all(repo.join("src")).expect("create src");
+        fs::write(repo.join("Cargo.toml"), "[package]\nname = \"x\"\n").expect("write Cargo.toml");
+        fs::write(repo.join("src").join("main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let cfg = ScanConfig {
+            source_roots: vec![repo],
+            ..ScanConfig::default()
+        };
+        let interner = ExtInterner::new();
+        let cancel = AtomicBool::new(false);
+
+        let snap = scan_for_organization(&cfg, &interner, &cancel).expect("scan succeeds");
+        assert_eq!(snap.items.len(), 1);
+        let root_item = &snap.items[0];
+        assert_eq!(root_item.rel_path, "");
+        assert!(root_item.is_dir);
+        assert!(root_item.is_atomic_unit);
+        assert!(root_item.atomic_kind.is_some());
     }
 
     #[test]

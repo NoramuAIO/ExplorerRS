@@ -104,6 +104,11 @@ pub fn load_provider_profiles(path: &Path) -> ProviderProfileStore {
     if store.active_index >= store.profiles.len() {
         store.active_index = 0;
     }
+    for prof in &mut store.profiles {
+        if prof.kind != ProviderKind::OpenAiCompat {
+            prof.is_local = false;
+        }
+    }
     store
 }
 
@@ -183,18 +188,25 @@ impl SettingsModalState {
     }
 
     /// Stores `api_key` into Windows Credential Manager for the active profile.
-    pub fn save_active_api_key(&mut self, api_key: &str) {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if `WindowsCredentialStore::set_secret` fails.
+    pub fn save_active_api_key(&mut self, api_key: &str) -> Result<(), String> {
         let Some(profile) = self.provider_store.active_profile() else {
-            return;
+            return Ok(());
         };
         let key = credential_key_for_provider(&profile.id);
         match WindowsCredentialStore.set_secret(&key, api_key.trim()) {
             Ok(()) => {
                 self.has_saved_key = true;
                 self.status_message = None;
+                Ok(())
             }
             Err(err) => {
-                self.status_message = Some(err.to_string());
+                let msg = err.to_string();
+                self.status_message = Some(msg.clone());
+                Err(msg)
             }
         }
     }
@@ -323,7 +335,8 @@ pub fn render_settings_modal(
 
     let active_prof = state.provider_store.active_profile();
     let active_kind = active_prof.map_or(ProviderKind::OpenAiCompat, |p| p.kind);
-    let active_local = active_prof.is_some_and(|p| p.is_local);
+    let supports_local = active_kind == ProviderKind::OpenAiCompat;
+    let active_local = supports_local && active_prof.is_some_and(|p| p.is_local);
 
     let on_kind = Rc::new(cb.on_set_provider_kind);
     let k_oai = Rc::clone(&on_kind);
@@ -576,48 +589,50 @@ pub fn render_settings_modal(
                                                 }),
                                             ),
                                     )
-                                    .child(
-                                        div()
-                                            .id("set-local-toggle")
-                                            .cursor_pointer()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .w(px(14.0))
-                                                    .h(px(14.0))
-                                                    .rounded(px(3.0))
-                                                    .border_1()
-                                                    .border_color(rgb(if active_local {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.border
-                                                    }))
-                                                    .bg(rgb(if active_local {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.surface
-                                                    }))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_xs()
-                                                    .text_color(rgb(0x00FF_FFFF))
-                                                    .when(active_local, |el| el.child("✓")),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .text_color(rgb(theme.text_primary))
-                                                    .child(tr(
-                                                        locale,
-                                                        TextKey::SettingsLocalEndpoint,
-                                                    )),
-                                            )
-                                            .on_click(move |_, w, cx| on_local(w, cx)),
-                                    )
+                                    .when(supports_local, |el| {
+                                        el.child(
+                                            div()
+                                                .id("set-local-toggle")
+                                                .cursor_pointer()
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(14.0))
+                                                        .h(px(14.0))
+                                                        .rounded(px(3.0))
+                                                        .border_1()
+                                                        .border_color(rgb(if active_local {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.border
+                                                        }))
+                                                        .bg(rgb(if active_local {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.surface
+                                                        }))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_xs()
+                                                        .text_color(rgb(0x00FF_FFFF))
+                                                        .when(active_local, |el| el.child("✓")),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(theme.text_primary))
+                                                        .child(tr(
+                                                            locale,
+                                                            TextKey::SettingsLocalEndpoint,
+                                                        )),
+                                                )
+                                                .on_click(move |_, w, cx| on_local(w, cx)),
+                                        )
+                                    })
                                     .child(label_muted(tr(locale, TextKey::SettingsBaseUrl), theme))
                                     .child(Input::new(base_url_input).cleanable(false))
                                     .child(label_muted(tr(locale, TextKey::SettingsModel), theme))

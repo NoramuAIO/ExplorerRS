@@ -288,6 +288,7 @@ fn build_system_instruction(req: &PlanRequest) -> String {
 }
 
 static SHARED_HTTP_CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+static SHARED_RUNTIME: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
 
 fn shared_http_client() -> Result<Client, AiError> {
     let cached = SHARED_HTTP_CLIENT.get_or_init(|| {
@@ -301,6 +302,21 @@ fn shared_http_client() -> Result<Client, AiError> {
         Ok(client) => Ok(client.clone()),
         Err(msg) => Err(AiError::InvalidResponse(format!(
             "failed to initialize shared HTTP client: {msg}"
+        ))),
+    }
+}
+
+fn shared_runtime() -> Result<&'static tokio::runtime::Runtime, AiError> {
+    let cached = SHARED_RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|err| err.to_string())
+    });
+    match cached {
+        Ok(rt) => Ok(rt),
+        Err(msg) => Err(AiError::InvalidResponse(format!(
+            "failed to initialize shared Tokio runtime: {msg}"
         ))),
     }
 }
@@ -404,7 +420,7 @@ impl AiProvider for OpenAiCompatProvider {
     }
 
     fn is_local(&self) -> bool {
-        self.config.is_local
+        false
     }
 
     fn propose_plan<'a>(
@@ -473,7 +489,7 @@ impl GeminiProvider {
     /// Builds the Gemini `generateContent` JSON request body.
     #[must_use]
     pub fn build_request_body(&self, req: &PlanRequest) -> Value {
-        let payload = build_prompt_payload(req, self.config.is_local);
+        let payload = build_prompt_payload(req, false);
         let user_json = serde_json::to_string(&json!({
             "existing_categories": payload.existing_categories,
             "items": payload.items,
@@ -526,7 +542,7 @@ impl AiProvider for GeminiProvider {
     }
 
     fn is_local(&self) -> bool {
-        self.config.is_local
+        false
     }
 
     fn propose_plan<'a>(
@@ -595,7 +611,7 @@ impl ClaudeProvider {
     /// Builds the Anthropic `/messages` JSON request body with forced `tool_choice`.
     #[must_use]
     pub fn build_request_body(&self, req: &PlanRequest) -> Value {
-        let payload = build_prompt_payload(req, self.config.is_local);
+        let payload = build_prompt_payload(req, false);
         let user_json = serde_json::to_string(&json!({
             "existing_categories": payload.existing_categories,
             "items": payload.items,
@@ -604,7 +620,7 @@ impl ClaudeProvider {
 
         json!({
             "model": self.config.model,
-            "max_tokens": 4096,
+            "max_tokens": 16384,
             "system": payload.system_instruction,
             "tools": [{
                 "name": CLAUDE_TOOL_NAME,
@@ -631,6 +647,12 @@ impl ClaudeProvider {
     pub fn parse_response_str(raw: &str) -> Result<RawAiPlan, AiError> {
         let root: Value = serde_json::from_str(raw)
             .map_err(|err| AiError::InvalidResponse(format!("invalid Claude JSON: {err}")))?;
+        if root.get("stop_reason").and_then(Value::as_str) == Some("max_tokens") {
+            return Err(AiError::InvalidResponse(
+                "Claude response truncated at max_tokens limit; try a smaller folder or fewer items"
+                    .to_owned(),
+            ));
+        }
         let blocks = root
             .get("content")
             .and_then(Value::as_array)
@@ -694,7 +716,7 @@ impl AiProvider for ClaudeProvider {
     }
 
     fn is_local(&self) -> bool {
-        self.config.is_local
+        false
     }
 
     fn propose_plan<'a>(
@@ -783,10 +805,7 @@ impl ChunkedPlanner {
             cluster_and_chunk(prompt_items, CHUNK_SIZE)
         };
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(AiError::Io)?;
+        let rt = shared_runtime()?;
 
         let mut categories = dedup_categories(&opts.existing_categories);
         let mut all_ops = Vec::new();
@@ -807,7 +826,7 @@ impl ChunkedPlanner {
                 existing_categories: categories.clone(),
             };
 
-            let raw_plan = block_on_provider(&rt, provider.propose_plan(&req))?;
+            let raw_plan = block_on_provider(rt, provider.propose_plan(&req))?;
             if !raw_plan.summary.trim().is_empty() {
                 summaries.push(raw_plan.summary.trim().to_owned());
             }

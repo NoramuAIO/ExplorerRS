@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use explorer_ai::provider::{PromptPayload, build_prompt_payload};
 use explorer_ai::{
-    AiError, AiProvider, ApprovalSelection, ChunkedPlanner, ClaudeProvider, ExecProgress,
-    ExecutionReport, GeminiProvider, OpenAiCompatProvider, OrganizationPlan, OrganizationPreset,
-    PlanOp, PlanRequest, PlannerOptions, PromptItem, ProviderConfig, ProviderKind, SafetyPolicy,
-    ScanConfig, ScanDepth, ScanSnapshot, TokenEstimate, TransactionStatus, TransactionSummary,
-    UndoReport, Validated, estimate_tokens, redact_for_cloud,
+    AiError, AiProvider, ApprovalSelection, ChunkedPlanner, ClaudeProvider, ConflictResolution,
+    ExecProgress, ExecutionReport, GeminiProvider, OpenAiCompatProvider, OrganizationPlan,
+    OrganizationPreset, PlanOp, PlanRequest, PlannerOptions, PromptItem, ProviderConfig,
+    ProviderKind, SafetyPolicy, ScanConfig, ScanDepth, ScanSnapshot, TokenEstimate,
+    TransactionStatus, TransactionSummary, UndoReport, Validated, estimate_tokens,
+    redact_for_cloud,
 };
 use explorer_core::{AiLanguageMode, AppSettings, Locale, TextKey, tr};
 use gpui_kit::base::StyledExt;
@@ -98,6 +99,10 @@ pub struct AiDrawerState {
     pub op_gen: u64,
     /// Snapshot held temporarily when a local provider auto-proceeds directly to `Planning`.
     pub pending_local_snapshot: Option<ScanSnapshot>,
+    /// Whether an undo operation is currently executing in the background.
+    pub undo_in_flight: bool,
+    /// Number of `OneDrive` cloud-only placeholders observed during the latest scan.
+    pub last_cloud_placeholder_count: usize,
 }
 
 impl Default for AiDrawerState {
@@ -122,6 +127,8 @@ impl Default for AiDrawerState {
             cancel_flag: Arc::new(AtomicBool::new(false)),
             op_gen: 0,
             pending_local_snapshot: None,
+            undo_in_flight: false,
+            last_cloud_placeholder_count: 0,
         }
     }
 }
@@ -198,6 +205,7 @@ impl AiDrawerState {
     /// auto-proceed directly to [`AiDrawerStage::Planning`] when `auto_proceed` is `true`.
     pub fn on_scan_complete(&mut self, snapshot: ScanSnapshot, is_local: bool, auto_proceed: bool) {
         self.payload_preview_open = false;
+        self.last_cloud_placeholder_count = snapshot.cloud_placeholder_count;
         if is_local && auto_proceed {
             self.pending_local_snapshot = Some(snapshot);
             self.stage = AiDrawerStage::Planning;
@@ -290,6 +298,7 @@ impl AiDrawerState {
         self.editing_category = None;
         self.exec_progress = None;
         self.pending_local_snapshot = None;
+        self.last_cloud_placeholder_count = 0;
     }
 
     /// Returns deduplicated directories affected by the current source and target roots so open
@@ -542,7 +551,9 @@ pub fn render_ai_drawer(
             locale,
             cb.on_cancel,
         ),
-        AiDrawerStage::Done(report) => render_done_stage(report, theme, locale, cb),
+        AiDrawerStage::Done(report) => {
+            render_done_stage(report, state.undo_in_flight, theme, locale, cb)
+        }
         AiDrawerStage::Error(msg) => render_error_stage(msg, theme, locale, cb.on_reset_idle),
     };
 
@@ -562,6 +573,7 @@ pub fn render_ai_drawer(
 }
 
 /// Renders the outbound cloud payload inspection modal when open.
+#[expect(clippy::too_many_lines, reason = "GPUI payload preview modal layout")]
 pub fn render_payload_preview_modal(
     state: &AiDrawerState,
     opts: &PlannerOptions,
@@ -583,7 +595,47 @@ pub fn render_payload_preview_modal(
     };
 
     let payload = preview_outbound_payload(snapshot, opts, *include_snippets, is_local);
+    let total_items = payload.items.len();
     let mut rows = div().flex().flex_col().gap(px(6.0));
+    rows = rows.child(
+        div()
+            .p(px(8.0))
+            .rounded(px(4.0))
+            .bg(rgb(theme.surface))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(rgb(theme.text_muted))
+                    .child(tr(locale, TextKey::AiSystemInstruction)),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(theme.text_primary))
+                    .child(payload.system_instruction.clone()),
+            ),
+    );
+    if total_items > 120 {
+        rows = rows.child(
+            div()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .bg(theme.selection_bg())
+                .text_xs()
+                .text_color(rgb(theme.accent))
+                .child(format!(
+                    "{}: 120 / {total_items}",
+                    tr(locale, TextKey::AiPayloadTruncated)
+                )),
+        );
+    }
     for item in payload.items.iter().take(120) {
         let mut card = div()
             .p(px(8.0))
@@ -1117,7 +1169,9 @@ fn render_idle_stage(
                             false,
                             theme,
                         )
-                        .on_click(move |_, w, cx| on_u(tx_id, w, cx)),
+                        .when(!state.undo_in_flight, |el| {
+                            el.on_click(move |_, w, cx| on_u(tx_id, w, cx))
+                        }),
                     ),
             );
         }
@@ -1415,15 +1469,17 @@ fn render_review_stage(
         for (op_idx, op) in items {
             let checked = state.approval.enabled_op_ids.contains(&op_idx);
             let on_i = Rc::clone(&on_toggle_item);
-            let (label, rename_badge) = match op {
-                PlanOp::Move { src, .. } => {
+            let (label, rename_badge, reason) = match op {
+                PlanOp::Move { src, reason, .. } => {
                     let name = src.file_name().map_or_else(
                         || src.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
                     );
-                    (name, None)
+                    (name, None, reason.as_str())
                 }
-                PlanOp::MoveAndRename { src, dst, .. } => {
+                PlanOp::MoveAndRename {
+                    src, dst, reason, ..
+                } => {
                     let old_name = src.file_name().map_or_else(
                         || src.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
@@ -1432,9 +1488,23 @@ fn render_review_stage(
                         || dst.display().to_string(),
                         |n| n.to_string_lossy().into_owned(),
                     );
-                    (old_name.clone(), Some(format!("{old_name} → {new_name}")))
+                    (
+                        old_name.clone(),
+                        Some(format!("{old_name} → {new_name}")),
+                        reason.as_str(),
+                    )
                 }
                 PlanOp::CreateDir { .. } => continue,
+            };
+
+            let conflict_badge = match plan.resolutions().get(op_idx) {
+                Some(ConflictResolution::AutoRenamed { .. }) => {
+                    Some(tr(locale, TextKey::AiAutoRenamed))
+                }
+                Some(ConflictResolution::SkippedExisting) => {
+                    Some(tr(locale, TextKey::AiSkippedExisting))
+                }
+                Some(ConflictResolution::None) | None => None,
             };
 
             let mut item_row = div()
@@ -1476,6 +1546,32 @@ fn render_review_stage(
                 );
             }
 
+            if let Some(c_badge) = conflict_badge {
+                item_row = item_row.child(
+                    div()
+                        .ml(px(20.0))
+                        .px(px(4.0))
+                        .py(px(1.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .text_xs()
+                        .text_color(rgb(theme.accent))
+                        .child(c_badge),
+                );
+            }
+
+            if !reason.trim().is_empty() {
+                item_row = item_row.child(
+                    div()
+                        .ml(px(20.0))
+                        .text_xs()
+                        .text_color(rgb(theme.text_muted))
+                        .child(reason.to_owned()),
+                );
+            }
+
             cat_card = cat_card.child(item_row);
         }
 
@@ -1500,6 +1596,13 @@ fn render_review_stage(
                 .text_color(rgb(theme.text_muted))
                 .child(tr(locale, TextKey::AiProposedPlan)),
         )
+        .when(state.last_cloud_placeholder_count > 0, |el| {
+            el.child(cloud_placeholder_banner(
+                state.last_cloud_placeholder_count,
+                theme,
+                locale,
+            ))
+        })
         .when(!plan.summary().is_empty(), |el| {
             el.child(
                 div()
@@ -1541,8 +1644,13 @@ fn render_review_stage(
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "GPUI execution report summary and failed operations list"
+)]
 fn render_done_stage(
     report: &ExecutionReport,
+    undo_in_flight: bool,
     theme: FluentTheme,
     locale: Locale,
     cb: AiDrawerCallbacks,
@@ -1574,6 +1682,15 @@ fn render_done_stage(
                         .text_color(rgb(theme.text_primary))
                         .child(tr(locale, TextKey::AiDoneTitle)),
                 )
+                .when(report.cancelled, |el| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(rgb(theme.accent))
+                            .child(tr(locale, TextKey::AiCancelled)),
+                    )
+                })
                 .child(
                     div()
                         .text_xs()
@@ -1605,6 +1722,29 @@ fn render_done_stage(
                         )),
                 ),
         )
+        .when(!report.failed_ops.is_empty(), |el| {
+            let mut list = div()
+                .id("ai-done-failed-scroll")
+                .max_h(px(140.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+            for fail in &report.failed_ops {
+                list = list.child(
+                    div()
+                        .p(px(6.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(theme.surface))
+                        .border_1()
+                        .border_color(rgb(0x00D1_3438))
+                        .text_xs()
+                        .text_color(rgb(theme.text_primary))
+                        .child(format!("{}: {}", fail.src.display(), fail.error)),
+                );
+            }
+            el.child(list)
+        })
         .child(
             div()
                 .flex()
@@ -1618,7 +1758,9 @@ fn render_done_stage(
                             false,
                             theme,
                         )
-                        .on_click(move |_, w, cx| on_undo(tx_id, w, cx)),
+                        .when(!undo_in_flight, |el| {
+                            el.on_click(move |_, w, cx| on_undo(tx_id, w, cx))
+                        }),
                     )
                 })
                 .child(

@@ -700,7 +700,8 @@ mod journal {
         assert_eq!(recent.len(), 1);
         assert_eq!(recent[0].tx_id, crash_id);
 
-        // A corrupt non-final line must still return AiError::Json.
+        // A corrupt non-final line must be skipped by directory scans (list_recent /
+        // find_incomplete_transactions), while direct undo_transaction still returns AiError::Json.
         let corrupt_id = Uuid::new_v4();
         let corrupt_path = journal_dir.join(format!("{corrupt_id}.jsonl"));
         let corrupt_contents = format!(
@@ -710,11 +711,104 @@ mod journal {
         );
         fs::write(&corrupt_path, corrupt_contents)?;
 
-        let Err(err) = store.list_recent() else {
-            panic!("corrupt non-final line must fail");
+        let recent_after = store.list_recent()?;
+        assert_eq!(recent_after.len(), 1);
+        assert_eq!(recent_after[0].tx_id, crash_id);
+
+        let Err(err) = store.undo_transaction(corrupt_id) else {
+            panic!("undo_transaction on corrupt non-final line must fail");
         };
         assert!(matches!(err, AiError::Json(_)), "unexpected error: {err:?}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn re_undo_is_rejected_and_dangling_intent_is_reconciled()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = test_tempdir()?;
+        let journal_dir = tmp.path().join("journals");
+        let root = tmp.path().join("workspace");
+        fs::create_dir_all(&journal_dir)?;
+        fs::create_dir_all(root.join("Dest"))?;
+
+        let src_file = root.join("orphan.txt");
+        let dst_file = root.join("Dest").join("orphan.txt");
+        // Simulate crash after move_path_safe(src -> dst) succeeded, before Committed was flushed.
+        fs::write(&dst_file, "important data")?;
+
+        let tx_id = Uuid::new_v4();
+        let j_path = journal_dir.join(format!("{tx_id}.jsonl"));
+        let src_escaped = src_file.to_string_lossy().replace('\\', "\\\\");
+        let dst_escaped = dst_file.to_string_lossy().replace('\\', "\\\\");
+        let contents = format!(
+            "{{\"type\":\"Header\",\"tx_id\":\"{tx_id}\",\"created_at_ns\":1700000000000000002}}\n\
+             {{\"type\":\"Intent\",\"op_index\":0,\"src\":\"{src_escaped}\",\"dst\":\"{dst_escaped}\"}}\n"
+        );
+        fs::write(&j_path, contents)?;
+
+        let store = JournalStore::new(journal_dir, 20);
+        let incomplete = store.find_incomplete_transactions()?;
+        assert_eq!(incomplete.len(), 1);
+        assert_eq!(incomplete[0].committed_moves, 1);
+
+        let report = store.undo_transaction(tx_id)?;
+        assert_eq!(report.restored_moves, 1);
+        assert_eq!(report.failed_restores.len(), 0);
+        assert!(src_file.exists());
+        assert!(!dst_file.exists());
+
+        let Err(err) = store.undo_transaction(tx_id) else {
+            panic!("second undo of already rolled-back transaction must fail");
+        };
+        assert!(
+            matches!(err, AiError::Journal(_)),
+            "unexpected error: {err:?}"
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_move_whose_source_is_not_in_scan_snapshot() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tmp = test_tempdir()?;
+        let root = tmp.path().join("docs");
+        fs::create_dir_all(&root)?;
+        fs::write(root.join("present.txt"), "ok")?;
+        fs::write(root.join("unscanned.txt"), "ghost")?;
+
+        let snap = ScanSnapshot {
+            roots: vec![root.clone()],
+            items: vec![ScannedItem {
+                rel_path: CompactString::from("present.txt"),
+                root_index: 0,
+                is_dir: false,
+                is_atomic_unit: false,
+                atomic_kind: None,
+                is_cloud_placeholder: false,
+                is_ambiguous: false,
+                size: 2,
+                modified_ns: 0,
+                local_summary: None,
+            }],
+            ..ScanSnapshot::default()
+        };
+        let policy = SafetyPolicy {
+            source_roots: vec![root.clone()],
+            allowed_target_roots: vec![root.clone()],
+            allow_rename_ambiguous: false,
+            exclude_cloud_placeholders: true,
+        };
+        let plan = OrganizationPlan::new(vec![PlanOp::Move {
+            src: root.join("unscanned.txt"),
+            dst: root.join("Sorted").join("unscanned.txt"),
+            reason: "should fail".to_owned(),
+        }]);
+        let err = plan
+            .validate(&snap, &policy)
+            .expect_err("src not in snapshot must be rejected");
+        assert!(matches!(err, PlanValidationError::SourceNotInSnapshot(_)));
         Ok(())
     }
 }

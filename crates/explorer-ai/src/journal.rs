@@ -1,5 +1,6 @@
 //! Crash-safe append-only JSONL write-ahead log (WAL) and one-click undo store.
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -174,22 +175,44 @@ impl JournalStore {
         }
 
         let entries = read_journal_entries(&path)?;
+        if entries
+            .iter()
+            .any(|e| matches!(e, JournalEntry::RolledBack { .. }))
+        {
+            return Err(AiError::Journal(format!(
+                "transaction {tx_id} has already been rolled back"
+            )));
+        }
+
         let mut committed_moves: Vec<(PathBuf, PathBuf)> = Vec::new();
         let mut created_dirs: Vec<PathBuf> = Vec::new();
+        let mut intents: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+        let mut resolved_ops: HashSet<usize> = HashSet::new();
 
         for entry in entries {
             match entry {
-                JournalEntry::Committed { src, dst, .. } => {
+                JournalEntry::Intent { op_index, src, dst } => {
+                    intents.push((op_index, src, dst));
+                }
+                JournalEntry::Committed { op_index, src, dst } => {
+                    resolved_ops.insert(op_index);
                     committed_moves.push((src, dst));
+                }
+                JournalEntry::Failed { op_index, .. } => {
+                    resolved_ops.insert(op_index);
                 }
                 JournalEntry::CreatedDir { path: dir_path } => {
                     created_dirs.push(dir_path);
                 }
                 JournalEntry::Header { .. }
-                | JournalEntry::Intent { .. }
-                | JournalEntry::Failed { .. }
                 | JournalEntry::Completed { .. }
                 | JournalEntry::RolledBack { .. } => {}
+            }
+        }
+
+        for (op_index, src, dst) in intents {
+            if !resolved_ops.contains(&op_index) && !src.exists() && dst.exists() {
+                committed_moves.push((src, dst));
             }
         }
 
@@ -226,14 +249,16 @@ impl JournalStore {
             }
         }
 
-        let mut file = OpenOptions::new().append(true).open(&path)?;
-        append_entry(
-            &mut file,
-            &JournalEntry::RolledBack {
-                restored_moves,
-                removed_dirs,
-            },
-        )?;
+        if failed_restores.is_empty() {
+            let mut file = OpenOptions::new().append(true).open(&path)?;
+            append_entry(
+                &mut file,
+                &JournalEntry::RolledBack {
+                    restored_moves,
+                    removed_dirs,
+                },
+            )?;
+        }
 
         self.prune_old_journals()?;
 
@@ -318,7 +343,17 @@ impl JournalStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
                 continue;
             }
-            let entries = read_journal_entries(&path)?;
+            let entries = match read_journal_entries(&path) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        error = %err,
+                        "skipping unreadable or corrupt WAL journal file"
+                    );
+                    continue;
+                }
+            };
             if let Some(summary) = summarize_entries(&entries) {
                 results.push((summary, path));
             }
@@ -453,6 +488,8 @@ fn summarize_entries(entries: &[JournalEntry]) -> Option<TransactionSummary> {
     let mut committed_moves = 0usize;
     let mut failed_ops = 0usize;
     let mut cancelled = false;
+    let mut intents: Vec<(usize, &Path, &Path)> = Vec::new();
+    let mut resolved_ops: HashSet<usize> = HashSet::new();
 
     for entry in entries {
         match entry {
@@ -466,8 +503,17 @@ fn summarize_entries(entries: &[JournalEntry]) -> Option<TransactionSummary> {
                 }
             }
             JournalEntry::CreatedDir { .. } => created_dirs += 1,
-            JournalEntry::Committed { .. } => committed_moves += 1,
-            JournalEntry::Failed { .. } => failed_ops += 1,
+            JournalEntry::Intent { op_index, src, dst } => {
+                intents.push((*op_index, src.as_path(), dst.as_path()));
+            }
+            JournalEntry::Committed { op_index, .. } => {
+                resolved_ops.insert(*op_index);
+                committed_moves += 1;
+            }
+            JournalEntry::Failed { op_index, .. } => {
+                resolved_ops.insert(*op_index);
+                failed_ops += 1;
+            }
             JournalEntry::Completed {
                 created_dirs: cd,
                 committed_moves: cm,
@@ -483,7 +529,14 @@ fn summarize_entries(entries: &[JournalEntry]) -> Option<TransactionSummary> {
             JournalEntry::RolledBack { .. } => {
                 status = TransactionStatus::RolledBack;
             }
-            JournalEntry::Intent { .. } => {}
+        }
+    }
+
+    if status == TransactionStatus::InProgress {
+        for (op_index, src, dst) in intents {
+            if !resolved_ops.contains(&op_index) && !src.exists() && dst.exists() {
+                committed_moves += 1;
+            }
         }
     }
 
@@ -534,7 +587,14 @@ pub(crate) fn create_dir_all_tracked(
                 writer.record_created_dir(&to_create)?;
                 created_count += 1;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !to_create.is_dir() {
+                    return Err(AiError::Journal(format!(
+                        "cannot create directory {}: path exists and is not a directory",
+                        to_create.display()
+                    )));
+                }
+            }
             Err(err) => return Err(AiError::Io(err)),
         }
     }

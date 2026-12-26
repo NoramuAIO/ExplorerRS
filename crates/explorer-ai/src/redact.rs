@@ -53,7 +53,7 @@ fn match_sensitive_span(input: &str, pos: usize) -> Option<(usize, usize)> {
     let rest = &input[pos..];
 
     if rest.starts_with("-----BEGIN ")
-        && let Some(end) = match_pem_header(rest)
+        && let Some(end) = match_pem_block(rest)
     {
         return Some((pos, pos + end));
     }
@@ -80,14 +80,22 @@ fn match_sensitive_span(input: &str, pos: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn match_pem_header(rest: &str) -> Option<usize> {
+fn match_pem_block(rest: &str) -> Option<usize> {
     let marker = "PRIVATE KEY-----";
     let idx = rest.find(marker)?;
     // Ensure single-line header
     if rest[..idx].contains('\n') {
         return None;
     }
-    Some(idx + marker.len())
+    let after_header = idx + marker.len();
+    if let Some(end_rel) = rest[after_header..].find("-----END ") {
+        let end_start = after_header + end_rel;
+        if let Some(end_marker_rel) = rest[end_start..].find(marker) {
+            return Some(end_start + end_marker_rel + marker.len());
+        }
+    }
+    // Truncated PEM snippet without closing marker: redact remainder of snippet.
+    Some(rest.len())
 }
 
 fn match_api_token(rest: &str) -> Option<usize> {
@@ -115,6 +123,36 @@ fn match_api_token(rest: &str) -> Option<usize> {
         }
     }
 
+    if let Some(after) = rest.strip_prefix("sk-") {
+        let tok_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if tok_len >= 16 {
+            return Some(3 + tok_len);
+        }
+    }
+
+    if let Some(after) = rest.strip_prefix("AIza") {
+        let tok_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+            .count();
+        if tok_len >= 20 {
+            return Some(4 + tok_len);
+        }
+    }
+
+    if let Some(after) = rest.strip_prefix("Bearer ") {
+        let tok_len = after
+            .bytes()
+            .take_while(|b| !b.is_ascii_whitespace())
+            .count();
+        if tok_len >= 8 {
+            return Some("Bearer ".len() + tok_len);
+        }
+    }
+
     if (rest.starts_with("AKIA") || rest.starts_with("ASIA")) && rest.len() >= 20 {
         let aws_part = &rest[4..20];
         if aws_part
@@ -137,12 +175,24 @@ fn match_tr_iban(rest: &str) -> Option<usize> {
     if bytes.len() < 26 || bytes[0] != b'T' || bytes[1] != b'R' {
         return None;
     }
-    if bytes[2..26].iter().all(u8::is_ascii_digit)
-        && !bytes.get(26).is_some_and(u8::is_ascii_alphanumeric)
-    {
-        return Some(26);
+    let mut digits = 0usize;
+    let mut idx = 2usize;
+    while idx < bytes.len() && digits < 24 {
+        let b = bytes[idx];
+        if b.is_ascii_digit() {
+            digits += 1;
+            idx += 1;
+        } else if b == b' ' && digits > 0 {
+            idx += 1;
+        } else {
+            return None;
+        }
     }
-    None
+    if digits == 24 && !bytes.get(idx).is_some_and(u8::is_ascii_alphanumeric) {
+        Some(idx)
+    } else {
+        None
+    }
 }
 
 fn match_card_number(rest: &str) -> Option<usize> {
@@ -283,7 +333,7 @@ mod tests {
             "anthropic=sk-ant-api03-abcdef1234567890\n",
             "github=ghp_1234567890abcdefghijklmnop\n",
             "aws=AKIAIOSFODNN7EXAMPLE\n",
-            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n",
             "password=SuperSecret123\n",
             "şifre=1234\n",
             "token: my-bearer-token\n",
@@ -296,5 +346,21 @@ mod tests {
         let redacted = redact_for_cloud(sample);
         assert!(matches!(redacted, Cow::Owned(_)));
         insta::assert_yaml_snapshot!(redacted.as_ref());
+    }
+
+    #[test]
+    fn masks_generic_sk_aiza_bearer_spaced_iban_and_truncated_pem() {
+        let input = concat!(
+            "generic=sk-abcdefghijklmnopqrstuvwxyz1234\n",
+            "google=AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namWE\n",
+            "auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n",
+            "iban=TR33 0006 1005 1978 6457 8413 26\n",
+            "pem=-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQE",
+        );
+        let redacted = redact_for_cloud(input);
+        assert_eq!(
+            redacted.as_ref(),
+            "generic=[REDACTED]\ngoogle=[REDACTED]\nauth=[REDACTED]\niban=[REDACTED]\npem=[REDACTED]"
+        );
     }
 }

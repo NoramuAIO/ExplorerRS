@@ -75,6 +75,10 @@ pub enum PlanValidationError {
     #[error("source path is outside allowed source roots: {0}")]
     SourceOutsideAllowedRoots(String),
 
+    /// Source path does not exist in the scanned snapshot.
+    #[error("source path is not in scan snapshot: {0}")]
+    SourceNotInSnapshot(String),
+
     /// Move would place a directory inside itself or onto itself.
     #[error("circular move rejected: {} -> {}", src.display(), dst.display())]
     CircularMove {

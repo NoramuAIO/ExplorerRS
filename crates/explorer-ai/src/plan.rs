@@ -12,7 +12,6 @@ use explorer_fs::canonicalize_win32;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ambiguity::is_ambiguous_filename;
 use crate::error::{AiError, PlanValidationError};
 use crate::guard::{is_forbidden_system_path, is_secret_file};
 use crate::journal::{JournalStore, create_dir_all_tracked, move_path_safe};
@@ -491,25 +490,18 @@ impl<'a> ValidationContext<'a> {
         self.check_target_safety(&resolved_src, &resolved_dst, dst)?;
 
         let src_key = path_key(&resolved_src);
-        if !self.seen_sources.insert(src_key.clone()) {
+        let item = self.snapshot_items.get(&src_key).copied().ok_or_else(|| {
+            PlanValidationError::SourceNotInSnapshot(resolved_src.display().to_string())
+        })?;
+        if !self.seen_sources.insert(src_key) {
             return Err(PlanValidationError::DuplicateSource(
                 resolved_src.display().to_string(),
             ));
         }
 
-        let item = self.snapshot_items.get(&src_key).copied();
-        let is_dir = item.map_or_else(|| resolved_src.is_dir(), |snap_item| snap_item.is_dir);
+        let is_dir = item.is_dir;
         let effective_rename = if is_rename_op && !is_dir {
-            let is_ambiguous = item.map_or_else(
-                || {
-                    resolved_src
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(is_ambiguous_filename)
-                },
-                |snap_item| snap_item.is_ambiguous,
-            );
-            self.policy.allow_rename_ambiguous && is_ambiguous
+            self.policy.allow_rename_ambiguous && item.is_ambiguous
         } else {
             false
         };

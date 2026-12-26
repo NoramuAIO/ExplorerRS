@@ -34,9 +34,9 @@ use super::{ExplorerWindow, MAX_SPLIT_PANES, pane_grid_rows};
 impl Render for ExplorerWindow {
     #[expect(clippy::too_many_lines, reason = "Root GPUI window layout composition")]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (tabs, active_tab_index, preview_open, ai_organizer_open, has_clipboard) = {
+        let has_clipboard = self.sync_system_clipboard_cache();
+        let (tabs, active_tab_index, preview_open, ai_organizer_open) = {
             let state = self.app_state.borrow();
-            let has_clipboard = state.clipboard().is_some();
             let Some(win) = state.window(self.window_id) else {
                 return div()
                     .size_full()
@@ -54,7 +54,6 @@ impl Render for ExplorerWindow {
                 win.active_tab_index(),
                 win.is_preview_open(),
                 win.is_ai_organizer_open(),
-                has_clipboard,
             )
         };
 
@@ -557,14 +556,14 @@ impl ExplorerWindow {
                 new_folder: Box::new(move |window, cx| {
                     e_new_folder.update(cx, |this, cx| this.create_new_folder(window, cx));
                 }),
-                cut: Box::new(move |_, cx| {
+                cut: Box::new(move |window, cx| {
                     e_cut.update(cx, |this, cx| {
-                        this.copy_or_cut_selected(ClipboardOp::Cut, cx);
+                        this.copy_or_cut_selected(ClipboardOp::Cut, window, cx);
                     });
                 }),
-                copy: Box::new(move |_, cx| {
+                copy: Box::new(move |window, cx| {
                     e_copy.update(cx, |this, cx| {
-                        this.copy_or_cut_selected(ClipboardOp::Copy, cx);
+                        this.copy_or_cut_selected(ClipboardOp::Copy, window, cx);
                     });
                 }),
                 paste: Box::new(move |window, cx| {

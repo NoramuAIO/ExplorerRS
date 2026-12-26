@@ -1041,19 +1041,19 @@ impl ExplorerWindow {
     pub(super) fn on_copy_selected(
         &mut self,
         _: &CopySelected,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.copy_or_cut_selected(ClipboardOp::Copy, cx);
+        self.copy_or_cut_selected(ClipboardOp::Copy, window, cx);
     }
 
     pub(super) fn on_cut_selected(
         &mut self,
         _: &CutSelected,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.copy_or_cut_selected(ClipboardOp::Cut, cx);
+        self.copy_or_cut_selected(ClipboardOp::Cut, window, cx);
     }
 
     pub(super) fn on_paste_clipboard(

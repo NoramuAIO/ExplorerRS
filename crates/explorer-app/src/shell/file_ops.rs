@@ -16,13 +16,14 @@ use explorer_core::{
     save_settings_atomic, sort_entries, tr,
 };
 use explorer_fs::{
-    DropEffect, FileEntry, Location, ShellOpKind, delete_recycle_bin_items_parallel,
-    empty_recycle_bin, extract_archive_all, extract_archive_entry_to_temp, fast_copy_paths,
-    fast_delete_permanent, fast_move_paths, invoke_shell_item_verb, invoke_shell_item_verb_async,
+    DropEffect, FileEntry, Location, ShellOpKind, SystemClipboardOp, clear_clipboard_if_sequence,
+    clipboard_sequence_number, delete_recycle_bin_items_parallel, empty_recycle_bin,
+    extract_archive_all, extract_archive_entry_to_temp, fast_copy_paths, fast_delete_permanent,
+    fast_move_paths, has_clipboard_files, invoke_shell_item_verb, invoke_shell_item_verb_async,
     is_filesystem_parsing_name, is_supported_archive_ext, open_folder_as_admin,
     open_path_default_async, open_properties_dialog_async, open_shell_target_async,
-    pin_to_windows_quick_access, resolve_shortcut_target, set_file_read_only_hidden,
-    unpin_from_windows_quick_access,
+    pin_to_windows_quick_access, read_clipboard_files, resolve_shortcut_target,
+    set_file_read_only_hidden, unpin_from_windows_quick_access, write_clipboard_files,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -85,10 +86,34 @@ impl ExplorerWindow {
             .collect()
     }
 
-    /// Returns paths that should appear visually dimmed (items staged with Cut `Ctrl+X` or
-    /// currently in flight during a drag-and-drop / paste transfer).
+    /// Synchronizes our lightweight cached clipboard state with the Windows system clipboard
+    /// whenever `GetClipboardSequenceNumber()` changes, and returns whether pasteable file paths
+    /// are currently available (from `ExplorerRS` or any external app such as Windows Explorer).
+    pub(super) fn sync_system_clipboard_cache(&mut self) -> bool {
+        let seq = clipboard_sequence_number();
+        if seq != self.cached_clipboard_seq {
+            self.cached_clipboard_seq = seq;
+            self.cached_has_clipboard_files = has_clipboard_files();
+            if self.clipboard_owned_seq != Some(seq) {
+                self.clipboard_owned_seq = None;
+                self.app_state.borrow_mut().set_clipboard(None);
+                self.cached_external_cut_paths.clear();
+                if self.cached_has_clipboard_files
+                    && let Some(sys_files) = read_clipboard_files(None)
+                    && sys_files.op == SystemClipboardOp::Cut
+                {
+                    self.cached_external_cut_paths = sys_files.paths.into_iter().collect();
+                }
+            }
+        }
+        self.cached_has_clipboard_files || self.app_state.borrow().clipboard().is_some()
+    }
+
+    /// Returns paths that should appear visually dimmed (items staged with Cut `Ctrl+X` in
+    /// `ExplorerRS` or Windows Explorer, or currently in flight during a transfer).
     pub(super) fn dimmed_paths_snapshot(&self) -> Arc<HashSet<PathBuf>> {
         let mut set = self.active_transfer_paths.clone();
+        set.extend(self.cached_external_cut_paths.iter().cloned());
         if let Some(intent) = self.app_state.borrow().clipboard()
             && intent.op == ClipboardOp::Cut
         {
@@ -716,10 +741,34 @@ impl ExplorerWindow {
         }
     }
 
-    pub(super) fn copy_or_cut_selected(&mut self, op: ClipboardOp, cx: &mut Context<Self>) {
+    pub(super) fn copy_or_cut_selected(
+        &mut self,
+        op: ClipboardOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let paths = self.selected_paths();
         if paths.is_empty() {
             return;
+        }
+        let sys_op = match op {
+            ClipboardOp::Copy => SystemClipboardOp::Copy,
+            ClipboardOp::Cut => SystemClipboardOp::Cut,
+        };
+        match write_clipboard_files(&paths, sys_op, window_hwnd(window)) {
+            Ok(seq) => {
+                self.clipboard_owned_seq = Some(seq);
+                self.cached_clipboard_seq = seq;
+                self.cached_has_clipboard_files = true;
+                self.cached_external_cut_paths.clear();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    count = paths.len(),
+                    "failed to publish selected files to Windows system clipboard"
+                );
+            }
         }
         self.app_state
             .borrow_mut()
@@ -731,6 +780,32 @@ impl ExplorerWindow {
         let Some(Location::Fs(dst_dir)) = self.active_location() else {
             return;
         };
+        let hwnd = window_hwnd(window);
+        if let Some(sys_files) = read_clipboard_files(hwnd) {
+            if sys_files.paths.is_empty() {
+                return;
+            }
+            let is_copy = sys_files.op == SystemClipboardOp::Copy;
+            if !is_copy {
+                self.app_state.borrow_mut().set_clipboard(None);
+                self.clipboard_owned_seq = None;
+                self.cached_external_cut_paths.clear();
+                clear_clipboard_if_sequence(sys_files.sequence, hwnd);
+                self.cached_clipboard_seq = u32::MAX;
+            }
+            self.transfer_paths_to_folder(dst_dir, sys_files.paths, is_copy, window, cx);
+            return;
+        }
+
+        // Only fall back to in-process clipboard intent if the system clipboard has not been
+        // replaced by another app since we wrote it (e.g., if `OpenClipboard` failed earlier).
+        if self.clipboard_owned_seq.is_some()
+            && self.clipboard_owned_seq != Some(clipboard_sequence_number())
+        {
+            self.app_state.borrow_mut().set_clipboard(None);
+            self.clipboard_owned_seq = None;
+            return;
+        }
         let Some(intent) = self.app_state.borrow().clipboard().cloned() else {
             return;
         };
@@ -2071,8 +2146,8 @@ impl ExplorerWindow {
                     .detach();
                 }
             }
-            ContextMenuAction::Cut => self.copy_or_cut_selected(ClipboardOp::Cut, cx),
-            ContextMenuAction::Copy => self.copy_or_cut_selected(ClipboardOp::Copy, cx),
+            ContextMenuAction::Cut => self.copy_or_cut_selected(ClipboardOp::Cut, window, cx),
+            ContextMenuAction::Copy => self.copy_or_cut_selected(ClipboardOp::Copy, window, cx),
             ContextMenuAction::Paste => self.paste_clipboard(window, cx),
             ContextMenuAction::Rename => self.begin_inline_rename(window, cx),
             ContextMenuAction::Delete => self.delete_selected(false, window, cx),

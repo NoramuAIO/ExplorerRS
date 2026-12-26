@@ -4,6 +4,7 @@
 #![deny(missing_docs)]
 
 pub mod archive;
+pub mod clipboard;
 pub mod credentials;
 pub mod default_explorer;
 pub mod drag_drop;
@@ -20,6 +21,10 @@ pub mod wsl;
 pub use archive::{
     extract_archive_all, extract_archive_entry_to_temp, extract_zip_entries,
     is_supported_archive_ext, list_archive_dir, list_zip_dir,
+};
+pub use clipboard::{
+    SystemClipboardFiles, SystemClipboardOp, clear_clipboard_if_sequence,
+    clipboard_sequence_number, has_clipboard_files, read_clipboard_files, write_clipboard_files,
 };
 pub use credentials::{
     CREDENTIAL_TARGET_PREFIX, CredentialStore, MemoryCredentialStore, WindowsCredentialStore,

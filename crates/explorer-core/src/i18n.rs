@@ -819,6 +819,40 @@ define_text_keys! {
     RemovableDrive => ("USB / Çıkarılabilir Disk", "USB / Removable Drive"),
     /// Subtitle label for a connected portable device (phone, camera, OTG).
     PortableDevice => ("Taşınabilir Cihaz", "Portable Device"),
+    /// Category label shown in Search results for Windows 11 Settings pages (`ms-settings:*`).
+    WindowsSettingsCategory => ("Windows Ayarları", "Windows Settings"),
+    /// Settings toggle to show/hide detailed EXIF, video, audio, document, and app metadata in Preview.
+    SettingsShowPreviewMetadata => (
+        "Önizlemede Detaylı Metadata Göster (EXIF, Video, Ses, Belge)",
+        "Show Detailed Preview Metadata (EXIF, Video, Audio, Docs)"
+    ),
+    /// Settings section heading for custom top address bar commands (`cmd`, `pwsh`, etc.).
+    SettingsAddressBarCommands => ("Adres Çubuğu Komutları", "Address Bar Commands"),
+    /// Explanatory description under Address Bar Commands in Settings.
+    SettingsAddressBarCommandsDesc => (
+        "Üst adres çubuğuna \"cmd\", \"powershell\", \"wt\", \"code\", \"wsl\" veya kendi özel komutunuzu yazıp Enter'a basarak açık klasörde çalıştırın.",
+        "Type \"cmd\", \"powershell\", \"wt\", \"code\", \"wsl\", or your own trigger in the address bar and press Enter to launch in the open folder."
+    ),
+    /// Preview metadata section: General file properties.
+    MetaSectionGeneral => ("Genel Bilgiler", "General"),
+    /// Preview metadata section: Photo & EXIF camera data.
+    MetaSectionPhoto => ("Fotoğraf & EXIF", "Photo & EXIF"),
+    /// Preview metadata section: Video stream technical details.
+    MetaSectionVideo => ("Video Özellikleri", "Video Details"),
+    /// Preview metadata section: Audio / music stream & tag details.
+    MetaSectionAudio => ("Ses & Müzik", "Audio & Music"),
+    /// Preview metadata section: Office / PDF document properties.
+    MetaSectionDocument => ("Belge Bilgileri", "Document Info"),
+    /// Preview metadata section: Executable / DLL version properties.
+    MetaSectionApplication => ("Uygulama Bilgileri", "Application Info"),
+    /// Preview metadata section: Folder contents summary.
+    MetaSectionFolder => ("Klasör Özeti", "Folder Summary"),
+    /// Preview status while recursively calculating a folder's real byte size.
+    MetaCalculatingSize => ("Boyut hesaplanıyor...", "Calculating size..."),
+    /// Preview metadata label for detected binary magic-byte format signature.
+    MetaFormatSignature => ("Algılanan Biçim", "Detected Format"),
+    /// Preview metadata toggle pill label in the Preview header.
+    PreviewMetadataLabel => ("Metadata", "Metadata"),
 }
 
 /// Returns the static localized UI string for `(locale, key)` with zero heap allocation.

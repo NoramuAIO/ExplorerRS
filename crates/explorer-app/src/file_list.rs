@@ -393,16 +393,19 @@ pub struct FileListRenderCaches {
     render_large_icons: RenderIconLru,
     render_path_icons: RenderPathIconLru,
     render_shell_icons: RenderShellIconLru,
+    render_menu_icons: RenderShellIconLru,
     render_thumbs: RenderThumbLru,
     failed_icons: HashSet<(ExtId, bool)>,
     failed_large_icons: HashSet<(ExtId, bool)>,
     failed_path_icons: HashSet<PathBuf>,
     failed_shell_icons: HashSet<String>,
+    failed_menu_icons: HashSet<String>,
     failed_thumbs: HashSet<(PathBuf, u32)>,
     pending_icons: HashSet<(ExtId, bool)>,
     pending_large_icons: HashSet<(ExtId, bool)>,
     pending_path_icons: HashSet<PathBuf>,
     pending_shell_icons: HashSet<String>,
+    pending_menu_icons: HashSet<String>,
     pending_thumbs: HashSet<(PathBuf, u32)>,
 }
 
@@ -417,16 +420,19 @@ impl FileListRenderCaches {
             render_large_icons: Rc::new(RefCell::new(LruCache::new(RENDER_ICON_CACHE_CAP))),
             render_path_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
             render_shell_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
+            render_menu_icons: Rc::new(RefCell::new(LruCache::new(RENDER_PATH_ICON_CACHE_CAP))),
             render_thumbs: Rc::new(RefCell::new(LruCache::new(RENDER_THUMB_CACHE_CAP))),
             failed_icons: HashSet::new(),
             failed_large_icons: HashSet::new(),
             failed_path_icons: HashSet::new(),
             failed_shell_icons: HashSet::new(),
+            failed_menu_icons: HashSet::new(),
             failed_thumbs: HashSet::new(),
             pending_icons: HashSet::new(),
             pending_large_icons: HashSet::new(),
             pending_path_icons: HashSet::new(),
             pending_shell_icons: HashSet::new(),
+            pending_menu_icons: HashSet::new(),
             pending_thumbs: HashSet::new(),
         }
     }
@@ -437,7 +443,27 @@ impl FileListRenderCaches {
         self.failed_large_icons.clear();
         self.failed_path_icons.clear();
         self.failed_shell_icons.clear();
+        self.failed_menu_icons.clear();
         self.failed_thumbs.clear();
+    }
+
+    /// Returns a cached native file/folder extension icon if already decoded on the GPU.
+    #[must_use]
+    pub fn cached_ext_icon(&self, ext_id: ExtId, is_dir: bool) -> Option<Arc<RenderImage>> {
+        self.render_icons
+            .borrow_mut()
+            .get(&(ext_id, is_dir))
+            .cloned()
+    }
+
+    /// Returns a cached native Windows application/resource icon for a Registry icon spec.
+    #[must_use]
+    pub fn cached_menu_icon(&self, icon_spec: &str) -> Option<Arc<RenderImage>> {
+        let key = icon_spec.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        self.render_menu_icons.borrow_mut().get(&key).cloned()
     }
 }
 
@@ -858,6 +884,45 @@ impl FileListRenderCaches {
                     cx.notify();
                 } else {
                     win.render_caches.failed_shell_icons.insert(key);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Requests a native Windows application/DLL icon (`"C:\\...\\app.exe,0"`, `"wt.exe"`, etc.)
+    /// for right-click context menu items in the background if not already cached or pending.
+    pub fn ensure_menu_icon_requested(
+        &mut self,
+        icon_spec: String,
+        cx: &mut Context<crate::shell::ExplorerWindow>,
+    ) {
+        let key = icon_spec.trim().to_ascii_lowercase();
+        if key.is_empty()
+            || self.render_menu_icons.borrow().contains(&key)
+            || self.failed_menu_icons.contains(&key)
+            || !self.pending_menu_icons.insert(key.clone())
+        {
+            return;
+        }
+        let icon_cache = Arc::clone(&self.icon_cache);
+        cx.spawn(async move |weak, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { icon_cache.get_or_load_icon_spec(&icon_spec) })
+                .await;
+            let _ = weak.update(cx, |win, cx| {
+                win.render_caches.pending_menu_icons.remove(&key);
+                if let Ok(rgba) = loaded
+                    && let Some(render_img) = rgba_to_render_image(&rgba)
+                {
+                    win.render_caches
+                        .render_menu_icons
+                        .borrow_mut()
+                        .put(key, render_img);
+                    cx.notify();
+                } else {
+                    win.render_caches.failed_menu_icons.insert(key);
                 }
             });
         })
@@ -2550,8 +2615,12 @@ fn render_search_rows(
                 let Some(hit) = hits.get(idx) else {
                     continue;
                 };
+                let is_win_settings =
+                    crate::windows_settings_search::is_windows_settings_uri(&hit.path);
                 let ext_opt = hit.path.extension().and_then(|e| e.to_str());
-                let icon = if !hit.flags.is_dir() && ext_opt.is_some_and(is_per_file_icon_ext) {
+                let icon = if is_win_settings {
+                    None
+                } else if !hit.flags.is_dir() && ext_opt.is_some_and(is_per_file_icon_ext) {
                     let cached = render_path_icons.borrow_mut().get(&hit.path).cloned();
                     if cached.is_none() {
                         (cb.on_request_path_icon)(hit.path.clone(), hit.flags, cx);
@@ -2627,9 +2696,18 @@ fn render_search_hit_row(
     locale: Locale,
     cb: &Rc<FileListCallbacks>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let parent_rel = relative_parent_display(&hit.path, search_root);
-    let modified_text = format_modified_ns(hit.modified_ns);
-    let size_text = if hit.flags.is_dir() {
+    let is_win_settings = crate::windows_settings_search::is_windows_settings_uri(&hit.path);
+    let parent_rel = if is_win_settings {
+        tr(locale, TextKey::WindowsSettingsCategory).to_owned()
+    } else {
+        relative_parent_display(&hit.path, search_root)
+    };
+    let modified_text = if is_win_settings {
+        String::new()
+    } else {
+        format_modified_ns(hit.modified_ns)
+    };
+    let size_text = if is_win_settings || hit.flags.is_dir() {
         String::new()
     } else {
         format_bytes(hit.size, locale).to_string()
@@ -2637,7 +2715,9 @@ fn render_search_hit_row(
     let cb_left = Rc::clone(cb);
     let cb_right = Rc::clone(cb);
 
-    let icon_el = if let Some(render_img) = icon {
+    let icon_el = if is_win_settings {
+        render_icon(AppIcon::Settings, 15.0, theme.accent).into_any_element()
+    } else if let Some(render_img) = icon {
         img(ImageSource::Render(render_img))
             .w(px(16.0))
             .h(px(16.0))

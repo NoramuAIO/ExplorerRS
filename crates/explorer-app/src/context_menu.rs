@@ -10,15 +10,21 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use explorer_core::{ContextMenuConfig, Locale, TextKey, tr};
-use explorer_fs::{DiscoveredShellTool, discover_new_item_templates, discover_shell_tools};
+use explorer_fs::{
+    DiscoveredShellTool, ExtId, ExtInterner, discover_new_item_templates, discover_shell_tools,
+    extract_exe_path_from_command, resolve_powershell_icon_spec, resolve_terminal_icon_spec,
+};
 use gpui_kit::{
-    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Point,
-    Size, StatefulInteractiveElement, Styled, Window, deferred, div, px, rgb,
+    AnyElement, App, ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Pixels, Point, RenderImage, Size, StatefulInteractiveElement, Styled,
+    StyledImage, Window, deferred, div, img, px, rgb,
 };
 use serde::Serialize;
 
+use crate::file_list::FileListRenderCaches;
 use crate::icons::{AppIcon, palette, render_icon};
 use crate::theme::FluentTheme;
 
@@ -315,6 +321,8 @@ pub struct ContextMenuProps<'a> {
     pub is_recycle_bin: bool,
     pub pin_state: Option<bool>,
     pub config: &'a ContextMenuConfig,
+    pub caches: &'a FileListRenderCaches,
+    pub interner: &'a ExtInterner,
     pub viewport: Size<Pixels>,
 }
 
@@ -416,6 +424,7 @@ pub fn render_context_menu_overlay(
     let row_item = |id: gpui_kit::ElementId,
                     icon: AppIcon,
                     icon_color: u32,
+                    native_icon: Option<Arc<RenderImage>>,
                     label: String,
                     action: ContextMenuAction,
                     enabled: bool,
@@ -430,6 +439,16 @@ pub fn render_context_menu_overlay(
             theme.text_primary
         };
         let ic = if enabled { icon_color } else { theme.border };
+        let icon_el = if let Some(render_img) = native_icon {
+            img(ImageSource::Render(render_img))
+                .w(px(16.0))
+                .h(px(16.0))
+                .object_fit(ObjectFit::Contain)
+                .flex_shrink_0()
+                .into_any_element()
+        } else {
+            render_icon(icon, 14.0, ic).into_any_element()
+        };
         let mut row = div()
             .id(id)
             .w_full()
@@ -451,7 +470,7 @@ pub fn render_context_menu_overlay(
                     .flex_row()
                     .items_center()
                     .gap(px(9.0))
-                    .child(render_icon(icon, 14.0, ic))
+                    .child(icon_el)
                     .child(div().flex_1().truncate().child(label)),
             );
         if trailing_chevron {
@@ -496,6 +515,7 @@ pub fn render_context_menu_overlay(
                     "ctx-restore".into(),
                     AppIcon::Refresh,
                     theme.accent,
+                    None,
                     tr(locale, TextKey::RestoreItem).to_owned(),
                     ContextMenuAction::RestoreItem,
                     true,
@@ -510,6 +530,7 @@ pub fn render_context_menu_overlay(
                     "ctx-del-perm".into(),
                     AppIcon::Trash,
                     theme.danger,
+                    None,
                     tr(locale, TextKey::RecycleBinDeletePermanent).to_owned(),
                     ContextMenuAction::DeletePermanent,
                     true,
@@ -525,6 +546,7 @@ pub fn render_context_menu_overlay(
                 "ctx-empty-recycle".into(),
                 AppIcon::Trash,
                 theme.danger,
+                None,
                 tr(locale, TextKey::EmptyRecycleBin).to_owned(),
                 ContextMenuAction::EmptyRecycleBin,
                 true,
@@ -542,6 +564,7 @@ pub fn render_context_menu_overlay(
                     "ctx-props".into(),
                     AppIcon::Info,
                     theme.text_secondary,
+                    None,
                     tr(locale, TextKey::Properties).to_owned(),
                     ContextMenuAction::Properties,
                     true,
@@ -612,6 +635,7 @@ pub fn render_context_menu_overlay(
                     "ctx-open".into(),
                     AppIcon::FolderOpen,
                     palette::FOLDER,
+                    None,
                     tr(locale, TextKey::Open).to_owned(),
                     ContextMenuAction::Open,
                     true,
@@ -628,6 +652,7 @@ pub fn render_context_menu_overlay(
                     "ctx-run-admin".into(),
                     AppIcon::ShieldAlert,
                     theme.warning,
+                    None,
                     tr(locale, TextKey::RunAsAdmin).to_owned(),
                     ContextMenuAction::RunAsAdmin,
                     true,
@@ -644,6 +669,7 @@ pub fn render_context_menu_overlay(
                     "ctx-run-diff-user".into(),
                     AppIcon::ShieldAlert,
                     theme.accent,
+                    None,
                     tr(locale, TextKey::RunAsDifferentUser).to_owned(),
                     ContextMenuAction::RunAsDifferentUser,
                     true,
@@ -660,6 +686,7 @@ pub fn render_context_menu_overlay(
                     "ctx-open-tab".into(),
                     AppIcon::Plus,
                     theme.accent,
+                    None,
                     tr(locale, TextKey::OpenInNewTab).to_owned(),
                     ContextMenuAction::OpenInNewTab,
                     true,
@@ -680,6 +707,7 @@ pub fn render_context_menu_overlay(
                     "ctx-open-split".into(),
                     AppIcon::Columns,
                     theme.accent,
+                    None,
                     tr(locale, TextKey::OpenInSplitPane).to_owned(),
                     ContextMenuAction::OpenInSplitPane,
                     true,
@@ -696,6 +724,7 @@ pub fn render_context_menu_overlay(
                     "ctx-open-location".into(),
                     AppIcon::ExternalLink,
                     theme.accent,
+                    None,
                     tr(locale, TextKey::OpenFileLocation).to_owned(),
                     ContextMenuAction::OpenFileLocation,
                     true,
@@ -712,6 +741,7 @@ pub fn render_context_menu_overlay(
                     "ctx-extract-here".into(),
                     AppIcon::Archive,
                     palette::ARCHIVE,
+                    None,
                     tr(locale, TextKey::ExtractHere).to_owned(),
                     ContextMenuAction::ExtractHere,
                     true,
@@ -728,6 +758,7 @@ pub fn render_context_menu_overlay(
                     "ctx-copy-path".into(),
                     AppIcon::Copy,
                     theme.text_secondary,
+                    None,
                     tr(locale, TextKey::CopyPath).to_owned(),
                     ContextMenuAction::CopyPath,
                     true,
@@ -748,6 +779,7 @@ pub fn render_context_menu_overlay(
                     "ctx-create-shortcut".into(),
                     AppIcon::ExternalLink,
                     theme.text_secondary,
+                    None,
                     tr(locale, TextKey::CreateShortcut).to_owned(),
                     ContextMenuAction::CreateShortcut,
                     true,
@@ -771,6 +803,7 @@ pub fn render_context_menu_overlay(
                     "ctx-pin-toggle".into(),
                     AppIcon::Pin,
                     color,
+                    None,
                     tr(locale, key).to_owned(),
                     ContextMenuAction::PinToggle,
                     true,
@@ -787,6 +820,7 @@ pub fn render_context_menu_overlay(
                     "ctx-undo".into(),
                     AppIcon::Refresh,
                     theme.accent,
+                    None,
                     format!("{} (Ctrl+Z)", tr(locale, TextKey::UndoAction)),
                     ContextMenuAction::Undo,
                     true,
@@ -798,7 +832,7 @@ pub fn render_context_menu_overlay(
             row_count += 1;
         }
 
-        // Dynamic installed Windows Shell tools + User Custom Commands
+        // Dynamic installed Windows Shell tools + User Custom Commands (with real native logos!)
         let mut ext_rows: Vec<AnyElement> = Vec::new();
         if props.is_fs_location {
             for (idx, tool) in discover_shell_tools().iter().enumerate() {
@@ -809,11 +843,16 @@ pub fn render_context_menu_overlay(
                     continue;
                 }
                 let (ic, color) = tool_icon(tool, theme);
+                let native = tool
+                    .icon_spec
+                    .as_deref()
+                    .and_then(|spec| props.caches.cached_menu_icon(spec));
                 ext_rows.push(
                     row_item(
                         ("ctx-shell-tool", idx).into(),
                         ic,
                         color,
+                        native,
                         tool.label.clone(),
                         ContextMenuAction::RunDiscoveredTool(tool.id.clone()),
                         true,
@@ -830,11 +869,14 @@ pub fn render_context_menu_overlay(
                 if custom.shift_only && !shift {
                     continue;
                 }
+                let native = extract_exe_path_from_command(&custom.command)
+                    .and_then(|spec| props.caches.cached_menu_icon(&spec));
                 ext_rows.push(
                     row_item(
                         ("ctx-custom-cmd", idx).into(),
                         AppIcon::Terminal,
                         theme.accent,
+                        native,
                         custom.label.clone(),
                         ContextMenuAction::RunCustomCommand {
                             command: custom.command.clone(),
@@ -860,11 +902,14 @@ pub fn render_context_menu_overlay(
         divider_count += 1;
 
         if allow("builtin:open_terminal", false) {
+            let native =
+                resolve_terminal_icon_spec().and_then(|spec| props.caches.cached_menu_icon(spec));
             rows.push(
                 row_item(
                     "ctx-term".into(),
                     AppIcon::Terminal,
                     theme.text_secondary,
+                    native,
                     tr(locale, TextKey::OpenInTerminal).to_owned(),
                     ContextMenuAction::OpenInTerminal,
                     true,
@@ -876,11 +921,14 @@ pub fn render_context_menu_overlay(
             row_count += 1;
         }
         if allow("builtin:open_powershell", true) {
+            let native =
+                resolve_powershell_icon_spec().and_then(|spec| props.caches.cached_menu_icon(spec));
             rows.push(
                 row_item(
                     "ctx-powershell".into(),
                     AppIcon::Terminal,
                     palette::THIS_PC,
+                    native,
                     tr(locale, TextKey::OpenPowerShellHere).to_owned(),
                     ContextMenuAction::OpenInPowerShell,
                     true,
@@ -898,6 +946,7 @@ pub fn render_context_menu_overlay(
                     "ctx-new-submenu".into(),
                     AppIcon::FolderPlus,
                     palette::FOLDER,
+                    None,
                     tr(locale, TextKey::ContextMenuNew).to_owned(),
                     ContextMenuAction::ToggleNewSubmenu,
                     true,
@@ -914,6 +963,7 @@ pub fn render_context_menu_overlay(
                     "ctx-ai".into(),
                     AppIcon::Sparkles,
                     palette::AI,
+                    None,
                     tr(locale, TextKey::AiOrganizeWithAi).to_owned(),
                     ContextMenuAction::AiOrganize,
                     true,
@@ -934,6 +984,7 @@ pub fn render_context_menu_overlay(
                     "ctx-props".into(),
                     AppIcon::Info,
                     theme.text_secondary,
+                    None,
                     tr(locale, TextKey::Properties).to_owned(),
                     ContextMenuAction::Properties,
                     props.has_selection || props.is_fs_location,
@@ -950,6 +1001,7 @@ pub fn render_context_menu_overlay(
                     "ctx-win-menu".into(),
                     AppIcon::Layers,
                     theme.text_secondary,
+                    None,
                     tr(locale, TextKey::WindowsShellMenu).to_owned(),
                     ContextMenuAction::WindowsShellMenu,
                     props.has_selection,
@@ -1057,14 +1109,32 @@ pub fn render_context_menu_overlay(
             if !cfg.is_new_template_enabled(&tpl.id) {
                 continue;
             }
-            let (ic, col) = if tpl.id == "new:folder" {
-                (AppIcon::Folder, palette::FOLDER)
+            let (ic, col, native) = if tpl.id == "new:folder" {
+                (
+                    AppIcon::Folder,
+                    palette::FOLDER,
+                    props.caches.cached_ext_icon(ExtId::NONE, true),
+                )
             } else if tpl.id == "new:shortcut" {
-                (AppIcon::ExternalLink, theme.accent)
-            } else if tpl.extension == ".zip" {
-                (AppIcon::Archive, palette::ARCHIVE)
+                let ext_id = props.interner.intern("lnk");
+                (
+                    AppIcon::ExternalLink,
+                    theme.accent,
+                    props.caches.cached_ext_icon(ext_id, false),
+                )
             } else {
-                (AppIcon::FileText, theme.text_secondary)
+                let clean = tpl.extension.trim_start_matches('.');
+                let native = if clean.is_empty() {
+                    None
+                } else {
+                    let ext_id = props.interner.intern(clean);
+                    props.caches.cached_ext_icon(ext_id, false)
+                };
+                if tpl.extension == ".zip" {
+                    (AppIcon::Archive, palette::ARCHIVE, native)
+                } else {
+                    (AppIcon::FileText, theme.text_secondary, native)
+                }
             };
             let display_label = if tpl.id == "new:folder" {
                 tr(locale, TextKey::NewFolder).to_owned()
@@ -1077,6 +1147,7 @@ pub fn render_context_menu_overlay(
                 ("ctx-new-tpl", idx).into(),
                 ic,
                 col,
+                native,
                 display_label,
                 ContextMenuAction::CreateNewTemplate(tpl.id.clone()),
                 true,
@@ -1089,11 +1160,19 @@ pub fn render_context_menu_overlay(
             if !custom_new.enabled {
                 continue;
             }
+            let clean = custom_new.extension.trim_start_matches('.');
+            let native = if clean.is_empty() {
+                None
+            } else {
+                let ext_id = props.interner.intern(clean);
+                props.caches.cached_ext_icon(ext_id, false)
+            };
             let label = format!("{} ({})", custom_new.label, custom_new.extension);
             sub_panel = sub_panel.child(row_item(
                 ("ctx-new-custom", idx).into(),
                 AppIcon::FileText,
                 theme.accent,
+                native,
                 label,
                 ContextMenuAction::CreateNewCustom {
                     label: custom_new.label.clone(),

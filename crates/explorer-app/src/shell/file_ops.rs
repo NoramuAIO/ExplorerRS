@@ -16,19 +16,21 @@ use explorer_core::{
     default_settings_path, save_settings_atomic, sort_and_group_entries_by_key, tr,
 };
 use explorer_fs::{
-    DropEffect, FileEntry, Location, ShellOpKind, SystemClipboardOp, clear_clipboard_if_sequence,
-    clipboard_sequence_number, create_new_custom_file, create_new_from_template,
-    create_windows_shortcut, delete_recycle_bin_items_parallel, discover_new_item_templates,
-    discover_shell_tools, download_remote_file_to_temp, empty_recycle_bin, extract_archive_all,
-    extract_archive_entry_to_temp, fast_copy_paths_with_copy_label, fast_delete_permanent,
+    DropEffect, ExtId, FileEntry, Location, ShellOpKind, SystemClipboardOp,
+    clear_clipboard_if_sequence, clipboard_sequence_number, create_new_custom_file,
+    create_new_from_template, create_windows_shortcut, delete_recycle_bin_items_parallel,
+    discover_new_item_templates, discover_shell_tools, download_remote_file_to_temp,
+    empty_recycle_bin, extract_archive_all, extract_archive_entry_to_temp,
+    extract_exe_path_from_command, fast_copy_paths_with_copy_label, fast_delete_permanent,
     fast_move_paths, find_most_recent_recycled_entry, format_remote_uri, has_clipboard_files,
     invoke_shell_item_verb, invoke_shell_item_verb_async, is_filesystem_parsing_name,
     is_supported_archive_ext, join_remote_path, launch_context_command, launch_with_shell_verb,
     local_utc_offset_secs, open_folder_as_admin, open_path_default_async,
     open_properties_dialog_async, open_shell_target_async, pin_to_windows_quick_access,
-    read_clipboard_files, resolve_shortcut_target, restore_most_recent_recycled_path,
-    restore_recycle_bin_item_fast, save_remote_password, set_file_read_only_hidden,
-    stage_archive_entries_for_transfer, unpin_from_windows_quick_access, write_clipboard_files,
+    read_clipboard_files, resolve_powershell_icon_spec, resolve_shortcut_target,
+    resolve_terminal_icon_spec, restore_most_recent_recycled_path, restore_recycle_bin_item_fast,
+    save_remote_password, set_file_read_only_hidden, stage_archive_entries_for_transfer,
+    unpin_from_windows_quick_access, write_clipboard_files,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -327,6 +329,12 @@ impl ExplorerWindow {
             let Some(hit) = self.search_results.hits().get(idx).cloned() else {
                 return;
             };
+            if crate::windows_settings_search::is_windows_settings_uri(&hit.path) {
+                let uri = hit.path.to_string_lossy().into_owned();
+                let hwnd = window_hwnd(window);
+                open_shell_target_async(uri, hwnd);
+                return;
+            }
             if hit.flags.is_dir() {
                 self.navigate_pane(pane_idx, Location::Fs(hit.path), window, cx);
             } else if hit
@@ -2359,7 +2367,67 @@ impl ExplorerWindow {
             shift_held,
             new_submenu_open: false,
         });
+        self.prefetch_context_menu_icons(cx);
         cx.notify();
+    }
+
+    /// Asynchronously fetches real Windows application and file-type icons for discovered Shell
+    /// tools, custom context menu commands, Terminal/PowerShell, and `New >` templates.
+    fn prefetch_context_menu_icons(&mut self, cx: &mut Context<Self>) {
+        if let Some(spec) = resolve_terminal_icon_spec() {
+            self.render_caches
+                .ensure_menu_icon_requested(spec.to_owned(), cx);
+        }
+        if let Some(spec) = resolve_powershell_icon_spec() {
+            self.render_caches
+                .ensure_menu_icon_requested(spec.to_owned(), cx);
+        }
+        for tool in discover_shell_tools() {
+            if let Some(spec) = &tool.icon_spec {
+                self.render_caches
+                    .ensure_menu_icon_requested(spec.clone(), cx);
+            }
+        }
+        let (custom_cmds, custom_new_exts): (Vec<String>, Vec<String>) = {
+            let state = self.app_state.borrow();
+            let cfg = &state.settings().context_menu;
+            (
+                cfg.custom_entries
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .filter_map(|e| extract_exe_path_from_command(&e.command))
+                    .collect(),
+                cfg.custom_new_entries
+                    .iter()
+                    .filter(|e| e.enabled)
+                    .map(|e| e.extension.clone())
+                    .collect(),
+            )
+        };
+        for spec in custom_cmds {
+            self.render_caches.ensure_menu_icon_requested(spec, cx);
+        }
+        self.render_caches
+            .ensure_icon_requested(ExtId::NONE, None, true, cx);
+        let lnk_id = self.interner.intern("lnk");
+        self.render_caches
+            .ensure_icon_requested(lnk_id, Some("lnk".to_owned()), false, cx);
+        for tpl in discover_new_item_templates() {
+            let clean = tpl.extension.trim_start_matches('.');
+            if !clean.is_empty() {
+                let ext_id = self.interner.intern(clean);
+                self.render_caches
+                    .ensure_icon_requested(ext_id, Some(clean.to_owned()), false, cx);
+            }
+        }
+        for ext in custom_new_exts {
+            let clean = ext.trim_start_matches('.');
+            if !clean.is_empty() {
+                let ext_id = self.interner.intern(clean);
+                self.render_caches
+                    .ensure_icon_requested(ext_id, Some(clean.to_owned()), false, cx);
+            }
+        }
     }
 
     fn invoke_windows_shell_menu(

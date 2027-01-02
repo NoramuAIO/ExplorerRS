@@ -746,7 +746,11 @@ impl ExplorerWindow {
         let e_def_sort = entity.clone();
         let e_def_grp = entity.clone();
         let e_prev_sz = entity.clone();
+        let e_prev_meta = entity.clone();
         let e_show_ext = entity.clone();
+        let e_addr_add = entity.clone();
+        let e_addr_tog = entity.clone();
+        let e_addr_rm = entity.clone();
         let e_maxpin_unlim = entity.clone();
         let e_maxpin_adj = entity.clone();
         let e_conf_move = entity.clone();
@@ -787,6 +791,9 @@ impl ExplorerWindow {
             &self.settings_custom_args_input,
             &self.settings_new_label_input,
             &self.settings_new_ext_input,
+            &self.settings_addr_trigger_input,
+            &self.settings_addr_cmd_input,
+            &self.settings_addr_args_input,
             self.theme,
             self.locale,
             SettingsModalCallbacks {
@@ -841,11 +848,83 @@ impl ExplorerWindow {
                         cx.notify();
                     });
                 }),
+                on_toggle_show_preview_metadata: Box::new(move |_, cx| {
+                    e_prev_meta.update(cx, |this, cx| {
+                        let cur = this.settings_modal.draft_settings.show_preview_metadata;
+                        this.settings_modal.draft_settings.show_preview_metadata = !cur;
+                        cx.notify();
+                    });
+                }),
                 on_toggle_show_extensions: Box::new(move |_, cx| {
                     e_show_ext.update(cx, |this, cx| {
                         let cur = this.settings_modal.draft_settings.show_file_extensions;
                         this.settings_modal.draft_settings.show_file_extensions = !cur;
                         cx.notify();
+                    });
+                }),
+                on_add_address_command: Box::new(move |window, cx| {
+                    e_addr_add.update(cx, |this, cx| {
+                        let trigger = this
+                            .settings_addr_trigger_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        let command = this
+                            .settings_addr_cmd_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        let args = this
+                            .settings_addr_args_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        if !trigger.is_empty() && !command.is_empty() {
+                            this.settings_modal
+                                .draft_settings
+                                .address_bar_commands
+                                .push(explorer_core::AddressBarCommand {
+                                    trigger,
+                                    command,
+                                    args,
+                                    enabled: true,
+                                });
+                            this.settings_addr_trigger_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            this.settings_addr_cmd_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            this.settings_addr_args_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_address_command: Box::new(move |idx, _, cx| {
+                    e_addr_tog.update(cx, |this, cx| {
+                        if let Some(cmd) = this
+                            .settings_modal
+                            .draft_settings
+                            .address_bar_commands
+                            .get_mut(idx)
+                        {
+                            cmd.enabled = !cmd.enabled;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_remove_address_command: Box::new(move |idx, _, cx| {
+                    e_addr_rm.update(cx, |this, cx| {
+                        let list = &mut this.settings_modal.draft_settings.address_bar_commands;
+                        if idx < list.len() {
+                            list.remove(idx);
+                            cx.notify();
+                        }
                     });
                 }),
                 on_set_max_pinned_unlimited: Box::new(move |_, cx| {

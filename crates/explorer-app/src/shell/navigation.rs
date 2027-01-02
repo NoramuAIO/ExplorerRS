@@ -975,6 +975,10 @@ impl ExplorerWindow {
                 created_ns: hit.modified_ns,
                 flags: hit.flags,
             };
+            if crate::windows_settings_search::is_windows_settings_uri(&hit.path) {
+                self.preview.set_summary_only(hit.path, &entry);
+                return;
+            }
             let preview_size = self.app_state.borrow().settings().preview_size;
             self.preview.request_preview(
                 hit.path,

@@ -133,6 +133,21 @@ pub struct CustomNewEntry {
     pub enabled: bool,
 }
 
+/// User-defined command runnable directly from the top address bar (such as `cmd`, `pwsh`, `nvim`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressBarCommand {
+    /// Short keyword typed in the address bar (case-insensitive, e.g. `code`, `lazygit`, `py`).
+    pub trigger: String,
+    /// Executable path or command name to launch with the active directory as working directory.
+    pub command: String,
+    /// Optional argument template supporting `{dir}` (active folder) and `{args}` (extra trailing arguments).
+    #[serde(default)]
+    pub args: String,
+    /// Whether this address bar command is currently enabled.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// Persistent customization for normal right-click, `Shift + Right-Click`, and `New >` menus.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -296,6 +311,13 @@ pub struct AppSettings {
     /// Preview drawer width preset (`small`, `medium`, `large`).
     #[serde(default)]
     pub preview_size: PreviewSize,
+    /// Whether detailed file/media metadata (EXIF, video/audio specs, document/app properties)
+    /// is displayed inside the Preview drawer (default `true`).
+    #[serde(default = "default_true")]
+    pub show_preview_metadata: bool,
+    /// User-defined address bar quick commands (in addition to built-ins like `cmd`, `powershell`, `wt`, `code`).
+    #[serde(default)]
+    pub address_bar_commands: Vec<AddressBarCommand>,
     /// Optional maximum number of pinned folders shown in Quick Access (`None` = unlimited, no cap).
     #[serde(default)]
     pub max_pinned_folders: Option<usize>,
@@ -340,6 +362,8 @@ impl Default for AppSettings {
             show_hidden: false,
             show_file_extensions: true,
             preview_size: PreviewSize::Medium,
+            show_preview_metadata: true,
+            address_bar_commands: Vec::new(),
             max_pinned_folders: None,
             confirm_move_to_recycle_bin: true,
             confirm_recycle_bin_delete: true,

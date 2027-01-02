@@ -35,7 +35,8 @@ use explorer_core::{
 use explorer_fs::{
     DeviceChangeEvent, DeviceMonitor, DirWatcher, DropEffect, DropSink, DropTargetRegistration,
     ExtInterner, FileEntry, IconCache, Location, OleDragDropBridge, ShellOpWorker, ThumbnailCache,
-    is_drive_accessible,
+    is_alt_or_win_key_down, is_drive_accessible, is_left_mouse_button_down,
+    stage_archive_entries_for_transfer,
 };
 use explorer_search::{SearchCoordinator, SearchHit};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -47,7 +48,9 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::access_denied_modal::AccessDeniedModalState;
 use crate::ai_drawer::AiDrawerState;
-use crate::file_list::{FileListRenderCaches, FileListState, register_file_list_keybindings};
+use crate::file_list::{
+    DraggedEntries, FileListRenderCaches, FileListState, register_file_list_keybindings,
+};
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::preview_drawer::PreviewState;
 use crate::properties_modal::PropertiesModalState;
@@ -383,6 +386,9 @@ pub struct ExplorerWindow {
     settings_custom_args_input: Entity<InputState>,
     settings_new_label_input: Entity<InputState>,
     settings_new_ext_input: Entity<InputState>,
+    settings_addr_trigger_input: Entity<InputState>,
+    settings_addr_cmd_input: Entity<InputState>,
+    settings_addr_args_input: Entity<InputState>,
     workspaces_store: WorkspaceStore,
     workspaces_dropdown_open: bool,
     workspaces_modal: WorkspacesModalState,
@@ -395,6 +401,8 @@ pub struct ExplorerWindow {
     _drop_target: Option<DropTargetRegistration>,
     drop_target_dst: Arc<std::sync::RwLock<Option<PathBuf>>>,
     ole_drag_in_progress: bool,
+    last_active_drag: Option<DraggedEntries>,
+    drag_switch_watcher_active: bool,
     theme: FluentTheme,
     locale: Locale,
     address_editing: bool,
@@ -490,6 +498,12 @@ impl ExplorerWindow {
         let settings_new_label_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Template name (e.g. Markdown)"));
         let settings_new_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".md"));
+        let settings_addr_trigger_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Trigger (e.g. py, nvim)"));
+        let settings_addr_cmd_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Command / exe path"));
+        let settings_addr_args_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Args: {dir} {args}"));
         let workspace_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr(locale, TextKey::WorkspaceNamePlaceholder))
@@ -528,8 +542,26 @@ impl ExplorerWindow {
             |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
                     let raw = input.read(cx).value().to_string();
-                    let dest = parse_address_input(&raw);
                     this.address_editing = false;
+                    let active_dir = this.current_fs_dir();
+                    let custom_cmds = this
+                        .app_state
+                        .borrow()
+                        .settings()
+                        .address_bar_commands
+                        .clone();
+                    if crate::windows_settings_search::try_execute_address_bar_command(
+                        &raw,
+                        active_dir.as_deref(),
+                        &custom_cmds,
+                        window_hwnd(window),
+                    ) {
+                        let focus = this.pane_file_list(this.active_pane).focus_handle.clone();
+                        window.focus(&focus, cx);
+                        cx.notify();
+                        return;
+                    }
+                    let dest = parse_address_input(&raw);
                     this.navigate_active_tab(dest, window, cx);
                 }
                 InputEvent::Blur => {
@@ -601,8 +633,15 @@ impl ExplorerWindow {
 
         // Automatically refresh visible directories and drives/USB devices whenever the user
         // switches back to ExplorerRS after creating folders/files in another application.
+        // Also promote any live file drag to native Win32 OLE `DoDragDrop` when the window loses
+        // focus while the left mouse button is still held (such as `Alt+Tab` or `Win+D` mid-drag).
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
+                if is_left_mouse_button_down()
+                    && let Some(dragged) = this.last_active_drag.take()
+                {
+                    this.promote_drag_to_ole(dragged, window, cx);
+                }
                 return;
             }
             Self::spawn_sidebar_refresh(window, cx);
@@ -790,6 +829,9 @@ impl ExplorerWindow {
             settings_custom_args_input,
             settings_new_label_input,
             settings_new_ext_input,
+            settings_addr_trigger_input,
+            settings_addr_cmd_input,
+            settings_addr_args_input,
             workspaces_store,
             workspaces_dropdown_open: false,
             workspaces_modal: WorkspacesModalState::default(),
@@ -802,6 +844,8 @@ impl ExplorerWindow {
             _drop_target: drop_target,
             drop_target_dst,
             ole_drag_in_progress: false,
+            last_active_drag: None,
+            drag_switch_watcher_active: false,
             theme: initial_theme,
             locale,
             address_editing: false,
@@ -873,6 +917,113 @@ impl ExplorerWindow {
         if ev.possible_removal {
             self.evict_disconnected_panes(window, cx);
         }
+    }
+
+    /// Caches the live [`DraggedEntries`] payload and runs a short-lived 16ms monitor while the
+    /// left mouse button remains depressed so pressing `Alt+Tab`, `Win+Tab`, or `Win+D` mid-drag
+    /// immediately promotes the drag to native Win32 OLE `DoDragDrop` even if the cursor stops
+    /// moving inside the window.
+    pub(super) fn track_active_drag(
+        &mut self,
+        dragged: DraggedEntries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ole_drag_in_progress {
+            return;
+        }
+        self.last_active_drag = Some(dragged);
+        if self.drag_switch_watcher_active {
+            return;
+        }
+        self.drag_switch_watcher_active = true;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let keep_going = this
+                    .update_in(cx, |view, window, cx| {
+                        if view.ole_drag_in_progress || !is_left_mouse_button_down() {
+                            view.last_active_drag = None;
+                            view.drag_switch_watcher_active = false;
+                            return false;
+                        }
+                        if is_alt_or_win_key_down() {
+                            if let Some(payload) = view.last_active_drag.take() {
+                                view.drag_switch_watcher_active = false;
+                                view.promote_drag_to_ole(payload, window, cx);
+                                return false;
+                            }
+                            view.drag_switch_watcher_active = false;
+                            return false;
+                        }
+                        view.last_active_drag.is_some()
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Promotes an active GPUI file/archive drag into a native Win32 OLE `DoDragDrop` session so
+    /// dragging across window boundaries or switching apps with `Alt+Tab` / `Win+Tab` drops real
+    /// `CF_HDROP` / Shell `IDataObject` files into external applications.
+    pub(super) fn promote_drag_to_ole(
+        &mut self,
+        dragged: DraggedEntries,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ole_drag_in_progress
+            || (dragged.paths.is_empty() && dragged.archive_source.is_none())
+        {
+            return;
+        }
+        self.ole_drag_in_progress = true;
+        self.last_active_drag = None;
+        self.drag_switch_watcher_active = false;
+        cx.stop_active_drag(window);
+        let entity = cx.entity();
+        window.defer(cx, move |window, cx| {
+            let paths = if let Some((archive_path, inner_paths)) = dragged.archive_source {
+                match stage_archive_entries_for_transfer(&archive_path, &inner_paths) {
+                    Ok(staged) => staged,
+                    Err(err) => {
+                        tracing::warn!(
+                            ?err,
+                            "failed to stage archive entries for outbound OLE drag"
+                        );
+                        Vec::new()
+                    }
+                }
+            } else {
+                dragged.paths
+            };
+            let res = if paths.is_empty() {
+                Ok(DropEffect::None)
+            } else {
+                OleDragDropBridge::start_file_drag(&paths)
+            };
+            entity.update(cx, |this, cx| {
+                this.ole_drag_in_progress = false;
+                match res {
+                    Ok(DropEffect::Move | DropEffect::Copy | DropEffect::Link) => {
+                        this.refresh_all_panes(window, cx);
+                    }
+                    Ok(DropEffect::None) => {
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "outbound OLE DoDragDrop failed");
+                        cx.notify();
+                    }
+                }
+            });
+        });
     }
 
     /// Navigates any pane whose drive letter or USB/OTG portable device was just unplugged back

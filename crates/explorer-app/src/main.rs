@@ -20,6 +20,7 @@ mod titlebar;
 mod toolbar;
 mod ui_shared;
 mod win32_chrome;
+mod windows_settings_search;
 mod workspaces_modal;
 
 use std::cell::RefCell;

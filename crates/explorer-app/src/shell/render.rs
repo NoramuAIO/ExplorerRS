@@ -6,9 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use explorer_core::{ClipboardOp, TextKey, ViewMode, format_bytes, tr};
-use explorer_fs::{
-    DriveKind, DropEffect, Location, OleDragDropBridge, stage_archive_entries_for_transfer,
-};
+use explorer_fs::{DriveKind, Location};
 use explorer_search::SearchBackend;
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -93,10 +91,15 @@ impl Render for ExplorerWindow {
         let e_sidebar_pin_drop = entity.clone();
         let e_sidebar_ws = entity.clone();
         let e_sidebar_ws_unpin = entity.clone();
-        let (preview_size, max_pinned_folders, show_file_extensions) = {
+        let (preview_size, show_preview_metadata, max_pinned_folders, show_file_extensions) = {
             let state = self.app_state.borrow();
             let s = state.settings();
-            (s.preview_size, s.max_pinned_folders, s.show_file_extensions)
+            (
+                s.preview_size,
+                s.show_preview_metadata,
+                s.max_pinned_folders,
+                s.show_file_extensions,
+            )
         };
         let sidebar = render_sidebar(
             &self.sidebar,
@@ -146,6 +149,7 @@ impl Render for ExplorerWindow {
             sidebar,
             preview_open,
             preview_size,
+            show_preview_metadata,
             show_file_extensions,
             ai_organizer_open,
             canvas_width,
@@ -194,76 +198,46 @@ impl Render for ExplorerWindow {
         let e_mouse_back = entity.clone();
         let e_mouse_fwd = entity.clone();
         let e_ext_drag = entity.clone();
+        let e_mod_drag = entity.clone();
 
         let mut root = div()
             .size_full()
             .relative()
             .key_context("ExplorerWindow")
             .track_focus(&self.focus_handle)
-            .on_drag_move::<DraggedEntries>(move |event, window, cx| {
-                let pos = event.event.position;
-                let vp = window.viewport_size();
-                let edge = px(2.0);
-                let left_window = pos.x < edge
-                    || pos.y < edge
-                    || pos.x > vp.width - edge
-                    || pos.y > vp.height - edge;
-                if !left_window {
-                    return;
+            .on_modifiers_changed(move |event, window, cx| {
+                if (event.modifiers.alt || event.modifiers.platform)
+                    && explorer_fs::is_left_mouse_button_down()
+                {
+                    e_mod_drag.update(cx, |this, cx| {
+                        if let Some(dragged) = this.last_active_drag.take() {
+                            this.promote_drag_to_ole(dragged, window, cx);
+                        }
+                    });
                 }
+            })
+            .on_drag_move::<DraggedEntries>(move |event, window, cx| {
                 let dragged = event.drag(cx).clone();
                 if dragged.paths.is_empty() && dragged.archive_source.is_none() {
                     return;
                 }
-                let should_launch = e_ext_drag.update(cx, |this, _| {
-                    if this.ole_drag_in_progress {
-                        false
-                    } else {
-                        this.ole_drag_in_progress = true;
-                        true
-                    }
-                });
-                if !should_launch {
-                    return;
-                }
-                cx.stop_active_drag(window);
-                let e_after = e_ext_drag.clone();
-                window.defer(cx, move |window, cx| {
-                    let paths = if let Some((archive_path, inner_paths)) = dragged.archive_source {
-                        match stage_archive_entries_for_transfer(&archive_path, &inner_paths) {
-                            Ok(staged) => staged,
-                            Err(err) => {
-                                tracing::warn!(
-                                    ?err,
-                                    "failed to stage archive entries for outbound OLE drag"
-                                );
-                                Vec::new()
-                            }
-                        }
-                    } else {
-                        dragged.paths
-                    };
-                    let res = if paths.is_empty() {
-                        Ok(DropEffect::None)
-                    } else {
-                        OleDragDropBridge::start_file_drag(&paths)
-                    };
-                    e_after.update(cx, |this, cx| {
-                        this.ole_drag_in_progress = false;
-                        match res {
-                            Ok(DropEffect::Move | DropEffect::Copy | DropEffect::Link) => {
-                                this.refresh_all_panes(window, cx);
-                            }
-                            Ok(DropEffect::None) => {
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                tracing::warn!(?err, "outbound OLE DoDragDrop failed");
-                                cx.notify();
-                            }
-                        }
+                let pos = event.event.position;
+                let vp = window.viewport_size();
+                let edge = px(6.0);
+                let left_window = pos.x < edge
+                    || pos.y < edge
+                    || pos.x > vp.width - edge
+                    || pos.y > vp.height - edge;
+                let alt_or_win = event.event.modifiers.alt || explorer_fs::is_alt_or_win_key_down();
+                if left_window || alt_or_win {
+                    e_ext_drag.update(cx, |this, cx| {
+                        this.promote_drag_to_ole(dragged, window, cx);
                     });
-                });
+                } else {
+                    e_ext_drag.update(cx, |this, cx| {
+                        this.track_active_drag(dragged, window, cx);
+                    });
+                }
             })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -418,6 +392,8 @@ impl Render for ExplorerWindow {
                     is_recycle_bin,
                     pin_state,
                     config: &ctx_config,
+                    caches: &self.render_caches,
+                    interner: &self.interner,
                     viewport: viewport_size,
                 },
                 self.theme,
@@ -706,7 +682,8 @@ impl ExplorerWindow {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "Body layout threads sidebar, preview drawer sizing, extension visibility, AI drawer, and canvas width"
+        clippy::fn_params_excessive_bools,
+        reason = "Body layout threads sidebar, preview drawer sizing & metadata toggle, extension visibility, AI drawer, and canvas width"
     )]
     fn render_body(
         &self,
@@ -714,6 +691,7 @@ impl ExplorerWindow {
         sidebar: AnyElement,
         preview_open: bool,
         preview_size: explorer_core::PreviewSize,
+        show_preview_metadata: bool,
         show_file_extensions: bool,
         ai_organizer_open: bool,
         canvas_width: Pixels,
@@ -797,6 +775,7 @@ impl ExplorerWindow {
             body = body.child(render_preview_drawer(
                 &self.preview,
                 preview_size,
+                show_preview_metadata,
                 self.theme,
                 self.locale,
             ));

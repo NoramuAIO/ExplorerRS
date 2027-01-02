@@ -25,10 +25,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
-    SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
-    SHIL_EXTRALARGE, SHIL_JUMBO, SHParseDisplayName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
+    ExtractIconExW, IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW,
+    SHGetImageList, SHIL_EXTRALARGE, SHIL_JUMBO, SHParseDisplayName, SIIGBF, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{HRESULT, PCWSTR};
@@ -152,6 +152,7 @@ enum IconKey {
     ExtLarge(ExtId, bool),
     Path(PathBuf),
     Shell(String),
+    Spec(String),
 }
 
 /// Byte-bounded cache of Win32 shell file-type, directory, and per-file (`.lnk`/`.exe`) icons.
@@ -270,6 +271,35 @@ impl IconCache {
         }
 
         let loaded = load_shell_icon(parsing_name)?;
+        let mut inner = self.inner.lock();
+        if let Some(cached) = inner.get(&key) {
+            return Ok(cached);
+        }
+        inner.insert_bounded(key, loaded.clone(), self.max_bytes);
+        Ok(loaded)
+    }
+
+    /// Returns the cached Windows application/resource icon described by a Registry `Icon` spec
+    /// (such as `"C:\Program Files\RSCode\rscode.exe"`, `"\"C:\...\vlc.exe\",0"`,
+    /// `"C:\...\VSLauncher.exe,-105"`, or `"cmd.exe"`), extracting via Win32 `ExtractIconExW`
+    /// with fallback to Shell path icon extraction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FsError::InvalidPath`] if `icon_spec` is empty or contains NUL, or
+    /// [`FsError::Win32`] if icon extraction fails.
+    pub fn get_or_load_icon_spec(&self, icon_spec: &str) -> Result<RgbaImage, FsError> {
+        let trimmed = icon_spec.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(FsError::InvalidPath(PathBuf::from(icon_spec)));
+        }
+
+        let key = IconKey::Spec(trimmed.to_ascii_lowercase());
+        if let Some(cached) = self.inner.lock().get(&key) {
+            return Ok(cached);
+        }
+
+        let loaded = load_icon_spec(trimmed)?;
         let mut inner = self.inner.lock();
         if let Some(cached) = inner.get(&key) {
             return Ok(cached);
@@ -437,6 +467,10 @@ enum ShellImageRequest {
         parsing_name: String,
         reply: Sender<Result<RgbaImage, FsError>>,
     },
+    IconSpec {
+        spec: String,
+        reply: Sender<Result<RgbaImage, FsError>>,
+    },
     Thumbnail {
         path: PathBuf,
         edge_px: u32,
@@ -472,6 +506,9 @@ fn shell_image_worker() -> &'static Sender<ShellImageRequest> {
                             reply,
                         } => {
                             let _ = reply.send(load_shell_icon_on_sta(&parsing_name));
+                        }
+                        ShellImageRequest::IconSpec { spec, reply } => {
+                            let _ = reply.send(load_icon_spec_on_sta(&spec));
                         }
                         ShellImageRequest::Thumbnail {
                             path,
@@ -630,6 +667,19 @@ fn load_shell_icon(parsing_name: &str) -> Result<RgbaImage, FsError> {
     reply_rx
         .recv()
         .map_err(|_| worker_unavailable_err(Some(Path::new(parsing_name))))?
+}
+
+fn load_icon_spec(icon_spec: &str) -> Result<RgbaImage, FsError> {
+    let (reply_tx, reply_rx) = bounded(1);
+    shell_image_worker()
+        .send(ShellImageRequest::IconSpec {
+            spec: icon_spec.to_owned(),
+            reply: reply_tx,
+        })
+        .map_err(|_| worker_unavailable_err(Some(Path::new(icon_spec))))?;
+    reply_rx
+        .recv()
+        .map_err(|_| worker_unavailable_err(Some(Path::new(icon_spec))))?
 }
 
 fn load_shell_thumbnail(
@@ -957,6 +1007,187 @@ fn load_shell_icon_on_sta(parsing_name: &str) -> Result<RgbaImage, FsError> {
     }
     let icon = IconGuard(shfi.hIcon);
     hicon_to_rgba(icon.0)
+}
+
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push('%');
+            out.push_str(after);
+            return out;
+        };
+        let var_name = &after[..end];
+        if !var_name.is_empty()
+            && let Ok(val) = std::env::var(var_name)
+        {
+            out.push_str(&val);
+        } else {
+            out.push('%');
+            out.push_str(var_name);
+            out.push('%');
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses a Windows Registry icon specification such as `"\"C:\\...\\vlc.exe\",0"`,
+/// `"C:\\...\\VSLauncher.exe,-105"`, `"%SystemRoot%\\system32\\cmd.exe"`, or `"wt.exe"` into
+/// `(path_string, icon_index)`.
+fn parse_icon_spec(raw: &str) -> Option<(String, i32)> {
+    let expanded = expand_env_vars(raw.trim());
+    let s = expanded.trim();
+    if s.is_empty() {
+        return None;
+    }
+
+    if let Some(after_quote) = s.strip_prefix('"') {
+        if let Some(end_quote) = after_quote.find('"') {
+            let path = after_quote[..end_quote].trim();
+            if path.is_empty() {
+                return None;
+            }
+            let tail = after_quote[end_quote + 1..].trim();
+            let index = tail
+                .strip_prefix(',')
+                .and_then(|num| num.trim().parse::<i32>().ok())
+                .unwrap_or(0);
+            return Some((path.to_owned(), index));
+        }
+        let cleaned = after_quote.trim();
+        return (!cleaned.is_empty()).then(|| (cleaned.to_owned(), 0));
+    }
+
+    if let Some(comma) = s.rfind(',') {
+        let maybe_idx = s[comma + 1..].trim();
+        if let Ok(index) = maybe_idx.parse::<i32>() {
+            let path = s[..comma].trim().trim_matches('"');
+            if !path.is_empty() {
+                return Some((path.to_owned(), index));
+            }
+        }
+    }
+
+    Some((s.trim_matches('"').to_owned(), 0))
+}
+
+fn resolve_icon_file_path(raw_path: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(raw_path);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    // Bare executable or DLL names (`cmd.exe`, `wt.exe`, `shell32.dll`) -> search System32,
+    // Windows, WindowsApps, and PATH entries.
+    if !raw_path.contains('\\') && !raw_path.contains('/') {
+        let mut search_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+            search_dirs.push(PathBuf::from(local_app).join(r"Microsoft\WindowsApps"));
+        }
+        if let Some(sys_root) = std::env::var_os("SystemRoot") {
+            let root = PathBuf::from(sys_root);
+            search_dirs.push(root.join("System32"));
+            search_dirs.push(root);
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            search_dirs.extend(std::env::split_paths(&path_var));
+        }
+        let has_ext = Path::new(raw_path).extension().is_some();
+        for dir in search_dirs {
+            let candidate = dir.join(raw_path);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+            if !has_ext {
+                let exe_cand = dir.join(format!("{raw_path}.exe"));
+                if exe_cand.is_file() {
+                    return Some(exe_cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_icon_ex_on_sta(path: &Path, icon_index: i32) -> Result<RgbaImage, FsError> {
+    let wide = crate::ops::to_shell_wide_path(path)?;
+    let mut large_icon = HICON::default();
+    let mut small_icon = HICON::default();
+
+    #[expect(
+        unsafe_code,
+        reason = "Extracting native application/DLL resource icon via Win32 ExtractIconExW"
+    )]
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `large_icon` / `small_icon` are stack-allocated
+    // `HICON` pointers owned and destroyed by `IconGuard` on return.
+    let extracted = unsafe {
+        ExtractIconExW(
+            PCWSTR(wide.as_ptr()),
+            icon_index,
+            Some(&raw mut large_icon),
+            Some(&raw mut small_icon),
+            1,
+        )
+    };
+
+    let large_guard = IconGuard(large_icon);
+    let small_guard = IconGuard(small_icon);
+
+    if extracted == 0 || extracted == u32::MAX {
+        return Err(FsError::Win32 {
+            api: "ExtractIconExW",
+            code: last_win32_error(),
+            path: Some(path.to_path_buf()),
+        });
+    }
+
+    if !large_guard.0.is_invalid()
+        && let Ok(img) = hicon_to_rgba(large_guard.0)
+    {
+        return Ok(img);
+    }
+    if !small_guard.0.is_invalid() {
+        return hicon_to_rgba(small_guard.0);
+    }
+
+    Err(FsError::Win32 {
+        api: "ExtractIconExW",
+        code: last_win32_error(),
+        path: Some(path.to_path_buf()),
+    })
+}
+
+fn load_icon_spec_on_sta(icon_spec: &str) -> Result<RgbaImage, FsError> {
+    let (raw_path, icon_index) =
+        parse_icon_spec(icon_spec).ok_or_else(|| FsError::InvalidPath(PathBuf::from(icon_spec)))?;
+    let resolved = resolve_icon_file_path(&raw_path)
+        .ok_or_else(|| FsError::InvalidPath(PathBuf::from(&raw_path)))?;
+
+    let ext = resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase);
+    let is_resource_lib = matches!(ext.as_deref(), Some("dll" | "mun" | "icl" | "ocx" | "cpl"));
+
+    // Specific resource indices (`VSLauncher.exe,-105`, `shell32.dll,4`) and DLL resource libraries
+    // must use `ExtractIconExW` first so we fetch the exact requested icon resource.
+    if icon_index != 0 || is_resource_lib {
+        if let Ok(img) = extract_icon_ex_on_sta(&resolved, icon_index) {
+            return Ok(img);
+        }
+        return load_path_icon_on_sta(&resolved, EntryFlags::EMPTY);
+    }
+
+    // Default executable / `.ico` paths: prefer high-res `IShellItemImageFactory` (which also
+    // resolves Store App Execution Aliases like `wt.exe`) and fall back to `ExtractIconExW`.
+    if let Ok(img) = load_path_icon_on_sta(&resolved, EntryFlags::EMPTY) {
+        return Ok(img);
+    }
+    extract_icon_ex_on_sta(&resolved, 0)
 }
 
 fn ensure_visible_alpha(img: RgbaImage) -> RgbaImage {
@@ -1442,6 +1673,52 @@ mod tests {
                 distinct_count > 0,
                 "at least one .lnk shortcut should resolve a distinct per-file icon"
             );
+        }
+
+        #[test]
+        fn parses_registry_icon_specs_and_extracts_native_windows_app_icons() {
+            assert_eq!(
+                parse_icon_spec(r#""C:\Program Files\VideoLAN\VLC\vlc.exe",0"#),
+                Some((r"C:\Program Files\VideoLAN\VLC\vlc.exe".to_owned(), 0))
+            );
+            assert_eq!(
+                parse_icon_spec(
+                    r"C:\Program Files (x86)\Common Files\Microsoft Shared\MSEnv\VSLauncher.exe,-105"
+                ),
+                Some((
+                    r"C:\Program Files (x86)\Common Files\Microsoft Shared\MSEnv\VSLauncher.exe"
+                        .to_owned(),
+                    -105
+                ))
+            );
+            assert_eq!(
+                parse_icon_spec(r"C:\Windows\System32\cmd.exe"),
+                Some((r"C:\Windows\System32\cmd.exe".to_owned(), 0))
+            );
+
+            let cache = IconCache::default();
+            let cmd_icon = match cache.get_or_load_icon_spec(r"C:\Windows\System32\cmd.exe") {
+                Ok(img) => img,
+                Err(err) => panic!("failed to extract cmd.exe icon: {err}"),
+            };
+            assert!(cmd_icon.width >= 16 && cmd_icon.height >= 16);
+            assert!(
+                cmd_icon
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|px| px[3] != 0),
+                "extracted app icon must contain visible pixels"
+            );
+
+            let ps_icon = match cache.get_or_load_icon_spec(
+                r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe,0",
+            ) {
+                Ok(img) => img,
+                Err(err) => panic!("failed to extract powershell.exe icon: {err}"),
+            };
+            assert!(ps_icon.width >= 16 && ps_icon.height >= 16);
         }
     }
 }

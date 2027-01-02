@@ -11,6 +11,7 @@ use explorer_search::SearchHit;
 use gpui_kit::{Context, Window};
 
 use crate::toolbar::SearchScope;
+use crate::windows_settings_search::search_windows_settings;
 
 use super::ExplorerWindow;
 
@@ -160,6 +161,14 @@ impl ExplorerWindow {
         self.file_list.context_menu = None;
         self.search_active = true;
         self.search_results.begin_generation(generation);
+
+        // Immediately inject matching Windows 11 Settings pages (`ms-settings:*`) so the user can
+        // search Windows Settings alongside local files — even from This PC or virtual locations.
+        for settings_hit in search_windows_settings(&query, self.locale) {
+            self.search_results
+                .push_if_current(generation, settings_hit);
+        }
+        self.search_results.sort_by_score_desc();
 
         if roots.is_empty() {
             self.search_loading = false;

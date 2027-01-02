@@ -30,7 +30,9 @@ use windows::Win32::System::Ole::{
 use windows::Win32::System::SystemServices::{
     MK_CONTROL, MK_LBUTTON, MK_SHIFT, MODIFIERKEYS_FLAGS,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, VK_LBUTTON};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, ReleaseCapture, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RWIN,
+};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     DROPFILES, DragQueryFileW, FD_ATTRIBUTES, FILEDESCRIPTORW, FILEGROUPDESCRIPTORW, HDROP,
@@ -257,6 +259,24 @@ impl OleDragDropBridge {
 }
 
 struct OleInitGuard(bool);
+
+/// Returns `true` while the physical `Alt` (`VK_MENU`) or Windows (`VK_LWIN`/`VK_RWIN`) key is
+/// currently depressed, used to promote an in-progress drag to native Win32 OLE `DoDragDrop`
+/// immediately before `Alt+Tab` / `Win+Tab` / `Win+D` switches focus away from `ExplorerRS`.
+#[must_use]
+pub fn is_alt_or_win_key_down() -> bool {
+    #[expect(
+        unsafe_code,
+        reason = "Querying live Win32 Alt/Win key state via GetAsyncKeyState for Alt+Tab drag promotion"
+    )]
+    // SAFETY: `GetAsyncKeyState` is a pure read-only Win32 key-state query.
+    unsafe {
+        let alt = (GetAsyncKeyState(i32::from(VK_MENU.0)).cast_unsigned() & 0x8000) != 0;
+        let lwin = (GetAsyncKeyState(i32::from(VK_LWIN.0)).cast_unsigned() & 0x8000) != 0;
+        let rwin = (GetAsyncKeyState(i32::from(VK_RWIN.0)).cast_unsigned() & 0x8000) != 0;
+        alt || lwin || rwin
+    }
+}
 
 impl Drop for OleInitGuard {
     fn drop(&mut self) {

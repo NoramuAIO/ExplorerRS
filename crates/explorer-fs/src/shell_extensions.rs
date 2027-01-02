@@ -80,6 +80,9 @@ pub struct DiscoveredShellTool {
     pub shift_only: bool,
     /// Optional semantic icon hint (`"code"`, `"terminal"`, `"archive"`, `"shield"`, `"tool"`).
     pub icon_hint: &'static str,
+    /// Native Windows icon specification (`"C:\...\app.exe"`, `"C:\...\app.exe,0"`, or `.ico`)
+    /// used to render the real application logo inside the context menu.
+    pub icon_spec: Option<String>,
 }
 
 /// Payload backing a Windows `New >` (`ShellNew`) template entry.
@@ -222,6 +225,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::FileOrFolder,
                 shift_only: false,
                 icon_hint: "archive",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -243,6 +247,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::FileOrFolder,
                 shift_only: false,
                 icon_hint: "archive",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -265,6 +270,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::Any,
                 shift_only: false,
                 icon_hint: "terminal",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -287,6 +293,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::Any,
                 shift_only: false,
                 icon_hint: "code",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -308,6 +315,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::FileOnly,
                 shift_only: false,
                 icon_hint: "code",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -331,6 +339,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::Any,
                 shift_only: false,
                 icon_hint: "code",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -357,6 +366,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::Any,
                 shift_only: false,
                 icon_hint: "code",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -381,6 +391,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::FileOrFolder,
                 shift_only: false,
                 icon_hint: "tool",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -403,6 +414,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::FileOrFolder,
                 shift_only: false,
                 icon_hint: "shield",
+                icon_spec: Some(exe.to_string_lossy().into_owned()),
             },
         );
     }
@@ -412,6 +424,14 @@ fn discover_known_installed_tools(
         .as_ref()
         .map(|p| p.join(r"Windows Defender\MpCmdRun.exe"))])
     {
+        let defender_icon = find_first(&[
+            pf.as_ref()
+                .map(|p| p.join(r"Windows Defender\MSASCuiL.exe")),
+            pf.as_ref()
+                .map(|p| p.join(r"Windows Defender\EppManifest.dll")),
+            Some(exe.clone()),
+        ])
+        .map(|p| p.to_string_lossy().into_owned());
         push_tool(
             out,
             seen_ids,
@@ -424,6 +444,7 @@ fn discover_known_installed_tools(
                 scope: ShellToolScope::FileOrFolder,
                 shift_only: false,
                 icon_hint: "shield",
+                icon_spec: defender_icon,
             },
         );
     }
@@ -518,6 +539,10 @@ fn scan_registry_shell_key(
         }
 
         let shift_only = reg_value_exists(verb_key.0, "Extended");
+        let icon_spec = read_reg_string(verb_key.0, "Icon")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| extract_exe_path_from_command(&raw_cmd));
         let id = format!(
             "reg:{}",
             lower_verb
@@ -531,9 +556,13 @@ fn scan_registry_shell_key(
             if let Some(existing) = out
                 .iter_mut()
                 .find(|t| t.label.eq_ignore_ascii_case(&label))
-                && existing.scope != scope
             {
-                existing.scope = ShellToolScope::Any;
+                if existing.scope != scope {
+                    existing.scope = ShellToolScope::Any;
+                }
+                if existing.icon_spec.is_none() {
+                    existing.icon_spec = icon_spec;
+                }
             }
             continue;
         }
@@ -562,8 +591,78 @@ fn scan_registry_shell_key(
             scope,
             shift_only,
             icon_hint,
+            icon_spec,
         });
     }
+}
+
+/// Extracts the leading executable path token from a Windows Registry or custom command string
+/// (for example `"\"C:\\Program Files\\RSCode\\rscode.exe\" \"%V\""` -> `"C:\\Program Files\\RSCode\\rscode.exe"`).
+#[must_use]
+pub fn extract_exe_path_from_command(raw_cmd: &str) -> Option<String> {
+    let trimmed = raw_cmd.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let token = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split_whitespace().next().unwrap_or("")
+    }
+    .trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_owned())
+    }
+}
+
+/// Resolves the native Windows icon path for **Open in Terminal** (`wt.exe` if installed, else
+/// `cmd.exe`), cached for the process lifetime.
+#[must_use]
+pub fn resolve_terminal_icon_spec() -> Option<&'static str> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Some(wt) = find_executable_on_path("wt.exe") {
+                return Some(wt.to_string_lossy().into_owned());
+            }
+            if let Some(cmd) = find_executable_on_path("cmd.exe") {
+                return Some(cmd.to_string_lossy().into_owned());
+            }
+            Some(r"C:\Windows\System32\cmd.exe".to_owned())
+        })
+        .as_deref()
+}
+
+/// Resolves the native Windows icon path for **Open PowerShell here** (`pwsh.exe` if installed,
+/// else `powershell.exe`), cached for the process lifetime.
+#[must_use]
+pub fn resolve_powershell_icon_spec() -> Option<&'static str> {
+    static CACHED: OnceLock<Option<String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            if let Some(pwsh) = find_executable_on_path("pwsh.exe") {
+                return Some(pwsh.to_string_lossy().into_owned());
+            }
+            if let Some(ps) = find_executable_on_path("powershell.exe") {
+                return Some(ps.to_string_lossy().into_owned());
+            }
+            Some(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe".to_owned())
+        })
+        .as_deref()
+}
+
+fn find_executable_on_path(name: &str) -> Option<PathBuf> {
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Discovers all Windows `New >` (`ShellNew`) file templates registered in `HKCR\.<ext>\ShellNew`,

@@ -15,8 +15,8 @@ pub mod workspaces;
 pub use error::CoreError;
 pub use i18n::{Locale, TextKey, detect_system_locale, format_bytes, locale_from_lang_id, tr};
 pub use settings::{
-    AiLanguageMode, AppSettings, ContextMenuConfig, CustomMenuEntry, CustomNewEntry,
-    DEFAULT_JOURNAL_RETENTION, DEFAULT_SEARCH_INDEX_MB, DEFAULT_THUMBNAIL_CACHE_MB,
+    AddressBarCommand, AiLanguageMode, AppSettings, ContextMenuConfig, CustomMenuEntry,
+    CustomNewEntry, DEFAULT_JOURNAL_RETENTION, DEFAULT_SEARCH_INDEX_MB, DEFAULT_THUMBNAIL_CACHE_MB,
     MAX_JOURNAL_RETENTION, MAX_SEARCH_INDEX_MB, MAX_THUMBNAIL_CACHE_MB, MIN_JOURNAL_RETENTION,
     MIN_SEARCH_INDEX_MB, MIN_THUMBNAIL_CACHE_MB, PreviewSize, ThemePreference, ViewMode,
     default_settings_path, load_settings, save_settings_atomic,

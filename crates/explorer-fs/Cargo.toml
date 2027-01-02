@@ -34,6 +34,7 @@ features = [
     # Required by `windows` 0.101 to expose `Win32::UI::Shell::{SHELLEXECUTEINFOW, ShellExecuteExW}` (`hkeyClass: HKEY`).
     "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Controls",
     "Win32_UI_Input_KeyboardAndMouse",

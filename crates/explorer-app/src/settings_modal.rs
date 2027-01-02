@@ -321,7 +321,11 @@ pub struct SettingsModalCallbacks {
     pub on_set_default_sort: UiCallback<(SortColumn, SortDirection)>,
     pub on_set_default_group_by: UiCallback<GroupBy>,
     pub on_set_preview_size: UiCallback<PreviewSize>,
+    pub on_toggle_show_preview_metadata: UiAction,
     pub on_toggle_show_extensions: UiAction,
+    pub on_add_address_command: UiAction,
+    pub on_toggle_address_command: UiCallback<usize>,
+    pub on_remove_address_command: UiCallback<usize>,
     pub on_set_max_pinned_unlimited: UiAction,
     pub on_adjust_max_pinned: UiCallback<isize>,
     pub on_toggle_confirm_move_recycle: UiAction,
@@ -370,6 +374,9 @@ pub fn render_settings_modal(
     custom_args_input: &Entity<InputState>,
     new_label_input: &Entity<InputState>,
     new_ext_input: &Entity<InputState>,
+    addr_trigger_input: &Entity<InputState>,
+    addr_cmd_input: &Entity<InputState>,
+    addr_args_input: &Entity<InputState>,
     theme: FluentTheme,
     locale: Locale,
     cb: SettingsModalCallbacks,
@@ -421,6 +428,9 @@ pub fn render_settings_modal(
     let body_content = match state.active_tab {
         SettingsTab::General => render_general_tab(
             state,
+            addr_trigger_input,
+            addr_cmd_input,
+            addr_args_input,
             theme,
             locale,
             cb.on_set_locale,
@@ -428,7 +438,11 @@ pub fn render_settings_modal(
             cb.on_set_default_sort,
             cb.on_set_default_group_by,
             cb.on_set_preview_size,
+            cb.on_toggle_show_preview_metadata,
             cb.on_toggle_show_extensions,
+            cb.on_add_address_command,
+            cb.on_toggle_address_command,
+            cb.on_remove_address_command,
             cb.on_set_max_pinned_unlimited,
             cb.on_adjust_max_pinned,
             cb.on_toggle_confirm_move_recycle,
@@ -648,6 +662,9 @@ pub fn render_settings_modal(
 )]
 fn render_general_tab(
     state: &SettingsModalState,
+    addr_trigger_input: &Entity<InputState>,
+    addr_cmd_input: &Entity<InputState>,
+    addr_args_input: &Entity<InputState>,
     theme: FluentTheme,
     locale: Locale,
     on_set_locale: UiCallback<Locale>,
@@ -655,7 +672,11 @@ fn render_general_tab(
     on_set_default_sort: UiCallback<(SortColumn, SortDirection)>,
     on_set_default_group_by: UiCallback<GroupBy>,
     on_set_preview_size: UiCallback<PreviewSize>,
+    on_toggle_show_preview_metadata: UiAction,
     on_toggle_show_extensions: UiAction,
+    on_add_address_command: UiAction,
+    on_toggle_address_command: UiCallback<usize>,
+    on_remove_address_command: UiCallback<usize>,
     on_set_max_pinned_unlimited: UiAction,
     on_adjust_max_pinned: UiCallback<isize>,
     on_toggle_confirm_move_recycle: UiAction,
@@ -785,6 +806,115 @@ fn render_general_tab(
     let on_journal = Rc::new(on_adjust_journal_retention);
     let jr_dec = Rc::clone(&on_journal);
     let jr_inc = Rc::clone(&on_journal);
+
+    let on_addr_tog = Rc::new(on_toggle_address_command);
+    let on_addr_rm = Rc::new(on_remove_address_command);
+    let mut addr_cmds_card = section_card(theme)
+        .child(label_muted(
+            tr(locale, TextKey::SettingsAddressBarCommands),
+            theme,
+        ))
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(theme.text_secondary))
+                .child(tr(locale, TextKey::SettingsAddressBarCommandsDesc)),
+        );
+    for (idx, cmd) in state.draft_settings.address_bar_commands.iter().enumerate() {
+        let cb_t = Rc::clone(&on_addr_tog);
+        let cb_r = Rc::clone(&on_addr_rm);
+        addr_cmds_card = addr_cmds_card.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.bg_input())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(if cmd.enabled {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        }))
+                        .child(if cmd.args.is_empty() {
+                            format!("{} -> {}", cmd.trigger, cmd.command)
+                        } else {
+                            format!("{} -> {} {}", cmd.trigger, cmd.command, cmd.args)
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn(
+                                ("set-addr-tog", idx),
+                                if cmd.enabled {
+                                    tr(locale, TextKey::EnabledLabel)
+                                } else {
+                                    tr(locale, TextKey::DisabledLabel)
+                                },
+                                cmd.enabled,
+                                theme,
+                            )
+                            .on_click(move |_, w, cx| cb_t(idx, w, cx)),
+                        )
+                        .child(
+                            pill_btn(
+                                ("set-addr-rm", idx),
+                                tr(locale, TextKey::Delete),
+                                false,
+                                theme,
+                            )
+                            .on_click(move |_, w, cx| cb_r(idx, w, cx)),
+                        ),
+                ),
+        );
+    }
+    addr_cmds_card = addr_cmds_card.child(
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .w(px(110.0))
+                    .child(themed_input(addr_trigger_input, theme, false)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(themed_input(addr_cmd_input, theme, false)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .child(themed_input(addr_args_input, theme, false)),
+            )
+            .child(
+                pill_btn(
+                    "set-addr-add",
+                    tr(locale, TextKey::AddCustomItem),
+                    true,
+                    theme,
+                )
+                .on_click(move |_, w, cx| on_add_address_command(w, cx)),
+            ),
+    );
 
     let default_badge_color = if state.is_default_explorer {
         theme.success
@@ -1129,6 +1259,13 @@ fn render_general_tab(
                         ),
                 )
                 .child(fluent_toggle_row(
+                    "set-toggle-preview-meta",
+                    tr(locale, TextKey::SettingsShowPreviewMetadata),
+                    state.draft_settings.show_preview_metadata,
+                    theme,
+                    move |w, cx| on_toggle_show_preview_metadata(w, cx),
+                ))
+                .child(fluent_toggle_row(
                     "set-toggle-exts",
                     tr(locale, TextKey::SettingsShowFileExtensions),
                     state.draft_settings.show_file_extensions,
@@ -1150,6 +1287,7 @@ fn render_general_tab(
                     move |w, cx| on_toggle_confirm_recycle_delete(w, cx),
                 )),
         )
+        .child(addr_cmds_card)
 }
 
 #[expect(

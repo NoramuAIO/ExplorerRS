@@ -12,6 +12,7 @@ pub mod drag_drop;
 pub mod error;
 pub mod fast_ops;
 pub mod icons;
+pub mod metadata;
 pub mod model;
 pub mod ops;
 pub mod path;
@@ -41,7 +42,8 @@ pub use default_explorer::{
 };
 pub use device_monitor::{DeviceChangeEvent, DeviceMonitor};
 pub use drag_drop::{
-    DropEffect, DropSink, DropTargetRegistration, OleDragDropBridge, is_left_mouse_button_down,
+    DropEffect, DropSink, DropTargetRegistration, OleDragDropBridge, is_alt_or_win_key_down,
+    is_left_mouse_button_down,
 };
 pub use error::FsError;
 pub use fast_ops::{
@@ -53,6 +55,10 @@ pub use fast_ops::{
 pub use icons::{
     DEFAULT_ICON_CACHE_BYTES, DEFAULT_THUMBNAIL_CACHE_BYTES, IconCache, RgbaImage, ThumbnailCache,
     is_per_file_icon_ext, thumbnail_flags_for,
+};
+pub use metadata::{
+    FileMetadataReport, MetadataField, MetadataSection, MetadataSectionKind,
+    detect_format_signature, extract_file_metadata,
 };
 pub use model::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, Location, NetworkLocation,
@@ -88,8 +94,9 @@ pub use remote::{
 pub use shell_extensions::{
     DiscoveredShellTool, NewItemTemplate, NewTemplatePayload, ShellToolScope,
     create_new_custom_file, create_new_from_template, create_windows_shortcut,
-    discover_new_item_templates, discover_shell_tools, is_runnable_as_admin,
-    launch_context_command, launch_with_shell_verb,
+    discover_new_item_templates, discover_shell_tools, extract_exe_path_from_command,
+    is_runnable_as_admin, launch_context_command, launch_with_shell_verb,
+    resolve_powershell_icon_spec, resolve_terminal_icon_spec,
 };
 pub use watcher::{DirWatcher, WatchEvent};
 pub use wsl::{WslDistro, clear_wsl_cache, is_wsl_unc_path, list_wsl_distros};

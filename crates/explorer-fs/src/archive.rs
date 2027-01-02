@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
-use std::io::{self, BufReader};
+use std::io::{self, BufReader, Read as _};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::os::windows::process::CommandExt;
@@ -853,6 +853,97 @@ fn zip_datetime_to_unix_ns(dt: Option<zip::DateTime>) -> i64 {
         + i64::from(dt.minute()) * 60
         + i64::from(dt.second());
     secs.saturating_mul(1_000_000_000)
+}
+
+/// Extracts bounded plain-text preview snippets from ZIP-based Office and `OpenDocument` files
+/// (`.docx`, `.xlsx`, `.pptx`, `.odt`, `.ods`, `.odp`) without invoking Office COM servers.
+#[must_use]
+pub fn extract_office_preview_text(path: &Path, max_chars: usize) -> Option<String> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    let targets: &[&str] = match ext.as_str() {
+        "docx" => &["word/document.xml"],
+        "xlsx" => &["xl/sharedStrings.xml"],
+        "pptx" => &[
+            "ppt/slides/slide1.xml",
+            "ppt/slides/slide2.xml",
+            "ppt/slides/slide3.xml",
+        ],
+        "odt" | "ods" | "odp" => &["content.xml"],
+        _ => return None,
+    };
+
+    let file = File::open(path).ok()?;
+    let mut archive = zip::ZipArchive::new(file).ok()?;
+    let mut out = String::new();
+
+    for entry_name in targets {
+        let Ok(entry) = archive.by_name(entry_name) else {
+            continue;
+        };
+        let mut xml = String::new();
+        let _ = entry.take(262_144).read_to_string(&mut xml);
+        strip_xml_to_text(&xml, &mut out, max_chars);
+        if out.len() >= max_chars {
+            break;
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn strip_xml_to_text(xml: &str, out: &mut String, max_chars: usize) {
+    let mut in_tag = false;
+    let mut tag_buf = String::new();
+    let mut last_was_space = false;
+
+    for ch in xml.chars() {
+        if out.len() >= max_chars {
+            break;
+        }
+        if ch == '<' {
+            in_tag = true;
+            tag_buf.clear();
+            continue;
+        }
+        if ch == '>' {
+            in_tag = false;
+            if tag_buf.starts_with("/w:p")
+                || tag_buf.starts_with("/a:p")
+                || tag_buf.starts_with("/text:p")
+                || tag_buf.starts_with("/si")
+                || tag_buf.starts_with("w:br")
+            {
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                last_was_space = true;
+            }
+            continue;
+        }
+        if in_tag {
+            if tag_buf.len() < 16 {
+                tag_buf.push(ch);
+            }
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !last_was_space && !out.is_empty() {
+                out.push(' ');
+                last_was_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_was_space = false;
+        }
+    }
 }
 
 #[cfg(test)]

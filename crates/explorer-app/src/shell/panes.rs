@@ -10,24 +10,33 @@ use std::time::Duration;
 use compact_str::CompactString;
 use crossbeam_channel::{TryRecvError as CrossbeamTryRecvError, unbounded};
 use explorer_core::{
-    SortColumn, SortDirection, TabId, TabState, ViewMode, sort_entries, sort_entries_by_key,
+    GroupBy, SortColumn, SortDirection, TabId, TabState, ViewMode, sort_and_group_entries_by_key,
 };
 use explorer_fs::{
-    DirChunk, DirWatcher, FileEntry, Location, ReadOptions, ShellEntry, WatchEvent,
-    is_wsl_unc_path, list_archive_dir, stream_directory, stream_shell_namespace,
+    DirChunk, DirWatcher, FileEntry, Location, ReadOptions, RemoteError, ShellEntry, WatchEvent,
+    list_archive_dir, list_remote_dir, local_utc_offset_secs, stream_directory,
+    stream_shell_namespace,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{AppContext, Context, Subscription, Window, point, px};
 
-use crate::access_denied_modal::{AccessDeniedContext, AccessDeniedModalState};
 use crate::file_list::{FileListState, default_zoom_step_for_view};
+use crate::remote_modal::RemoteAuthModalState;
 
 use super::ExplorerWindow;
 
 /// Maximum number of simultaneous folders open in split-pane view (`1..=6`).
 pub const MAX_SPLIT_PANES: usize = 6;
 
+fn current_unix_secs() -> i64 {
+    i64::try_from(explorer_core::current_unix_epoch_s()).unwrap_or(0)
+}
+
 /// Independent split-pane state (panes `2..=6`) alongside the primary active-tab pane.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent async directory loading, access-denied, and watcher rescan flags per split pane"
+)]
 pub(super) struct SplitPane {
     pub(super) id: u64,
     pub(super) tab: TabState,
@@ -36,11 +45,14 @@ pub(super) struct SplitPane {
     pub(super) shell_entry_parsing_by_index: Vec<String>,
     pub(super) loaded_location: Option<Location>,
     pub(super) watcher: Option<DirWatcher>,
+    pub(super) watcher_path: Option<PathBuf>,
+    pub(super) watcher_gen: Arc<AtomicU64>,
     pub(super) scan_gen: Arc<AtomicU64>,
     pub(super) is_loading: bool,
     pub(super) load_error: Option<String>,
     pub(super) load_error_is_access_denied: bool,
     pub(super) pending_refresh: bool,
+    pub(super) rescan_after_load: bool,
     pub(super) file_list: FileListState,
     pub(super) _rename_sub: Subscription,
 }
@@ -173,15 +185,19 @@ impl ExplorerWindow {
             .cloned()
     }
 
-    /// Sorts `pane_idx`'s entries according to `(col, dir)`, keeping per-row Shell parsing names
-    /// in exact 1-to-1 alignment when viewing virtual Shell namespaces such as Recycle Bin.
+    /// Sorts and groups `pane_idx`'s entries according to `(col, dir, group_by)`, keeping per-row
+    /// Shell parsing names in exact 1-to-1 alignment when viewing virtual Shell namespaces.
     pub(super) fn sort_pane_entries(
         &mut self,
         pane_idx: usize,
         col: SortColumn,
         dir: SortDirection,
     ) {
+        let group_by = self.pane_group_by(pane_idx);
         let interner = Arc::clone(&self.interner);
+        let seed = self.sort_seed;
+        let now_unix = current_unix_secs();
+        let tz_offset = local_utc_offset_secs();
         let has_by_idx = if pane_idx == 0 {
             self.shell_entry_parsing_by_index.len() == self.entries.len()
                 && !self.shell_entry_parsing_by_index.is_empty()
@@ -203,7 +219,18 @@ impl ExplorerWindow {
             };
             let mut paired: Vec<(FileEntry, String)> =
                 entries_vec.into_iter().zip(parsing_vec).collect();
-            sort_entries_by_key(&mut paired, |item| &item.0, col, dir, true, &interner);
+            sort_and_group_entries_by_key(
+                &mut paired,
+                |item| &item.0,
+                col,
+                dir,
+                group_by,
+                true,
+                &interner,
+                seed,
+                now_unix,
+                tz_offset,
+            );
             let (sorted_entries, sorted_parsing): (Vec<FileEntry>, Vec<String>) =
                 paired.into_iter().unzip();
             *self.pane_entries_mut(pane_idx) = Arc::new(sorted_entries);
@@ -214,8 +241,82 @@ impl ExplorerWindow {
             }
         } else {
             let entries = Arc::make_mut(self.pane_entries_mut(pane_idx));
-            sort_entries(entries, col, dir, true, &interner);
+            sort_and_group_entries_by_key(
+                entries,
+                |e| e,
+                col,
+                dir,
+                group_by,
+                true,
+                &interner,
+                seed,
+                now_unix,
+                tz_offset,
+            );
         }
+    }
+
+    pub(super) fn pane_group_by(&self, pane_idx: usize) -> GroupBy {
+        if pane_idx == 0 {
+            let state = self.app_state.borrow();
+            state
+                .window(self.window_id)
+                .and_then(|w| w.active_tab())
+                .map_or(state.settings().default_group_by, |t| t.group_by)
+        } else {
+            self.extra_panes
+                .get(pane_idx - 1)
+                .map_or(GroupBy::DateModified, |p| p.tab.group_by)
+        }
+    }
+
+    pub(super) fn pane_watcher_gen(&self, pane_idx: usize) -> Arc<AtomicU64> {
+        if pane_idx == 0 {
+            Arc::clone(&self.watcher_gen)
+        } else {
+            self.extra_panes.get(pane_idx - 1).map_or_else(
+                || Arc::clone(&self.watcher_gen),
+                |p| Arc::clone(&p.watcher_gen),
+            )
+        }
+    }
+
+    /// Applies updated default sort & grouping preferences live to all open panes.
+    pub(super) fn apply_sort_and_group_to_all_panes(
+        &mut self,
+        col: SortColumn,
+        dir: SortDirection,
+        group_by: GroupBy,
+        cx: &mut Context<Self>,
+    ) {
+        if col == SortColumn::Random {
+            self.sort_seed = self.sort_seed.wrapping_add(1).max(1);
+        }
+        {
+            let mut state = self.app_state.borrow_mut();
+            if let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            {
+                tab.sort_column = col;
+                tab.sort_direction = dir;
+                tab.group_by = group_by;
+                tab.clear_selection();
+            }
+        }
+        for p in &mut self.extra_panes {
+            p.tab.sort_column = col;
+            p.tab.sort_direction = dir;
+            p.tab.group_by = group_by;
+            p.tab.clear_selection();
+        }
+        let count = self.pane_count();
+        for pidx in 0..count {
+            self.pane_file_list_mut(pidx).collapsed_groups.clear();
+            self.sort_pane_entries(pidx, col, dir);
+        }
+        self.sync_preview(cx);
+        cx.notify();
     }
 
     /// Removes permanently deleted Recycle Bin entries in place across all open Recycle Bin panes
@@ -503,11 +604,21 @@ impl ExplorerWindow {
         cx: &mut Context<Self>,
     ) {
         let default_view = self.pane_view_mode(self.active_pane);
+        let (def_col, def_dir, def_group) = {
+            let state = self.app_state.borrow();
+            let s = state.settings();
+            (
+                s.default_sort_column,
+                s.default_sort_direction,
+                s.default_group_by,
+            )
+        };
         self.add_split_pane_with_opts(
             dest,
             default_view,
-            SortColumn::Name,
-            SortDirection::Ascending,
+            def_col,
+            def_dir,
+            def_group,
             default_zoom_step_for_view(default_view),
             true,
             window,
@@ -525,6 +636,7 @@ impl ExplorerWindow {
         view_mode: ViewMode,
         sort_column: SortColumn,
         sort_direction: SortDirection,
+        group_by: GroupBy,
         zoom_step: u8,
         focus_new: bool,
         window: &mut Window,
@@ -559,9 +671,14 @@ impl ExplorerWindow {
         );
         let mut file_list = FileListState::new(rename_input, cx.focus_handle());
         file_list.zoom_step = zoom_step;
-        let mut tab = TabState::new(TabId(pane_id), dest, view_mode);
-        tab.sort_column = sort_column;
-        tab.sort_direction = sort_direction;
+        let tab = TabState::new_with_sort_and_group(
+            TabId(pane_id),
+            dest,
+            view_mode,
+            sort_column,
+            sort_direction,
+            group_by,
+        );
         let pane = SplitPane {
             id: pane_id,
             tab,
@@ -570,11 +687,14 @@ impl ExplorerWindow {
             shell_entry_parsing_by_index: Vec::new(),
             loaded_location: None,
             watcher: None,
+            watcher_path: None,
+            watcher_gen: Arc::new(AtomicU64::new(0)),
             scan_gen: Arc::new(AtomicU64::new(0)),
             is_loading: false,
             load_error: None,
             load_error_is_access_denied: false,
             pending_refresh: false,
+            rescan_after_load: false,
             file_list,
             _rename_sub: rename_sub,
         };
@@ -613,6 +733,7 @@ impl ExplorerWindow {
             let next_view = promoted.tab.view_mode;
             let next_sort_col = promoted.tab.sort_column;
             let next_sort_dir = promoted.tab.sort_direction;
+            let next_group_by = promoted.tab.group_by;
             self.file_list.zoom_step = promoted.file_list.zoom_step;
             {
                 let mut state = self.app_state.borrow_mut();
@@ -624,6 +745,7 @@ impl ExplorerWindow {
                     tab.view_mode = next_view;
                     tab.sort_column = next_sort_col;
                     tab.sort_direction = next_sort_dir;
+                    tab.group_by = next_group_by;
                 }
             }
             if self.active_pane > 0 {
@@ -667,7 +789,7 @@ impl ExplorerWindow {
     ) {
         let include_hidden = self.app_state.borrow().settings().show_hidden;
         let pane_id = self.pane_id_at(pane_idx);
-        let (location, generation, sort_col, sort_dir) = if pane_idx == 0 {
+        let (location, generation, sort_col, sort_dir, group_by) = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             let Some(tab) = state
                 .window_mut(self.window_id)
@@ -683,6 +805,7 @@ impl ExplorerWindow {
                 tab.generation(),
                 tab.sort_column,
                 tab.sort_direction,
+                tab.group_by,
             )
         } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
             if !preserve_search {
@@ -693,10 +816,12 @@ impl ExplorerWindow {
                 p.tab.generation(),
                 p.tab.sort_column,
                 p.tab.sort_direction,
+                p.tab.group_by,
             )
         } else {
             return;
         };
+        let sort_seed = self.sort_seed;
 
         let scan_gen = self.pane_scan_gen(pane_idx);
         scan_gen.store(generation, Ordering::Release);
@@ -737,24 +862,55 @@ impl ExplorerWindow {
                 p.shell_parsing_names = Arc::new(HashMap::new());
                 p.shell_entry_parsing_by_index.clear();
             }
-            self.pane_file_list(pane_idx)
-                .scroll_handle
+            let fl = self.pane_file_list_mut(pane_idx);
+            fl.collapsed_groups.clear();
+            fl.grouped_grid_layout.set((0, 0, 0));
+            fl.scroll_handle
                 .0
                 .borrow()
                 .base_handle
                 .set_offset(point(px(0.0), px(0.0)));
         }
 
+        // Preserve the live `DirWatcher` when refreshing the exact same filesystem folder so
+        // rapid external app creations never fall into a watcher tear-down/restart race window.
+        let keep_existing_watcher = match &location {
+            Location::Fs(p) => {
+                if pane_idx == 0 {
+                    self.watcher.is_some() && self.watcher_path.as_ref() == Some(p)
+                } else {
+                    self.extra_panes.get(pane_idx - 1).is_some_and(|pane| {
+                        pane.watcher.is_some() && pane.watcher_path.as_ref() == Some(p)
+                    })
+                }
+            }
+            _ => false,
+        };
+
         let old_watcher = if pane_idx == 0 {
             self.load_error = None;
             self.load_error_is_access_denied = false;
             self.pending_refresh = false;
-            self.watcher.take()
+            self.rescan_after_load = false;
+            if keep_existing_watcher {
+                None
+            } else {
+                self.watcher_path = None;
+                self.watcher_gen.fetch_add(1, Ordering::AcqRel);
+                self.watcher.take()
+            }
         } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
             p.load_error = None;
             p.load_error_is_access_denied = false;
             p.pending_refresh = false;
-            p.watcher.take()
+            p.rescan_after_load = false;
+            if keep_existing_watcher {
+                None
+            } else {
+                p.watcher_path = None;
+                p.watcher_gen.fetch_add(1, Ordering::AcqRel);
+                p.watcher.take()
+            }
         } else {
             None
         };
@@ -782,7 +938,11 @@ impl ExplorerWindow {
                     p.shell_parsing_names = Arc::new(HashMap::new());
                     p.is_loading = false;
                 }
-                Self::spawn_sidebar_refresh(window, cx);
+                let need_refresh =
+                    !matches!(location, Location::Linux) || self.sidebar.wsl_distros.is_empty();
+                if need_refresh {
+                    Self::spawn_sidebar_refresh(window, cx);
+                }
                 cx.notify();
             }
             Location::Fs(path) => {
@@ -794,12 +954,15 @@ impl ExplorerWindow {
                     p.is_loading = true;
                 }
                 let is_unc = path.to_string_lossy().starts_with(r"\\");
-                let is_wsl = is_wsl_unc_path(&path);
                 if !is_unc {
                     self.services.search_coordinator.notify_visited(&path);
                 }
-                if !is_wsl {
-                    Self::arm_pane_watcher_async(pane_id, generation, &path, window, cx);
+                if !keep_existing_watcher {
+                    let w_gen = self
+                        .pane_watcher_gen(pane_idx)
+                        .fetch_add(1, Ordering::AcqRel)
+                        + 1;
+                    Self::arm_pane_watcher_async(pane_id, w_gen, &path, window, cx);
                 }
                 self.spawn_pane_fs_stream(
                     pane_id,
@@ -808,6 +971,8 @@ impl ExplorerWindow {
                     scan_gen,
                     sort_col,
                     sort_dir,
+                    group_by,
+                    sort_seed,
                     include_hidden,
                     is_same_location,
                     window,
@@ -841,7 +1006,18 @@ impl ExplorerWindow {
                         }
                         match result {
                             Ok(mut items) => {
-                                sort_entries(&mut items, sort_col, sort_dir, true, &view.interner);
+                                sort_and_group_entries_by_key(
+                                    &mut items,
+                                    |e| e,
+                                    sort_col,
+                                    sort_dir,
+                                    group_by,
+                                    true,
+                                    &view.interner,
+                                    sort_seed,
+                                    current_unix_secs(),
+                                    local_utc_offset_secs(),
+                                );
                                 *view.pane_entries_mut(pidx) = Arc::new(items);
                             }
                             Err(err) => {
@@ -883,9 +1059,130 @@ impl ExplorerWindow {
                     scan_gen,
                     sort_col,
                     sort_dir,
+                    group_by,
+                    sort_seed,
                     window,
                     cx,
                 );
+                cx.notify();
+            }
+            Location::Remote {
+                scheme,
+                host,
+                port,
+                username,
+                path,
+            } => {
+                if pane_idx == 0 {
+                    self.shell_parsing_names = Arc::new(HashMap::new());
+                    self.is_loading = true;
+                } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+                    p.shell_parsing_names = Arc::new(HashMap::new());
+                    p.is_loading = true;
+                }
+                let interner = Arc::clone(&self.interner);
+                let (res_tx, res_rx) =
+                    crossbeam_channel::bounded::<Result<Vec<FileEntry>, RemoteError>>(1);
+                let host_bg = host.clone();
+                let user_bg = username.clone().unwrap_or_default();
+                let path_bg = path.clone();
+                let _ = std::thread::Builder::new()
+                    .name(format!("explorer-remote-list-{pane_id}-{generation}"))
+                    .spawn(move || {
+                        let res = list_remote_dir(
+                            scheme, &host_bg, port, &user_bg, None, &path_bg, &interner,
+                        );
+                        let _ = res_tx.send(res);
+                    });
+
+                cx.spawn_in(window, async move |this, cx| {
+                    loop {
+                        match res_rx.try_recv() {
+                            Ok(result) => {
+                                let _ = this.update_in(cx, |view, window, cx| {
+                                    let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                                        return;
+                                    };
+                                    if view.pane_scan_gen(pidx).load(Ordering::Acquire)
+                                        != generation
+                                    {
+                                        return;
+                                    }
+                                    match result {
+                                        Ok(mut items) => {
+                                            sort_and_group_entries_by_key(
+                                                &mut items,
+                                                |e| e,
+                                                sort_col,
+                                                sort_dir,
+                                                group_by,
+                                                true,
+                                                &view.interner,
+                                                sort_seed,
+                                                current_unix_secs(),
+                                                local_utc_offset_secs(),
+                                            );
+                                            *view.pane_entries_mut(pidx) = Arc::new(items);
+                                        }
+                                        Err(RemoteError::AuthRequired(msg)) => {
+                                            if pidx == 0 {
+                                                view.load_error = Some(msg.clone());
+                                            } else if let Some(p) =
+                                                view.extra_panes.get_mut(pidx - 1)
+                                            {
+                                                p.load_error = Some(msg.clone());
+                                            }
+                                            view.remote_user_input.update(cx, |inp, cx| {
+                                                inp.set_value(
+                                                    username.as_deref().unwrap_or(""),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                            view.remote_pass_input.update(cx, |inp, cx| {
+                                                inp.set_value("", window, cx);
+                                            });
+                                            view.remote_modal = Some(RemoteAuthModalState {
+                                                pane_idx: pidx,
+                                                scheme,
+                                                host: host.clone(),
+                                                port,
+                                                path: path.clone(),
+                                                error_message: Some(msg),
+                                            });
+                                        }
+                                        Err(RemoteError::Message(msg)) => {
+                                            if pidx == 0 {
+                                                view.load_error = Some(msg);
+                                            } else if let Some(p) =
+                                                view.extra_panes.get_mut(pidx - 1)
+                                            {
+                                                p.load_error = Some(msg);
+                                            }
+                                        }
+                                    }
+                                    if pidx == 0 {
+                                        view.is_loading = false;
+                                    } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                        p.is_loading = false;
+                                    }
+                                    if pidx == view.active_pane {
+                                        view.sync_preview(cx);
+                                    }
+                                    cx.notify();
+                                });
+                                break;
+                            }
+                            Err(CrossbeamTryRecvError::Empty) => {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(24))
+                                    .await;
+                            }
+                            Err(CrossbeamTryRecvError::Disconnected) => break,
+                        }
+                    }
+                })
+                .detach();
                 cx.notify();
             }
         }
@@ -900,9 +1197,17 @@ impl ExplorerWindow {
         scan_gen: Arc<AtomicU64>,
         sort_col: SortColumn,
         sort_dir: SortDirection,
+        group_by: GroupBy,
+        sort_seed: u64,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_network = parsing_name.eq_ignore_ascii_case("shell:NetworkPlacesFolder");
+        let effective_group = if is_network && group_by == GroupBy::DateModified {
+            GroupBy::None
+        } else {
+            group_by
+        };
         let (batch_tx, batch_rx) = unbounded::<Vec<ShellEntry>>();
         let (err_tx, err_rx) = crossbeam_channel::bounded::<(String, bool)>(1);
         let interner = Arc::clone(&self.interner);
@@ -970,13 +1275,17 @@ impl ExplorerWindow {
                         } else {
                             staged_pairs.clone()
                         };
-                        sort_entries_by_key(
+                        sort_and_group_entries_by_key(
                             &mut pairs,
                             |p| &p.0,
                             sort_col,
                             sort_dir,
+                            effective_group,
                             true,
                             &interner,
+                            sort_seed,
+                            current_unix_secs(),
+                            local_utc_offset_secs(),
                         );
                         let (files, by_idx): (Vec<FileEntry>, Vec<String>) =
                             pairs.into_iter().unzip();
@@ -1039,15 +1348,24 @@ impl ExplorerWindow {
 
     /// Arms a Win32 [`DirWatcher`] completely off the UI thread so slow UNC/network paths never
     /// stall GPUI rendering while opening the directory handle.
+    ///
+    /// Validated against `watcher_gen` (NOT `scan_gen`) so the watcher stays continuously alive
+    /// across directory refreshes and `F5` reloads of the same folder without missing rapid external
+    /// file/folder creations.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Starts Win32 DirWatcher off-thread, validates watcher_gen, drains burst events, and schedules deferred rescans"
+    )]
     fn arm_pane_watcher_async(
         pane_id: u64,
-        generation: u64,
+        watcher_gen: u64,
         path: &std::path::Path,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let (watch_tx, watch_rx) = crossbeam_channel::bounded::<WatchEvent>(16);
         let path_owned = path.to_path_buf();
+        let path_for_store = path_owned.clone();
         let bg_start = cx.background_executor().spawn(async move {
             DirWatcher::start(path_owned, Duration::from_millis(120), watch_tx)
         });
@@ -1069,15 +1387,17 @@ impl ExplorerWindow {
                             .detach();
                         return false;
                     };
-                    if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
+                    if view.pane_watcher_gen(pidx).load(Ordering::Acquire) != watcher_gen {
                         cx.background_executor()
                             .spawn(async move { drop(watcher) })
                             .detach();
                         return false;
                     }
                     let replaced = if pidx == 0 {
+                        view.watcher_path = Some(path_for_store);
                         view.watcher.replace(watcher)
                     } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                        p.watcher_path = Some(path_for_store);
                         p.watcher.replace(watcher)
                     } else {
                         cx.background_executor()
@@ -1099,38 +1419,56 @@ impl ExplorerWindow {
             }
 
             loop {
-                match watch_rx.try_recv() {
-                    Ok(_event) => {
-                        let alive = this
-                            .update_in(cx, |view, window, cx| {
-                                let Some(pidx) = view.pane_index_by_id(pane_id) else {
-                                    return;
-                                };
-                                if view.pane_scan_gen(pidx).load(Ordering::Acquire) != generation {
-                                    return;
-                                }
-                                if view.pane_file_list(pidx).renaming_index.is_some() {
-                                    if pidx == 0 {
-                                        view.pending_refresh = true;
-                                    } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
-                                        p.pending_refresh = true;
-                                    }
-                                    return;
-                                }
-                                view.refresh_pane_background(pidx, window, cx);
-                            })
-                            .is_ok();
-                        if !alive {
+                let mut got_event = false;
+                let mut disconnected = false;
+                loop {
+                    match watch_rx.try_recv() {
+                        Ok(_ev) => got_event = true,
+                        Err(CrossbeamTryRecvError::Empty) => break,
+                        Err(CrossbeamTryRecvError::Disconnected) => {
+                            disconnected = true;
                             break;
                         }
                     }
-                    Err(CrossbeamTryRecvError::Empty) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
-                    }
-                    Err(CrossbeamTryRecvError::Disconnected) => break,
                 }
+                if got_event {
+                    let alive = this
+                        .update_in(cx, |view, window, cx| {
+                            let Some(pidx) = view.pane_index_by_id(pane_id) else {
+                                return;
+                            };
+                            if view.pane_watcher_gen(pidx).load(Ordering::Acquire) != watcher_gen {
+                                return;
+                            }
+                            if view.pane_file_list(pidx).renaming_index.is_some() {
+                                if pidx == 0 {
+                                    view.pending_refresh = true;
+                                } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                    p.pending_refresh = true;
+                                }
+                                return;
+                            }
+                            if view.pane_is_loading(pidx) {
+                                if pidx == 0 {
+                                    view.rescan_after_load = true;
+                                } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
+                                    p.rescan_after_load = true;
+                                }
+                                return;
+                            }
+                            view.refresh_pane_background(pidx, window, cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+                if disconnected {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
+                    .await;
             }
         })
         .detach();
@@ -1149,6 +1487,8 @@ impl ExplorerWindow {
         scan_gen: Arc<AtomicU64>,
         sort_col: SortColumn,
         sort_dir: SortDirection,
+        group_by: GroupBy,
+        sort_seed: u64,
         include_hidden: bool,
         preserve_existing: bool,
         window: &mut Window,
@@ -1162,7 +1502,6 @@ impl ExplorerWindow {
             ..ReadOptions::default()
         };
 
-        let path_for_err = path.clone();
         let interner_bg = Arc::clone(&interner);
         if path.to_string_lossy().starts_with(r"\\") {
             // Run UNC / WSL (`\\wsl.localhost\...`) enumeration on a dedicated OS thread so
@@ -1230,11 +1569,35 @@ impl ExplorerWindow {
                     }
                     let final_entries = if saw_final || disconnected {
                         let mut final_vec = std::mem::take(&mut staged);
-                        sort_entries(&mut final_vec, sort_col, sort_dir, true, &interner);
+                        sort_and_group_entries_by_key(
+                            &mut final_vec,
+                            |e| e,
+                            sort_col,
+                            sort_dir,
+                            group_by,
+                            true,
+                            &interner,
+                            sort_seed,
+                            current_unix_secs(),
+                            local_utc_offset_secs(),
+                        );
                         Some(Arc::new(final_vec))
                     } else if !preserve_existing && !published_initial && !staged.is_empty() {
                         published_initial = true;
-                        Some(Arc::new(staged.clone()))
+                        let mut initial_sorted = staged.clone();
+                        sort_and_group_entries_by_key(
+                            &mut initial_sorted,
+                            |e| e,
+                            sort_col,
+                            sort_dir,
+                            group_by,
+                            true,
+                            &interner,
+                            sort_seed,
+                            current_unix_secs(),
+                            local_utc_offset_secs(),
+                        );
+                        Some(Arc::new(initial_sorted))
                     } else {
                         None
                     };
@@ -1245,7 +1608,7 @@ impl ExplorerWindow {
                     };
 
                     let ok = this
-                        .update(cx, |view, cx| {
+                        .update_in(cx, |view, window, cx| {
                             let Some(pidx) = view.pane_index_by_id(pane_id) else {
                                 return;
                             };
@@ -1256,31 +1619,28 @@ impl ExplorerWindow {
                                 *view.pane_entries_mut(pidx) = entries;
                             }
                             if saw_final || disconnected {
-                                let mut show_access_denied_dialog = false;
-                                if pidx == 0 {
+                                let should_rescan = if pidx == 0 {
                                     if let Some((err, denied)) = stream_err {
                                         view.load_error = Some(err);
                                         view.load_error_is_access_denied = denied;
-                                        show_access_denied_dialog = denied;
                                     }
                                     view.is_loading = false;
+                                    std::mem::take(&mut view.rescan_after_load)
                                 } else if let Some(p) = view.extra_panes.get_mut(pidx - 1) {
                                     if let Some((err, denied)) = stream_err {
                                         p.load_error = Some(err);
                                         p.load_error_is_access_denied = denied;
-                                        show_access_denied_dialog = denied;
                                     }
                                     p.is_loading = false;
-                                }
-                                if show_access_denied_dialog && pidx == view.active_pane {
-                                    view.access_denied_modal = Some(AccessDeniedModalState {
-                                        context: AccessDeniedContext::BrowseFolder(
-                                            path_for_err.clone(),
-                                        ),
-                                    });
-                                }
+                                    std::mem::take(&mut p.rescan_after_load)
+                                } else {
+                                    false
+                                };
                                 if pidx == view.active_pane {
                                     view.sync_preview(cx);
+                                }
+                                if should_rescan {
+                                    view.refresh_pane_background(pidx, window, cx);
                                 }
                             }
                             cx.notify();

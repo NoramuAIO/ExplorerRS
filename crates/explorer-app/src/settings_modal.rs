@@ -11,16 +11,17 @@ use compact_str::CompactString;
 use directories::ProjectDirs;
 use explorer_ai::{ProviderConfig, ProviderKind};
 use explorer_core::{
-    AppSettings, Locale, MAX_JOURNAL_RETENTION, MAX_SEARCH_INDEX_MB, MAX_THUMBNAIL_CACHE_MB,
-    MIN_JOURNAL_RETENTION, MIN_SEARCH_INDEX_MB, MIN_THUMBNAIL_CACHE_MB, ShortcutAction, TextKey,
-    ThemePreference, effective_shortcut_binding, format_shortcut_display,
-    normalize_shortcut_binding, tr,
+    AppSettings, GroupBy, Locale, MAX_JOURNAL_RETENTION, MAX_SEARCH_INDEX_MB,
+    MAX_THUMBNAIL_CACHE_MB, MIN_JOURNAL_RETENTION, MIN_SEARCH_INDEX_MB, MIN_THUMBNAIL_CACHE_MB,
+    PreviewSize, ShortcutAction, SortColumn, SortDirection, TextKey, ThemePreference,
+    effective_shortcut_binding, format_shortcut_display, normalize_shortcut_binding, tr,
 };
 use explorer_fs::{
-    CredentialStore, WindowsCredentialStore, is_default_file_explorer, replace_file_atomic,
+    CredentialStore, WindowsCredentialStore, discover_new_item_templates, discover_shell_tools,
+    is_default_file_explorer, replace_file_atomic,
 };
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Entity, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -30,15 +31,19 @@ use gpui_kit::{
 use serde::{Deserialize, Serialize};
 
 use crate::ai_drawer::{UiAction, UiCallback};
+use crate::context_menu::BUILTIN_MENU_ITEMS;
 use crate::icons::{AppIcon, render_icon, render_tinted_badge};
 use crate::theme::FluentTheme;
+use crate::ui_shared::{fluent_pill_btn, fluent_toggle_row, section_card, themed_input};
 
 /// Active section tab inside the Settings modal.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
 pub enum SettingsTab {
-    /// Language, theme, default Windows File Explorer registration, and RAM cache caps.
+    /// Language, theme, preview size, file extensions, pins, delete confirms, Default Explorer, and RAM caps.
     #[default]
     General,
+    /// Right-click, Shift + Right-Click, custom commands, and `New >` menu customization.
+    ContextMenu,
     /// Customizable application keyboard shortcuts.
     Shortcuts,
     /// AI Organizer provider profiles and Credential Manager API keys.
@@ -198,6 +203,10 @@ pub fn key_event_to_shortcut(event: &KeyDownEvent) -> Option<String> {
 }
 
 /// State backing the Settings modal dialog.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent Settings modal UI flags (open, saved key, default explorer, draft shift toggle)"
+)]
 #[derive(Debug, Clone, Default)]
 pub struct SettingsModalState {
     /// Whether the modal overlay is currently visible.
@@ -214,6 +223,8 @@ pub struct SettingsModalState {
     pub is_default_explorer: bool,
     /// Shortcut action currently capturing a live keystroke, if any.
     pub recording_shortcut: Option<ShortcutAction>,
+    /// Draft "Shift-only" toggle for the new custom context menu item form.
+    pub draft_custom_shift_only: bool,
     /// Transient error/status feedback shown inside the modal.
     pub status_message: Option<String>,
 }
@@ -307,12 +318,29 @@ pub struct SettingsModalCallbacks {
     pub on_set_tab: UiCallback<SettingsTab>,
     pub on_set_locale: UiCallback<Locale>,
     pub on_set_theme: UiCallback<ThemePreference>,
+    pub on_set_default_sort: UiCallback<(SortColumn, SortDirection)>,
+    pub on_set_default_group_by: UiCallback<GroupBy>,
+    pub on_set_preview_size: UiCallback<PreviewSize>,
+    pub on_toggle_show_extensions: UiAction,
+    pub on_set_max_pinned_unlimited: UiAction,
+    pub on_adjust_max_pinned: UiCallback<isize>,
+    pub on_toggle_confirm_move_recycle: UiAction,
+    pub on_toggle_confirm_recycle_delete: UiAction,
     pub on_adjust_thumb_mb: UiCallback<i16>,
     pub on_adjust_search_mb: UiCallback<i16>,
     pub on_adjust_journal_retention: UiCallback<isize>,
     pub on_set_default_explorer: UiAction,
     pub on_restore_windows_explorer: UiAction,
     pub on_open_windows_default_apps: UiAction,
+    pub on_toggle_menu_item: UiCallback<(String, bool)>,
+    pub on_toggle_menu_item_shift: UiCallback<(String, bool)>,
+    pub on_toggle_draft_custom_shift: UiAction,
+    pub on_add_custom_menu_item: UiAction,
+    pub on_toggle_custom_menu_item: UiCallback<usize>,
+    pub on_remove_custom_menu_item: UiCallback<usize>,
+    pub on_toggle_new_template: UiCallback<String>,
+    pub on_add_custom_new_item: UiAction,
+    pub on_remove_custom_new_item: UiCallback<usize>,
     pub on_begin_record_shortcut: UiCallback<ShortcutAction>,
     pub on_capture_shortcut_key: ShortcutKeyCallback,
     pub on_reset_shortcut: UiCallback<ShortcutAction>,
@@ -329,7 +357,7 @@ pub struct SettingsModalCallbacks {
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "Three-tab Fluent 2 Settings modal composes General, Shortcuts, and AI Providers sections"
+    reason = "Four-tab Fluent 2 Settings modal composes General, Context & New, Shortcuts, and AI Providers sections"
 )]
 pub fn render_settings_modal(
     state: &SettingsModalState,
@@ -337,6 +365,11 @@ pub fn render_settings_modal(
     base_url_input: &Entity<InputState>,
     model_input: &Entity<InputState>,
     api_key_input: &Entity<InputState>,
+    custom_label_input: &Entity<InputState>,
+    custom_cmd_input: &Entity<InputState>,
+    custom_args_input: &Entity<InputState>,
+    new_label_input: &Entity<InputState>,
+    new_ext_input: &Entity<InputState>,
     theme: FluentTheme,
     locale: Locale,
     cb: SettingsModalCallbacks,
@@ -392,12 +425,39 @@ pub fn render_settings_modal(
             locale,
             cb.on_set_locale,
             cb.on_set_theme,
+            cb.on_set_default_sort,
+            cb.on_set_default_group_by,
+            cb.on_set_preview_size,
+            cb.on_toggle_show_extensions,
+            cb.on_set_max_pinned_unlimited,
+            cb.on_adjust_max_pinned,
+            cb.on_toggle_confirm_move_recycle,
+            cb.on_toggle_confirm_recycle_delete,
             cb.on_adjust_thumb_mb,
             cb.on_adjust_search_mb,
             cb.on_adjust_journal_retention,
             cb.on_set_default_explorer,
             cb.on_restore_windows_explorer,
             cb.on_open_windows_default_apps,
+        ),
+        SettingsTab::ContextMenu => render_context_menu_tab(
+            state,
+            custom_label_input,
+            custom_cmd_input,
+            custom_args_input,
+            new_label_input,
+            new_ext_input,
+            theme,
+            locale,
+            cb.on_toggle_menu_item,
+            cb.on_toggle_menu_item_shift,
+            cb.on_toggle_draft_custom_shift,
+            cb.on_add_custom_menu_item,
+            cb.on_toggle_custom_menu_item,
+            cb.on_remove_custom_menu_item,
+            cb.on_toggle_new_template,
+            cb.on_add_custom_new_item,
+            cb.on_remove_custom_new_item,
         ),
         SettingsTab::Shortcuts => render_shortcuts_tab(
             state,
@@ -503,6 +563,11 @@ pub fn render_settings_modal(
                     TextKey::SettingsTabGeneral,
                 ))
                 .child(tab_btn(
+                    "set-tab-context",
+                    SettingsTab::ContextMenu,
+                    TextKey::SettingsTabContextMenu,
+                ))
+                .child(tab_btn(
                     "set-tab-shortcuts",
                     SettingsTab::Shortcuts,
                     TextKey::SettingsTabShortcuts,
@@ -579,7 +644,7 @@ pub fn render_settings_modal(
 #[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "General settings tab renders Language, Theme, Default File Explorer, and RAM caps"
+    reason = "General settings tab renders Language, Theme, Preview Size, Extensions, Max Pins, Delete Confirms, Default Explorer, and RAM caps"
 )]
 fn render_general_tab(
     state: &SettingsModalState,
@@ -587,6 +652,14 @@ fn render_general_tab(
     locale: Locale,
     on_set_locale: UiCallback<Locale>,
     on_set_theme: UiCallback<ThemePreference>,
+    on_set_default_sort: UiCallback<(SortColumn, SortDirection)>,
+    on_set_default_group_by: UiCallback<GroupBy>,
+    on_set_preview_size: UiCallback<PreviewSize>,
+    on_toggle_show_extensions: UiAction,
+    on_set_max_pinned_unlimited: UiAction,
+    on_adjust_max_pinned: UiCallback<isize>,
+    on_toggle_confirm_move_recycle: UiAction,
+    on_toggle_confirm_recycle_delete: UiAction,
     on_adjust_thumb_mb: UiCallback<i16>,
     on_adjust_search_mb: UiCallback<i16>,
     on_adjust_journal_retention: UiCallback<isize>,
@@ -603,6 +676,103 @@ fn render_general_tab(
     let t_sys = Rc::clone(&on_theme);
     let t_light = Rc::clone(&on_theme);
     let t_dark = Rc::clone(&on_theme);
+
+    let on_sort = Rc::new(on_set_default_sort);
+    let on_group = Rc::new(on_set_default_group_by);
+    let cur_sort_col = state.draft_settings.default_sort_column;
+    let cur_sort_dir = state.draft_settings.default_sort_direction;
+    let cur_group_by = state.draft_settings.default_group_by;
+
+    let sort_presets: [(&'static str, TextKey, SortColumn, SortDirection); 7] = [
+        (
+            "set-sort-newest",
+            TextKey::SortNewestFirst,
+            SortColumn::Modified,
+            SortDirection::Descending,
+        ),
+        (
+            "set-sort-oldest",
+            TextKey::SortOldestFirst,
+            SortColumn::Modified,
+            SortDirection::Ascending,
+        ),
+        (
+            "set-sort-name-asc",
+            TextKey::SortNameAsc,
+            SortColumn::Name,
+            SortDirection::Ascending,
+        ),
+        (
+            "set-sort-name-desc",
+            TextKey::SortNameDesc,
+            SortColumn::Name,
+            SortDirection::Descending,
+        ),
+        (
+            "set-sort-largest",
+            TextKey::SortLargestFirst,
+            SortColumn::Size,
+            SortDirection::Descending,
+        ),
+        (
+            "set-sort-kind",
+            TextKey::ColumnKind,
+            SortColumn::Kind,
+            SortDirection::Ascending,
+        ),
+        (
+            "set-sort-random",
+            TextKey::SortRandom,
+            SortColumn::Random,
+            SortDirection::Ascending,
+        ),
+    ];
+    let mut sort_pills = div().flex().flex_row().flex_wrap().gap(px(5.0));
+    for (id, key, col, dir) in sort_presets {
+        let active = if col == SortColumn::Random {
+            cur_sort_col == SortColumn::Random
+        } else {
+            cur_sort_col == col && cur_sort_dir == dir
+        };
+        let cb_s = Rc::clone(&on_sort);
+        sort_pills = sort_pills.child(
+            pill_btn(id, tr(locale, key), active, theme)
+                .on_click(move |_, w, cx| cb_s((col, dir), w, cx)),
+        );
+    }
+
+    let group_presets: [(&'static str, TextKey, GroupBy); 5] = [
+        (
+            "set-grp-date",
+            TextKey::GroupByDateModified,
+            GroupBy::DateModified,
+        ),
+        ("set-grp-none", TextKey::GroupByNone, GroupBy::None),
+        ("set-grp-name", TextKey::ColumnName, GroupBy::Name),
+        ("set-grp-kind", TextKey::ColumnKind, GroupBy::Kind),
+        ("set-grp-size", TextKey::ColumnSize, GroupBy::Size),
+    ];
+    let mut group_pills = div().flex().flex_row().flex_wrap().gap(px(5.0));
+    for (id, key, grp) in group_presets {
+        let cb_g = Rc::clone(&on_group);
+        group_pills = group_pills.child(
+            pill_btn(id, tr(locale, key), cur_group_by == grp, theme)
+                .on_click(move |_, w, cx| cb_g(grp, w, cx)),
+        );
+    }
+
+    let on_prev = Rc::new(on_set_preview_size);
+    let p_sm = Rc::clone(&on_prev);
+    let p_md = Rc::clone(&on_prev);
+    let p_lg = Rc::clone(&on_prev);
+
+    let on_max_pin = Rc::new(on_adjust_max_pinned);
+    let mp_dec = Rc::clone(&on_max_pin);
+    let mp_inc = Rc::clone(&on_max_pin);
+    let max_pin_label = state.draft_settings.max_pinned_folders.map_or_else(
+        || tr(locale, TextKey::Unlimited).to_owned(),
+        |n| n.to_string(),
+    );
 
     let on_thumb = Rc::new(on_adjust_thumb_mb);
     let th_dec = Rc::clone(&on_thumb);
@@ -721,6 +891,17 @@ fn render_general_tab(
                                 ),
                         ),
                 ),
+        )
+        // Default File Sort & Windows-Style Grouping
+        .child(
+            section_card(theme)
+                .child(label_muted(tr(locale, TextKey::SettingsDefaultSort), theme))
+                .child(sort_pills)
+                .child(label_muted(
+                    tr(locale, TextKey::SettingsDefaultGroupBy),
+                    theme,
+                ))
+                .child(group_pills),
         )
         // Default Windows File Explorer Registration
         .child(
@@ -849,6 +1030,475 @@ fn render_general_tab(
                     move |_, w, cx| jr_inc(5, w, cx),
                 )),
         )
+        // Preview Size, File Extensions, Max Pinned Folders (no upper cap), and Delete Confirmations
+        .child(
+            section_card(theme)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.text_primary))
+                                .child(tr(locale, TextKey::SettingsPreviewSize)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .gap(px(5.0))
+                                .child(
+                                    pill_btn(
+                                        "set-prev-sm",
+                                        tr(locale, TextKey::PreviewSizeSmall),
+                                        state.draft_settings.preview_size == PreviewSize::Small,
+                                        theme,
+                                    )
+                                    .on_click(move |_, w, cx| p_sm(PreviewSize::Small, w, cx)),
+                                )
+                                .child(
+                                    pill_btn(
+                                        "set-prev-md",
+                                        tr(locale, TextKey::PreviewSizeMedium),
+                                        state.draft_settings.preview_size == PreviewSize::Medium,
+                                        theme,
+                                    )
+                                    .on_click(move |_, w, cx| p_md(PreviewSize::Medium, w, cx)),
+                                )
+                                .child(
+                                    pill_btn(
+                                        "set-prev-lg",
+                                        tr(locale, TextKey::PreviewSizeLarge),
+                                        state.draft_settings.preview_size == PreviewSize::Large,
+                                        theme,
+                                    )
+                                    .on_click(move |_, w, cx| p_lg(PreviewSize::Large, w, cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(theme.text_primary))
+                                .child(tr(locale, TextKey::SettingsMaxPinnedFolders)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    pill_btn(
+                                        "set-maxpin-unlim",
+                                        tr(locale, TextKey::Unlimited),
+                                        state.draft_settings.max_pinned_folders.is_none(),
+                                        theme,
+                                    )
+                                    .on_click(move |_, w, cx| on_set_max_pinned_unlimited(w, cx)),
+                                )
+                                .child(
+                                    pill_btn("set-maxpin-dec", "-", false, theme)
+                                        .on_click(move |_, w, cx| mp_dec(-1, w, cx)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w(px(54.0))
+                                        .text_center()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text_secondary))
+                                        .child(max_pin_label),
+                                )
+                                .child(
+                                    pill_btn("set-maxpin-inc", "+", false, theme)
+                                        .on_click(move |_, w, cx| mp_inc(1, w, cx)),
+                                ),
+                        ),
+                )
+                .child(fluent_toggle_row(
+                    "set-toggle-exts",
+                    tr(locale, TextKey::SettingsShowFileExtensions),
+                    state.draft_settings.show_file_extensions,
+                    theme,
+                    move |w, cx| on_toggle_show_extensions(w, cx),
+                ))
+                .child(fluent_toggle_row(
+                    "set-toggle-confirm-move-rb",
+                    tr(locale, TextKey::SettingsConfirmMoveToRecycle),
+                    state.draft_settings.confirm_move_to_recycle_bin,
+                    theme,
+                    move |w, cx| on_toggle_confirm_move_recycle(w, cx),
+                ))
+                .child(fluent_toggle_row(
+                    "set-toggle-confirm-rb-del",
+                    tr(locale, TextKey::SettingsConfirmRecycleDelete),
+                    state.draft_settings.confirm_recycle_bin_delete,
+                    theme,
+                    move |w, cx| on_toggle_confirm_recycle_delete(w, cx),
+                )),
+        )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "Context & New tab lets users toggle built-in/discovered items, switch Normal vs Shift visibility, and add/remove custom commands and New > templates"
+)]
+fn render_context_menu_tab(
+    state: &SettingsModalState,
+    custom_label_input: &Entity<InputState>,
+    custom_cmd_input: &Entity<InputState>,
+    custom_args_input: &Entity<InputState>,
+    new_label_input: &Entity<InputState>,
+    new_ext_input: &Entity<InputState>,
+    theme: FluentTheme,
+    locale: Locale,
+    on_toggle_item: UiCallback<(String, bool)>,
+    on_toggle_shift: UiCallback<(String, bool)>,
+    on_toggle_draft_shift: UiAction,
+    on_add_custom: UiAction,
+    on_toggle_custom: UiCallback<usize>,
+    on_remove_custom: UiCallback<usize>,
+    on_toggle_new_tpl: UiCallback<String>,
+    on_add_custom_new: UiAction,
+    on_remove_custom_new: UiCallback<usize>,
+) -> gpui_kit::Div {
+    let cfg = &state.draft_settings.context_menu;
+    let on_tog = Rc::new(on_toggle_item);
+    let on_sh = Rc::new(on_toggle_shift);
+    let on_cust_tog = Rc::new(on_toggle_custom);
+    let on_cust_rm = Rc::new(on_remove_custom);
+    let on_new_tog = Rc::new(on_toggle_new_tpl);
+    let on_new_rm = Rc::new(on_remove_custom_new);
+
+    // 1. Built-in & Discovered Shell Items (Toggle ON/OFF + Toggle Normal vs Shift)
+    let mut items_card = section_card(theme).child(label_muted(
+        tr(locale, TextKey::ContextMenuNormalItems),
+        theme,
+    ));
+
+    let mut all_menu_rows: Vec<(String, String, bool)> = BUILTIN_MENU_ITEMS
+        .iter()
+        .map(|&(id, key, def_shift)| (id.to_owned(), tr(locale, key).to_owned(), def_shift))
+        .collect();
+    for tool in discover_shell_tools() {
+        all_menu_rows.push((tool.id.clone(), tool.label.clone(), tool.shift_only));
+    }
+
+    for (idx, (id, label, default_shift)) in all_menu_rows.into_iter().enumerate() {
+        let enabled = cfg.is_item_enabled(&id, default_shift);
+        let is_shift = cfg.is_item_shift_only(&id, default_shift);
+        let id_en = id.clone();
+        let id_sh = id;
+        let cb_en = Rc::clone(&on_tog);
+        let cb_sh = Rc::clone(&on_sh);
+        items_card = items_card.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.bg_input())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(if enabled {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        }))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(5.0))
+                        .child(
+                            pill_btn(
+                                ("set-ctx-shift", idx),
+                                if is_shift {
+                                    tr(locale, TextKey::ShiftOnlyLabel)
+                                } else {
+                                    "Normal"
+                                },
+                                is_shift,
+                                theme,
+                            )
+                            .on_click(move |_, w, cx| {
+                                cb_sh((id_sh.clone(), default_shift), w, cx);
+                            }),
+                        )
+                        .child(
+                            pill_btn(
+                                ("set-ctx-en", idx),
+                                if enabled {
+                                    tr(locale, TextKey::EnabledLabel)
+                                } else {
+                                    tr(locale, TextKey::DisabledLabel)
+                                },
+                                enabled,
+                                theme,
+                            )
+                            .on_click(move |_, w, cx| {
+                                cb_en((id_en.clone(), default_shift), w, cx);
+                            }),
+                        ),
+                ),
+        );
+    }
+
+    // 2. Custom Right-Click / Shift+Right-Click Commands (Add / Remove)
+    let mut custom_card = section_card(theme)
+        .child(label_muted(
+            tr(locale, TextKey::ContextMenuCustomItems),
+            theme,
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(themed_input(custom_label_input, theme, true)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .child(themed_input(custom_cmd_input, theme, true)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(themed_input(custom_args_input, theme, true)),
+                )
+                .child(
+                    pill_btn(
+                        "set-custom-shift-draft",
+                        tr(locale, TextKey::ShiftOnlyLabel),
+                        state.draft_custom_shift_only,
+                        theme,
+                    )
+                    .on_click(move |_, w, cx| on_toggle_draft_shift(w, cx)),
+                )
+                .child(
+                    pill_btn(
+                        "set-custom-add",
+                        tr(locale, TextKey::AddCustomItem),
+                        true,
+                        theme,
+                    )
+                    .on_click(move |_, w, cx| on_add_custom(w, cx)),
+                ),
+        );
+
+    for (idx, item) in cfg.custom_entries.iter().enumerate() {
+        let cb_t = Rc::clone(&on_cust_tog);
+        let cb_r = Rc::clone(&on_cust_rm);
+        custom_card = custom_card.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.bg_input())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(theme.text_primary))
+                        .child(format!(
+                            "{}{}  —  {} {}",
+                            item.label,
+                            if item.shift_only { " [Shift]" } else { "" },
+                            item.command,
+                            item.args
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(4.0))
+                        .child(
+                            pill_btn(
+                                ("set-cust-tog", idx),
+                                if item.enabled {
+                                    tr(locale, TextKey::EnabledLabel)
+                                } else {
+                                    tr(locale, TextKey::DisabledLabel)
+                                },
+                                item.enabled,
+                                theme,
+                            )
+                            .on_click(move |_, w, cx| cb_t(idx, w, cx)),
+                        )
+                        .child(
+                            pill_btn(("set-cust-rm", idx), "×", false, theme)
+                                .on_click(move |_, w, cx| cb_r(idx, w, cx)),
+                        ),
+                ),
+        );
+    }
+
+    // 3. `New >` Submenu Templates (Windows defaults + User Custom Extensions)
+    let mut new_card = section_card(theme)
+        .child(label_muted(tr(locale, TextKey::NewMenuItems), theme))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .child(themed_input(new_label_input, theme, true)),
+                )
+                .child(
+                    div()
+                        .w(px(100.0))
+                        .child(themed_input(new_ext_input, theme, true)),
+                )
+                .child(
+                    pill_btn(
+                        "set-new-add",
+                        tr(locale, TextKey::AddCustomItem),
+                        true,
+                        theme,
+                    )
+                    .on_click(move |_, w, cx| on_add_custom_new(w, cx)),
+                ),
+        );
+
+    for (idx, tpl) in discover_new_item_templates().iter().enumerate() {
+        let enabled = cfg.is_new_template_enabled(&tpl.id);
+        let tpl_id = tpl.id.clone();
+        let cb_n = Rc::clone(&on_new_tog);
+        let label = if tpl.extension.is_empty() {
+            tpl.label.clone()
+        } else {
+            format!("{} ({})", tpl.label, tpl.extension)
+        };
+        new_card = new_card.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.bg_input())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(if enabled {
+                            theme.text_primary
+                        } else {
+                            theme.text_muted
+                        }))
+                        .child(label),
+                )
+                .child(
+                    pill_btn(
+                        ("set-new-tpl", idx),
+                        if enabled {
+                            tr(locale, TextKey::EnabledLabel)
+                        } else {
+                            tr(locale, TextKey::DisabledLabel)
+                        },
+                        enabled,
+                        theme,
+                    )
+                    .on_click(move |_, w, cx| cb_n(tpl_id.clone(), w, cx)),
+                ),
+        );
+    }
+
+    for (idx, custom_new) in cfg.custom_new_entries.iter().enumerate() {
+        let cb_r = Rc::clone(&on_new_rm);
+        new_card = new_card.child(
+            div()
+                .w_full()
+                .px(px(8.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .bg(theme.bg_input())
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(theme.text_primary))
+                        .child(format!("{} ({})", custom_new.label, custom_new.extension)),
+                )
+                .child(
+                    pill_btn(("set-new-custom-rm", idx), "×", false, theme)
+                        .on_click(move |_, w, cx| cb_r(idx, w, cx)),
+                ),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(12.0))
+        .child(items_card)
+        .child(custom_card)
+        .child(new_card)
 }
 
 #[expect(
@@ -1123,9 +1773,9 @@ fn render_ai_tab(
             )
         })
         .child(label_muted(tr(locale, TextKey::SettingsBaseUrl), theme))
-        .child(Input::new(base_url_input).cleanable(false))
+        .child(themed_input(base_url_input, theme, false))
         .child(label_muted(tr(locale, TextKey::SettingsModel), theme))
-        .child(Input::new(model_input).cleanable(false))
+        .child(themed_input(model_input, theme, false))
         .child(
             div()
                 .flex()
@@ -1151,7 +1801,7 @@ fn render_ai_tab(
                 .child(
                     div()
                         .flex_1()
-                        .child(Input::new(api_key_input).cleanable(true)),
+                        .child(themed_input(api_key_input, theme, true)),
                 )
                 .child(
                     pill_btn(
@@ -1228,20 +1878,5 @@ fn pill_btn(
     active: bool,
     theme: FluentTheme,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    div()
-        .id(id)
-        .px(px(8.0))
-        .py(px(4.0))
-        .rounded(px(5.0))
-        .cursor_pointer()
-        .border_1()
-        .border_color(rgb(if active { theme.accent } else { theme.border }))
-        .bg(if active {
-            theme.selection_bg()
-        } else {
-            theme.bg_card()
-        })
-        .text_xs()
-        .text_color(rgb(theme.text_primary))
-        .child(label.to_owned())
+    fluent_pill_btn(id, label, active, theme)
 }

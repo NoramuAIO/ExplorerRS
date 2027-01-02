@@ -10,12 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Sender, bounded, unbounded};
-use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, WIN32_ERROR};
+use windows::Win32::Foundation::{ERROR_CANCELLED, FILETIME, HWND, WIN32_ERROR};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW,
-    INVALID_FILE_ATTRIBUTES, MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, SetFileAttributesW,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY, FILE_FLAGS_AND_ATTRIBUTES,
+    FileTimeToLocalFileTime, GetFileAttributesW, GetLogicalDrives, INVALID_FILE_ATTRIBUTES,
+    MOVE_FILE_FLAGS, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    SetFileAttributesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -532,6 +533,33 @@ pub fn open_properties_dialog(path: &Path, owner_hwnd: Option<isize>) -> Result<
 /// - Returns [`FsError::InvalidPath`] if `path` is empty or contains an interior NUL.
 /// - Returns [`FsError::Win32`] if launching fails.
 pub fn open_path_default(path: &Path, owner_hwnd: Option<isize>) -> Result<(), FsError> {
+    // Prevent Windows Shell from popping up a legacy white error dialog ("The system cannot find
+    // the drive specified.") when opening a stale/disconnected drive path.
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        let bit = bytes[0].to_ascii_uppercase() - b'A';
+        #[expect(
+            unsafe_code,
+            reason = "Checking mounted logical drives via GetLogicalDrives before ShellExecuteExW"
+        )]
+        // SAFETY: `GetLogicalDrives` takes no pointers and is thread-safe.
+        let mask = unsafe { GetLogicalDrives() };
+        if (mask & (1_u32 << bit)) == 0 || fs::symlink_metadata(path).is_err() {
+            return Err(FsError::Io {
+                path: path.to_path_buf(),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("target path does not exist: {}", path.display()),
+                ),
+            });
+        }
+    }
+
     let is_exe = path
         .extension()
         .and_then(|e| e.to_str())
@@ -981,6 +1009,44 @@ pub fn set_file_read_only_hidden(
 /// - Returns [`FsError::Win32`] if COM or `IContextMenu` fails.
 pub fn unpin_from_windows_quick_access(path: &Path) -> Result<(), FsError> {
     crate::fast_ops::unpin_from_windows_quick_access_native(path)
+}
+
+/// Returns the current Windows local timezone offset from UTC in seconds (for example `+10800`
+/// for UTC+3 Istanbul), accounting for active Daylight Saving Time rules via
+/// `FileTimeToLocalFileTime`.
+#[must_use]
+pub fn local_utc_offset_secs() -> i64 {
+    const UNIX_TO_FILETIME_SECS: u64 = 11_644_473_600;
+    const TICKS_PER_SEC: u64 = 10_000_000;
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let utc_ticks = now_unix
+        .saturating_add(UNIX_TO_FILETIME_SECS)
+        .saturating_mul(TICKS_PER_SEC);
+    let utc_ft = FILETIME {
+        dwLowDateTime: (utc_ticks & 0xFFFF_FFFF) as u32,
+        dwHighDateTime: (utc_ticks >> 32) as u32,
+    };
+    let mut local_ft = FILETIME::default();
+
+    #[expect(
+        unsafe_code,
+        reason = "Querying current local timezone offset via Win32 FileTimeToLocalFileTime"
+    )]
+    // SAFETY: Both `utc_ft` and `local_ft` are valid stack-allocated `FILETIME` structs.
+    let ok = unsafe { FileTimeToLocalFileTime(&raw const utc_ft, &raw mut local_ft) }.is_ok();
+    if !ok {
+        return 0;
+    }
+
+    let local_ticks =
+        (u64::from(local_ft.dwHighDateTime) << 32) | u64::from(local_ft.dwLowDateTime);
+    let diff_ticks = local_ticks
+        .cast_signed()
+        .wrapping_sub(utc_ticks.cast_signed());
+    diff_ticks / 10_000_000
 }
 
 /// Opens the system Windows Recycle Bin window via `ShellExecuteExW` (`"open"` on

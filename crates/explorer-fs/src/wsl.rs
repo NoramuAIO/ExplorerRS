@@ -4,8 +4,11 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use compact_str::CompactString;
+use parking_lot::Mutex;
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_VALUE_TYPE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
@@ -36,13 +39,42 @@ impl Drop for RegKeyGuard {
     }
 }
 
+type WslCacheSlot = Mutex<Option<(Instant, Vec<WslDistro>)>>;
+static WSL_CACHE: OnceLock<WslCacheSlot> = OnceLock::new();
+
+fn wsl_cache() -> &'static WslCacheSlot {
+    WSL_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clears the cached WSL distribution list so the next call re-reads the Windows Registry.
+pub fn clear_wsl_cache() {
+    *wsl_cache().lock() = None;
+}
+
 /// Discovers all installed WSL distributions directly from
 /// `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss` without spawning `wsl.exe` or flashing a
 /// console window.
 ///
-/// Results are sorted case-insensitively by distribution name.
+/// Results are cached in-process for 10 seconds and sorted case-insensitively by distribution name.
 #[must_use]
 pub fn list_wsl_distros() -> Vec<WslDistro> {
+    const CACHE_TTL: Duration = Duration::from_secs(10);
+    let cache = wsl_cache();
+    {
+        let guard = cache.lock();
+        if let Some((ts, ref cached)) = *guard
+            && ts.elapsed() < CACHE_TTL
+        {
+            return cached.clone();
+        }
+    }
+
+    let fresh = query_wsl_distros_uncached();
+    *cache.lock() = Some((Instant::now(), fresh.clone()));
+    fresh
+}
+
+fn query_wsl_distros_uncached() -> Vec<WslDistro> {
     let mut root_key = HKEY::default();
     #[expect(
         unsafe_code,

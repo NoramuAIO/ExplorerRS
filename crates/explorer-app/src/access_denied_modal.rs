@@ -21,6 +21,10 @@ pub type AccessDeniedAction = Box<dyn Fn(&mut Window, &mut App)>;
 #[derive(Debug, Clone)]
 pub enum AccessDeniedContext {
     /// Navigating into a restricted folder (offers "Open as Administrator").
+    #[expect(
+        dead_code,
+        reason = "Retained for explicit elevated folder navigation modal triggers"
+    )]
     BrowseFolder(PathBuf),
     /// A file operation failed with `ERROR_ACCESS_DENIED` (offers retrying via Windows UAC).
     FileOperation {

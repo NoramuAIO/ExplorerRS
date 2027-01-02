@@ -19,6 +19,35 @@ const WIN32_ATTR_RECALL_ON_OPEN: u32 = 0x0004_0000;
 const WIN32_ATTR_PINNED: u32 = 0x0008_0000;
 const WIN32_ATTR_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
 
+/// Supported remote network file-transfer protocols browsable natively in `ExplorerRS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RemoteScheme {
+    /// RFC 959 File Transfer Protocol (`ftp://`).
+    Ftp,
+    /// SSH File Transfer Protocol (`sftp://`).
+    Sftp,
+}
+
+impl RemoteScheme {
+    /// Default TCP port for the protocol (`21` for FTP, `22` for SFTP).
+    #[must_use]
+    pub const fn default_port(self) -> u16 {
+        match self {
+            Self::Ftp => 21,
+            Self::Sftp => 22,
+        }
+    }
+
+    /// Lowercase URI scheme prefix (`"ftp"` or `"sftp"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ftp => "ftp",
+            Self::Sftp => "sftp",
+        }
+    }
+}
+
 /// Navigable location displayed in an explorer tab.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Location {
@@ -46,6 +75,19 @@ pub enum Location {
         /// Human-readable display title shown in tabs and breadcrumbs.
         display_name: CompactString,
     },
+    /// A remote FTP or SFTP directory browsed by IP address or domain name.
+    Remote {
+        /// Protocol (`Ftp` or `Sftp`).
+        scheme: RemoteScheme,
+        /// Hostname or IP address (e.g. `test.rebex.net` or `192.168.1.50`).
+        host: CompactString,
+        /// TCP port (default `21` for FTP, `22` for SFTP).
+        port: u16,
+        /// Optional username (`None` = anonymous FTP or OS default SSH user).
+        username: Option<CompactString>,
+        /// POSIX remote directory path starting with `/` (e.g. `"/"` or `"/pub/example"`).
+        path: CompactString,
+    },
 }
 
 /// Entry enumerated inside a virtual Windows Shell namespace ([`Location::Shell`]).
@@ -54,6 +96,16 @@ pub struct ShellEntry {
     /// Standardized file/folder metadata for sorting and list rendering.
     pub file: FileEntry,
     /// Windows Shell parsing name used to navigate deeper into subfolders or invoke shell verbs.
+    pub parsing_name: String,
+}
+
+/// A USB, OTG, MTP, or PTP portable device (such as an Android phone, iPhone, tablet, or camera)
+/// discovered under Windows `This PC` (`FOLDERID_ComputerFolder`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableDevice {
+    /// Friendly Windows display name (for example `"Galaxy S24"` or `"Apple iPhone"`).
+    pub name: CompactString,
+    /// Windows Shell desktop parsing name used to browse the device inside `ExplorerRS`.
     pub parsing_name: String,
 }
 

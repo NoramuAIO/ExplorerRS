@@ -29,12 +29,13 @@ use crossbeam_channel::{Sender, TryRecvError as CrossbeamTryRecvError};
 use directories::ProjectDirs;
 use explorer_ai::{JournalStore, TransactionSummary};
 use explorer_core::{
-    AppState, Locale, TextKey, WindowId, WorkspaceStore, default_workspaces_path,
+    AppState, Locale, TabId, TextKey, WindowId, WorkspaceStore, default_workspaces_path,
     detect_system_locale, load_workspaces, tr,
 };
 use explorer_fs::{
-    DirWatcher, DropEffect, DropSink, DropTargetRegistration, ExtInterner, FileEntry, IconCache,
-    Location, OleDragDropBridge, ShellOpWorker, ThumbnailCache,
+    DeviceChangeEvent, DeviceMonitor, DirWatcher, DropEffect, DropSink, DropTargetRegistration,
+    ExtInterner, FileEntry, IconCache, Location, OleDragDropBridge, ShellOpWorker, ThumbnailCache,
+    is_drive_accessible,
 };
 use explorer_search::{SearchCoordinator, SearchHit};
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -46,12 +47,11 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::access_denied_modal::AccessDeniedModalState;
 use crate::ai_drawer::AiDrawerState;
-use crate::file_list::{
-    FileListRenderCaches, FileListState, find_vscode_executable, register_file_list_keybindings,
-};
+use crate::file_list::{FileListRenderCaches, FileListState, register_file_list_keybindings};
 use crate::ipc::{IpcCommand, IpcServer};
 use crate::preview_drawer::PreviewState;
 use crate::properties_modal::PropertiesModalState;
+use crate::remote_modal::RemoteAuthModalState;
 use crate::settings_modal::{
     ProviderProfileStore, SettingsModalState, default_providers_path, load_provider_profiles,
 };
@@ -279,6 +279,12 @@ pub(super) struct PendingDeleteConfirmation {
     pub(super) permanent: bool,
 }
 
+/// Stashed split-pane layout preserved per tab when switching away to another tab.
+struct SavedTabSplit {
+    extra_panes: Vec<SplitPane>,
+    active_pane: usize,
+}
+
 /// Live progress indicator state for background deletions or Recycle Bin emptying.
 pub(super) struct BusyOperationState {
     pub(super) label_key: TextKey,
@@ -330,16 +336,26 @@ pub struct ExplorerWindow {
     loaded_location: Option<Location>,
     interner: Arc<ExtInterner>,
     watcher: Option<DirWatcher>,
+    watcher_path: Option<PathBuf>,
+    watcher_gen: Arc<AtomicU64>,
     scan_gen: Arc<AtomicU64>,
     is_loading: bool,
     load_error: Option<String>,
     load_error_is_access_denied: bool,
     pending_refresh: bool,
+    rescan_after_load: bool,
+    sort_seed: u64,
+    sort_dropdown_open: bool,
+    _device_monitor: Option<DeviceMonitor>,
     pending_delete: Option<PendingDeleteConfirmation>,
     busy_op: Option<BusyOperationState>,
     properties_modal: Option<PropertiesModalState>,
     access_denied_modal: Option<AccessDeniedModalState>,
+    remote_modal: Option<RemoteAuthModalState>,
+    remote_user_input: Entity<InputState>,
+    remote_pass_input: Entity<InputState>,
     extra_panes: Vec<SplitPane>,
+    tab_splits: HashMap<TabId, SavedTabSplit>,
     active_pane: usize,
     next_pane_id: u64,
     active_transfer_paths: HashSet<PathBuf>,
@@ -362,7 +378,13 @@ pub struct ExplorerWindow {
     settings_base_url_input: Entity<InputState>,
     settings_model_input: Entity<InputState>,
     settings_api_key_input: Entity<InputState>,
+    settings_custom_label_input: Entity<InputState>,
+    settings_custom_cmd_input: Entity<InputState>,
+    settings_custom_args_input: Entity<InputState>,
+    settings_new_label_input: Entity<InputState>,
+    settings_new_ext_input: Entity<InputState>,
     workspaces_store: WorkspaceStore,
+    workspaces_dropdown_open: bool,
     workspaces_modal: WorkspacesModalState,
     workspace_name_input: Entity<InputState>,
     workspace_desc_input: Entity<InputState>,
@@ -373,7 +395,6 @@ pub struct ExplorerWindow {
     _drop_target: Option<DropTargetRegistration>,
     drop_target_dst: Arc<std::sync::RwLock<Option<PathBuf>>>,
     ole_drag_in_progress: bool,
-    has_vscode: bool,
     theme: FluentTheme,
     locale: Locale,
     address_editing: bool,
@@ -460,6 +481,15 @@ impl ExplorerWindow {
         let settings_api_key_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(locale, TextKey::SettingsApiKeyPlaceholder))
         });
+        let settings_custom_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Label (e.g. Open in Subl)"));
+        let settings_custom_cmd_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Command / exe path"));
+        let settings_custom_args_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Args: \"{path}\" or \"{dir}\""));
+        let settings_new_label_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Template name (e.g. Markdown)"));
+        let settings_new_ext_input = cx.new(|cx| InputState::new(window, cx).placeholder(".md"));
         let workspace_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr(locale, TextKey::WorkspaceNamePlaceholder))
@@ -470,6 +500,10 @@ impl ExplorerWindow {
                 .placeholder(tr(locale, TextKey::WorkspaceDescPlaceholder))
                 .clean_on_escape()
         });
+        let remote_user_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(tr(locale, TextKey::RemoteUsername)));
+        let remote_pass_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder(tr(locale, TextKey::RemotePassword)));
 
         let provider_store = default_providers_path()
             .map_or_else(ProviderProfileStore::default, |p| {
@@ -548,6 +582,15 @@ impl ExplorerWindow {
                 }
             },
         ));
+        subscriptions.push(cx.subscribe_in(
+            &remote_pass_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_remote_auth(false, window, cx);
+                }
+            },
+        ));
 
         let entity_weak = cx.entity().downgrade();
         subscriptions.push(window.observe_window_appearance(move |window, cx| {
@@ -555,6 +598,73 @@ impl ExplorerWindow {
                 this.refresh_theme(window, cx);
             });
         }));
+
+        // Automatically refresh visible directories and drives/USB devices whenever the user
+        // switches back to ExplorerRS after creating folders/files in another application.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            Self::spawn_sidebar_refresh(window, cx);
+            let count = this.pane_count();
+            for pidx in 0..count {
+                if matches!(this.pane_location(pidx), Some(Location::Fs(_)))
+                    && this.pane_file_list(pidx).renaming_index.is_none()
+                {
+                    this.refresh_pane_background(pidx, window, cx);
+                }
+            }
+            if !this.has_blocking_modal() && !this.address_editing {
+                let focus = this.pane_file_list(this.active_pane).focus_handle.clone();
+                window.focus(&focus, cx);
+            }
+        }));
+
+        // Live Win32 Plug-and-Play device monitor for USB drives, external disks, and OTG/MTP
+        // portable devices without requiring the user to restart ExplorerRS.
+        let (dev_tx, dev_rx) = crossbeam_channel::bounded::<DeviceChangeEvent>(16);
+        let device_monitor = Some(DeviceMonitor::start(dev_tx));
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                let mut latest: Option<DeviceChangeEvent> = None;
+                let mut disconnected = false;
+                loop {
+                    match dev_rx.try_recv() {
+                        Ok(ev) => {
+                            latest = Some(match latest {
+                                Some(prev) => DeviceChangeEvent {
+                                    drive_mask: ev.drive_mask,
+                                    possible_removal: prev.possible_removal || ev.possible_removal,
+                                },
+                                None => ev,
+                            });
+                        }
+                        Err(CrossbeamTryRecvError::Empty) => break,
+                        Err(CrossbeamTryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                if let Some(ev) = latest {
+                    let alive = this
+                        .update_in(cx, |view, window, cx| {
+                            view.handle_device_change(ev, window, cx);
+                        })
+                        .is_ok();
+                    if !alive {
+                        break;
+                    }
+                }
+                if disconnected {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+            }
+        })
+        .detach();
 
         let (drop_tx, drop_rx) = crossbeam_channel::bounded::<OleDropEvent>(16);
         let drop_target_dst: Arc<std::sync::RwLock<Option<PathBuf>>> =
@@ -627,16 +737,28 @@ impl ExplorerWindow {
             loaded_location: None,
             interner,
             watcher: None,
+            watcher_path: None,
+            watcher_gen: Arc::new(AtomicU64::new(0)),
             scan_gen: Arc::new(AtomicU64::new(0)),
             is_loading: false,
             load_error: None,
             load_error_is_access_denied: false,
             pending_refresh: false,
+            rescan_after_load: false,
+            sort_seed: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_secs().max(1)),
+            sort_dropdown_open: false,
+            _device_monitor: device_monitor,
             pending_delete: None,
             busy_op: None,
             properties_modal: None,
             access_denied_modal: None,
+            remote_modal: None,
+            remote_user_input,
+            remote_pass_input,
             extra_panes: Vec::new(),
+            tab_splits: HashMap::new(),
             active_pane: 0,
             next_pane_id: 1,
             active_transfer_paths: HashSet::new(),
@@ -663,7 +785,13 @@ impl ExplorerWindow {
             settings_base_url_input,
             settings_model_input,
             settings_api_key_input,
+            settings_custom_label_input,
+            settings_custom_cmd_input,
+            settings_custom_args_input,
+            settings_new_label_input,
+            settings_new_ext_input,
             workspaces_store,
+            workspaces_dropdown_open: false,
             workspaces_modal: WorkspacesModalState::default(),
             workspace_name_input,
             workspace_desc_input,
@@ -674,7 +802,6 @@ impl ExplorerWindow {
             _drop_target: drop_target,
             drop_target_dst,
             ole_drag_in_progress: false,
-            has_vscode: find_vscode_executable().is_some(),
             theme: initial_theme,
             locale,
             address_editing: false,
@@ -727,12 +854,53 @@ impl ExplorerWindow {
                 .background_executor()
                 .spawn(async move { collect_sidebar_snapshot() })
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.sidebar.apply_snapshot(snap);
+                view.evict_disconnected_panes(window, cx);
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn handle_device_change(
+        &mut self,
+        ev: DeviceChangeEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        Self::spawn_sidebar_refresh(window, cx);
+        if ev.possible_removal {
+            self.evict_disconnected_panes(window, cx);
+        }
+    }
+
+    /// Navigates any pane whose drive letter or USB/OTG portable device was just unplugged back
+    /// cleanly to `This PC` so disconnected volumes never leave broken views behind.
+    fn evict_disconnected_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.pane_count();
+        for pidx in 0..count {
+            let Some(loc) = self.pane_location(pidx) else {
+                continue;
+            };
+            let disconnected = match &loc {
+                Location::Fs(path) => !is_drive_accessible(path),
+                Location::Shell { parsing_name, .. } => {
+                    let lower = parsing_name.to_ascii_lowercase();
+                    let is_portable = lower.contains(r"\\?\usb#") || lower.contains("wpdbusenum");
+                    is_portable
+                        && !self
+                            .sidebar
+                            .portable_devices
+                            .iter()
+                            .any(|dev| lower.starts_with(&dev.parsing_name.to_ascii_lowercase()))
+                }
+                _ => false,
+            };
+            if disconnected {
+                self.navigate_pane(pidx, Location::ThisPc, window, cx);
+            }
+        }
     }
 }
 

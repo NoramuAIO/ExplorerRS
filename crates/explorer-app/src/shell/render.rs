@@ -6,7 +6,9 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use explorer_core::{ClipboardOp, TextKey, ViewMode, format_bytes, tr};
-use explorer_fs::{DropEffect, Location, OleDragDropBridge, stage_archive_entries_for_transfer};
+use explorer_fs::{
+    DriveKind, DropEffect, Location, OleDragDropBridge, stage_archive_entries_for_transfer,
+};
 use explorer_search::SearchBackend;
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -91,10 +93,16 @@ impl Render for ExplorerWindow {
         let e_sidebar_pin_drop = entity.clone();
         let e_sidebar_ws = entity.clone();
         let e_sidebar_ws_unpin = entity.clone();
+        let (preview_size, max_pinned_folders, show_file_extensions) = {
+            let state = self.app_state.borrow();
+            let s = state.settings();
+            (s.preview_size, s.max_pinned_folders, s.show_file_extensions)
+        };
         let sidebar = render_sidebar(
             &self.sidebar,
             self.workspaces_store.active_workspace(),
             &location,
+            max_pinned_folders,
             self.theme,
             self.locale,
             SidebarCallbacks {
@@ -126,14 +134,19 @@ impl Render for ExplorerWindow {
         );
 
         let viewport_size = window.viewport_size();
-        let drawer_w = px((if preview_open { 340.0 } else { 0.0 })
-            + (if ai_organizer_open { 350.0 } else { 0.0 }));
+        let drawer_w = px((if preview_open {
+            preview_size.width_px()
+        } else {
+            0.0
+        }) + (if ai_organizer_open { 350.0 } else { 0.0 }));
         let canvas_width = (viewport_size.width - px(248.0) - drawer_w).max(px(200.0));
 
         let body = self.render_body(
             &entity,
             sidebar,
             preview_open,
+            preview_size,
+            show_file_extensions,
             ai_organizer_open,
             canvas_width,
         );
@@ -152,7 +165,8 @@ impl Render for ExplorerWindow {
             | Location::Linux
             | Location::NetworkLocations
             | Location::ZipArchive { .. }
-            | Location::Shell { .. } => true,
+            | Location::Shell { .. }
+            | Location::Remote { .. } => true,
         };
         let zoom_pct =
             (zoom_step != ZOOM_STEP_DETAILS).then(|| zoom_step_metrics(zoom_step).zoom_pct);
@@ -331,6 +345,14 @@ impl Render for ExplorerWindow {
             root = root.child(settings_overlay);
         }
 
+        if let Some(ws_dropdown) = self.render_workspaces_dropdown_overlay(&entity) {
+            root = root.child(ws_dropdown);
+        }
+
+        if let Some(sort_dropdown) = self.render_sort_dropdown_overlay(&entity) {
+            root = root.child(sort_dropdown);
+        }
+
         if let Some(workspaces_overlay) = self.render_workspaces_overlay(&entity) {
             root = root.child(workspaces_overlay);
         }
@@ -345,6 +367,10 @@ impl Render for ExplorerWindow {
 
         if let Some(access_overlay) = self.render_access_denied_overlay(&entity) {
             root = root.child(access_overlay);
+        }
+
+        if let Some(remote_overlay) = self.render_remote_auth_overlay(&entity) {
+            root = root.child(remote_overlay);
         }
 
         if let Some(menu) = &self.file_list.context_menu {
@@ -367,6 +393,13 @@ impl Render for ExplorerWindow {
                 }
             });
             let is_archive_target = self.context_menu_archive_target(Some(menu)).is_some();
+            let is_fs_location = matches!(location, Location::Fs(_));
+            let can_run_as_admin = self
+                .selected_paths()
+                .first()
+                .is_some_and(|p| explorer_fs::is_runnable_as_admin(p));
+            let can_undo = !self.file_list.undo_stack.is_empty();
+            let ctx_config = self.app_state.borrow().settings().context_menu.clone();
             let e_act = entity.clone();
             let e_dismiss = entity;
             root = root.child(render_context_menu_overlay(
@@ -374,14 +407,17 @@ impl Render for ExplorerWindow {
                 ContextMenuProps {
                     has_selection: selected_count > 0,
                     has_clipboard,
-                    has_vscode: self.has_vscode,
                     search_active: self.search_active,
                     is_folder_target,
+                    is_fs_location,
+                    can_run_as_admin,
+                    can_undo,
                     can_split_pane: self.pane_count() < MAX_SPLIT_PANES,
                     is_archive_target,
                     is_archive_view: matches!(location, Location::ZipArchive { .. }),
                     is_recycle_bin,
                     pin_state,
+                    config: &ctx_config,
                     viewport: viewport_size,
                 },
                 self.theme,
@@ -516,8 +552,8 @@ impl ExplorerWindow {
                 reorder: Box::new(move |from_index, to_index, _, cx| {
                     e_reorder.update(cx, |this, cx| this.reorder_tab(from_index, to_index, cx));
                 }),
-                open_workspaces: Box::new(move |window, cx| {
-                    e_ws.update(cx, |this, cx| this.open_workspaces_modal(window, cx));
+                open_workspaces: Box::new(move |_, cx| {
+                    e_ws.update(cx, Self::toggle_workspaces_dropdown);
                 }),
             },
         )
@@ -572,7 +608,8 @@ impl ExplorerWindow {
             | Location::Linux
             | Location::NetworkLocations
             | Location::ZipArchive { .. }
-            | Location::Shell { .. } => None,
+            | Location::Shell { .. }
+            | Location::Remote { .. } => None,
         };
         render_toolbar(
             &ToolbarProps {
@@ -591,6 +628,7 @@ impl ExplorerWindow {
                 has_selection,
                 has_clipboard,
                 view_mode,
+                sort_dropdown_open: self.sort_dropdown_open,
                 pane_count: self.pane_count(),
                 max_panes: MAX_SPLIT_PANES,
                 preview_open,
@@ -646,7 +684,7 @@ impl ExplorerWindow {
                     e_delete.update(cx, |this, cx| this.delete_selected(false, window, cx));
                 }),
                 cycle_sort: Box::new(move |_, cx| {
-                    e_sort.update(cx, Self::cycle_sort);
+                    e_sort.update(cx, Self::toggle_sort_dropdown);
                 }),
                 cycle_view: Box::new(move |_, cx| {
                     e_view.update(cx, Self::cycle_view_mode);
@@ -666,11 +704,17 @@ impl ExplorerWindow {
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Body layout threads sidebar, preview drawer sizing, extension visibility, AI drawer, and canvas width"
+    )]
     fn render_body(
         &self,
         entity: &Entity<Self>,
         sidebar: AnyElement,
         preview_open: bool,
+        preview_size: explorer_core::PreviewSize,
+        show_file_extensions: bool,
         ai_organizer_open: bool,
         canvas_width: Pixels,
     ) -> gpui_kit::Div {
@@ -690,7 +734,13 @@ impl ExplorerWindow {
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .child(self.render_single_pane(entity, 0, canvas_width, false))
+                .child(self.render_single_pane(
+                    entity,
+                    0,
+                    canvas_width,
+                    false,
+                    show_file_extensions,
+                ))
         } else {
             let mut grid = div()
                 .flex_1()
@@ -720,8 +770,13 @@ impl ExplorerWindow {
                     .gap(px(6.0))
                     .overflow_hidden();
                 for pane_idx in row_range {
-                    row_div =
-                        row_div.child(self.render_single_pane(entity, pane_idx, pane_w, true));
+                    row_div = row_div.child(self.render_single_pane(
+                        entity,
+                        pane_idx,
+                        pane_w,
+                        true,
+                        show_file_extensions,
+                    ));
                 }
                 grid = grid.child(row_div);
             }
@@ -741,6 +796,7 @@ impl ExplorerWindow {
         if preview_open {
             body = body.child(render_preview_drawer(
                 &self.preview,
+                preview_size,
                 self.theme,
                 self.locale,
             ));
@@ -762,6 +818,7 @@ impl ExplorerWindow {
         pane_idx: usize,
         pane_width: Pixels,
         show_header: bool,
+        show_file_extensions: bool,
     ) -> AnyElement {
         let pane_id = self.pane_id_at(pane_idx);
         let is_active = pane_idx == self.active_pane;
@@ -770,6 +827,7 @@ impl ExplorerWindow {
         let view_mode = self.pane_view_mode(pane_idx);
         let zoom_step = self.pane_zoom_step(pane_idx);
         let (sort_column, sort_direction) = self.pane_sort(pane_idx);
+        let group_by = self.pane_group_by(pane_idx);
         let pane_search_active = self.search_active && is_active;
         let pane_fl = self.pane_file_list(pane_idx);
 
@@ -787,6 +845,7 @@ impl ExplorerWindow {
             let e_open = entity.clone();
             let e_ctx = entity.clone();
             let e_sort = entity.clone();
+            let e_toggle_grp = entity.clone();
             let e_icon = entity.clone();
             let e_large_icon = entity.clone();
             let e_path_icon = entity.clone();
@@ -804,7 +863,8 @@ impl ExplorerWindow {
                     | Location::Linux
                     | Location::NetworkLocations
                     | Location::ZipArchive { .. }
-                    | Location::Shell { .. } => None,
+                    | Location::Shell { .. }
+                    | Location::Remote { .. } => None,
                 }
             } else {
                 None
@@ -826,10 +886,12 @@ impl ExplorerWindow {
                     zoom_step,
                     sort_column,
                     sort_direction,
+                    group_by,
                     is_loading: self.pane_is_loading(pane_idx)
                         || (pane_search_active && self.search_loading),
                     load_error: self.pane_load_error(pane_idx),
                     load_error_is_access_denied: self.pane_load_error_is_access_denied(pane_idx),
+                    show_file_extensions,
                     search_active: pane_search_active,
                     search_hits: self.search_results.hits(),
                     search_root,
@@ -869,6 +931,11 @@ impl ExplorerWindow {
                     on_sort_column: Box::new(move |col, _, cx| {
                         e_sort.update(cx, |this, cx| {
                             this.sort_by_column_for_pane(pane_idx, col, cx);
+                        });
+                    }),
+                    on_toggle_group: Box::new(move |group_id, _, cx| {
+                        e_toggle_grp.update(cx, |this, cx| {
+                            this.toggle_pane_group_collapsed(pane_idx, group_id, cx);
                         });
                     }),
                     on_request_icon: Box::new(move |ext_id, ext, is_dir, cx| {
@@ -1226,9 +1293,18 @@ impl ExplorerWindow {
             let root_str = drive.root.to_string_lossy();
             let short_root = root_str.trim_end_matches('\\').to_owned();
             let display_name = if drive.label.is_empty() {
-                tr(locale, TextKey::DriveLocal).to_owned()
+                if drive.kind == DriveKind::Removable {
+                    tr(locale, TextKey::RemovableDrive).to_owned()
+                } else {
+                    tr(locale, TextKey::DriveLocal).to_owned()
+                }
             } else {
                 drive.label.to_string()
+            };
+            let drive_icon = if drive.kind == DriveKind::Removable {
+                AppIcon::Usb
+            } else {
+                AppIcon::HardDrive
             };
 
             #[allow(clippy::cast_precision_loss)]
@@ -1240,12 +1316,8 @@ impl ExplorerWindow {
             };
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let used_pct = (used_ratio * 100.0).round() as u32;
-            let is_low_space = used_ratio > 0.88;
-            let bar_color = if is_low_space {
-                palette::DRIVE_WARNING
-            } else {
-                palette::DRIVE
-            };
+            let bar_color = crate::ui_shared::drive_usage_color(used_ratio);
+            let pct_color = crate::ui_shared::drive_pct_color(used_ratio, theme);
 
             let free_text = format_bytes(drive.free_bytes, locale);
             let total_text = format_bytes(drive.total_bytes, locale);
@@ -1276,7 +1348,7 @@ impl ExplorerWindow {
                         });
                     })
                     .child(render_tinted_badge(
-                        AppIcon::HardDrive,
+                        drive_icon,
                         44.0,
                         22.0,
                         bar_color,
@@ -1330,11 +1402,7 @@ impl ExplorerWindow {
                                         div()
                                             .text_xs()
                                             .font_semibold()
-                                            .text_color(rgb(if is_low_space {
-                                                palette::DRIVE_WARNING
-                                            } else {
-                                                theme.text_muted
-                                            }))
+                                            .text_color(rgb(pct_color))
                                             .child(format!("{used_pct}%")),
                                     ),
                             )
@@ -1404,6 +1472,83 @@ impl ExplorerWindow {
                 )
                 .child(drives_grid),
         );
+
+        if !self.sidebar.portable_devices.is_empty() {
+            let mut dev_grid = div().flex().flex_row().flex_wrap().gap(px(14.0));
+            for (idx, dev) in self.sidebar.portable_devices.iter().enumerate() {
+                let target = Location::Shell {
+                    parsing_name: dev.parsing_name.clone(),
+                    display_name: dev.name.clone(),
+                };
+                let dev_name = dev.name.to_string();
+                let e_nav = entity.clone();
+                dev_grid = dev_grid.child(
+                    div()
+                        .id(("this-pc-portable-card", id_base + idx as u64))
+                        .w(px(268.0))
+                        .p(px(14.0))
+                        .rounded(px(10.0))
+                        .bg(theme.bg_card())
+                        .border_1()
+                        .border_color(rgb(theme.border_subtle))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(12.0))
+                        .hover(|s| s.bg(theme.bg_card_hover()).border_color(rgb(theme.border)))
+                        .on_click(move |_, window, cx| {
+                            e_nav.update(cx, |this, cx| {
+                                this.navigate_pane(pane_idx, target.clone(), window, cx);
+                            });
+                        })
+                        .child(render_tinted_badge(
+                            AppIcon::Smartphone,
+                            42.0,
+                            20.0,
+                            palette::NETWORK,
+                            theme.dwm_dark,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .text_color(rgb(theme.text_primary))
+                                        .truncate()
+                                        .child(dev_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(theme.text_muted))
+                                        .truncate()
+                                        .child(tr(locale, TextKey::PortableDevice)),
+                                ),
+                        ),
+                );
+            }
+            page = page.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(rgb(theme.text_primary))
+                            .child(tr(locale, TextKey::PortableDevices)),
+                    )
+                    .child(dev_grid),
+            );
+        }
 
         if !self.sidebar.network_locations.is_empty() {
             page = page.child(

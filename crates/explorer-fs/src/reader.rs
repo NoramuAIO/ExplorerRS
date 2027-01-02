@@ -48,7 +48,7 @@ use windows::core::{GUID, Interface, PCWSTR, PWSTR, w};
 
 use crate::{
     DriveInfo, DriveKind, EntryFlags, ExtId, ExtInterner, FileEntry, FsError, NetworkLocation,
-    QuickAccessKind, ShellEntry, to_extended_win32_path,
+    PortableDevice, QuickAccessKind, ShellEntry, to_extended_win32_path,
 };
 
 const BACKSLASH: u16 = b'\\' as u16;
@@ -331,23 +331,56 @@ pub fn stream_directory(
     Ok(total_emitted)
 }
 
-/// Enumerates mounted Windows logical drives (`A:\` through `Z:\`) with media kind, volume
-/// label, filesystem name, and capacity metadata.
-///
-/// Unready drives (such as empty optical drives or disconnected network shares) are still
-/// returned with zeroed capacity and empty label/filesystem metadata rather than failing the
-/// entire enumeration.
-///
-/// # Errors
-///
-/// Returns [`FsError::Win32`] if `GetLogicalDrives` fails with a non-zero Win32 error code.
-pub fn list_drives() -> Result<Vec<DriveInfo>, FsError> {
+/// Returns the raw Win32 `GetLogicalDrives()` bitmask (`bit 0 = A:`, ..., `bit 25 = Z:`).
+#[must_use]
+pub fn active_logical_drives_mask() -> u32 {
     #[expect(
         unsafe_code,
         reason = "Querying active Windows logical drive bitmask via GetLogicalDrives"
     )]
     // SAFETY: `GetLogicalDrives` takes no pointers or handles and returns a bitmask.
-    let mask = unsafe { GetLogicalDrives() };
+    unsafe {
+        GetLogicalDrives()
+    }
+}
+
+/// Returns `true` when `path` resides on a currently mounted, accessible drive letter (or is a
+/// non-drive path such as UNC). Suppresses Windows critical-error popups while probing.
+#[must_use]
+pub fn is_drive_accessible(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return true;
+    }
+    let letter = bytes[0].to_ascii_uppercase();
+    let bit = letter - b'A';
+    if (active_logical_drives_mask() & (1_u32 << bit)) == 0 {
+        return false;
+    }
+    let _error_mode_guard = ThreadErrorModeGuard::suppress_critical_errors();
+    let root_wide = [u16::from(letter), u16::from(b':'), BACKSLASH, 0];
+    #[expect(
+        unsafe_code,
+        reason = "Verifying drive root accessibility via GetFileAttributesW"
+    )]
+    // SAFETY: `root_wide` is a stack-allocated NUL-terminated UTF-16 drive root.
+    let attrs = unsafe { GetFileAttributesW(PCWSTR(root_wide.as_ptr())) };
+    attrs != INVALID_FILE_ATTRIBUTES
+}
+
+/// Enumerates mounted, accessible Windows logical drives (`A:\` through `Z:\`) with media kind,
+/// volume label, filesystem name, and capacity metadata.
+///
+/// Unready / ejected drives with no inserted media (for example empty USB card reader slots,
+/// safely-removed USB disks, or empty optical drives) are filtered out cleanly so disconnected
+/// disks never remain visible as ghost drives.
+///
+/// # Errors
+///
+/// Returns [`FsError::Win32`] if `GetLogicalDrives` fails with a non-zero Win32 error code.
+pub fn list_drives() -> Result<Vec<DriveInfo>, FsError> {
+    let mask = active_logical_drives_mask();
     if mask == 0 {
         let last_err = WIN32_ERROR::from_thread();
         if last_err.is_err() {
@@ -364,8 +397,10 @@ pub fn list_drives() -> Result<Vec<DriveInfo>, FsError> {
     let mut drives = Vec::with_capacity(mask.count_ones() as usize);
 
     for bit in 0..26_u8 {
-        if (mask & (1_u32 << bit)) != 0 {
-            drives.push(probe_drive(b'A' + bit));
+        if (mask & (1_u32 << bit)) != 0
+            && let Some(info) = probe_drive(b'A' + bit)
+        {
+            drives.push(info);
         }
     }
 
@@ -636,7 +671,7 @@ fn map_drive_kind(drive_type: u32) -> DriveKind {
     }
 }
 
-fn probe_drive(letter: u8) -> DriveInfo {
+fn probe_drive(letter: u8) -> Option<DriveInfo> {
     let root_wide = [u16::from(letter), u16::from(b':'), BACKSLASH, 0];
     let root_pcwstr = PCWSTR(root_wide.as_ptr());
     let root = PathBuf::from(format!("{}:\\", char::from(letter)));
@@ -648,6 +683,9 @@ fn probe_drive(letter: u8) -> DriveInfo {
     // SAFETY: `root_wide` is a stack-allocated NUL-terminated UTF-16 drive root string.
     let drive_type = unsafe { GetDriveTypeW(root_pcwstr) };
     let kind = map_drive_kind(drive_type);
+    if kind == DriveKind::Unknown {
+        return None;
+    }
 
     let mut free_bytes = 0_u64;
     let mut total_bytes = 0_u64;
@@ -656,7 +694,7 @@ fn probe_drive(letter: u8) -> DriveInfo {
         reason = "Querying logical drive capacity via Win32 GetDiskFreeSpaceExW"
     )]
     // SAFETY: `root_wide` is NUL-terminated and both output pointers reference valid stack `u64`s.
-    if let Err(err) = unsafe {
+    let space_ok = match unsafe {
         GetDiskFreeSpaceExW(
             root_pcwstr,
             Some(&raw mut free_bytes),
@@ -664,14 +702,18 @@ fn probe_drive(letter: u8) -> DriveInfo {
             None,
         )
     } {
-        tracing::debug!(
-            drive = %root.display(),
-            code = format_args!("0x{:08x}", win32_code_from_error(&err)),
-            "GetDiskFreeSpaceExW unavailable for drive"
-        );
-        free_bytes = 0;
-        total_bytes = 0;
-    }
+        Ok(()) => true,
+        Err(err) => {
+            tracing::debug!(
+                drive = %root.display(),
+                code = format_args!("0x{:08x}", win32_code_from_error(&err)),
+                "GetDiskFreeSpaceExW unavailable for drive"
+            );
+            free_bytes = 0;
+            total_bytes = 0;
+            false
+        }
+    };
 
     let mut label_buf = [0_u16; VOLUME_INFO_BUF_LEN];
     let mut fs_buf = [0_u16; VOLUME_INFO_BUF_LEN];
@@ -680,7 +722,7 @@ fn probe_drive(letter: u8) -> DriveInfo {
         reason = "Querying volume label and filesystem name via Win32 GetVolumeInformationW"
     )]
     // SAFETY: `root_wide` is NUL-terminated and both mutable slices are valid stack buffers.
-    let (label, fs_name) = match unsafe {
+    let (volume_ok, label, fs_name) = match unsafe {
         GetVolumeInformationW(
             root_pcwstr,
             Some(&mut label_buf),
@@ -691,6 +733,7 @@ fn probe_drive(letter: u8) -> DriveInfo {
         )
     } {
         Ok(()) => (
+            true,
             decode_wide_nul_terminated(&label_buf),
             decode_wide_nul_terminated(&fs_buf),
         ),
@@ -700,18 +743,36 @@ fn probe_drive(letter: u8) -> DriveInfo {
                 code = format_args!("0x{:08x}", win32_code_from_error(&err)),
                 "GetVolumeInformationW unavailable for drive"
             );
-            (CompactString::const_new(""), CompactString::const_new(""))
+            (
+                false,
+                CompactString::const_new(""),
+                CompactString::const_new(""),
+            )
         }
     };
 
-    DriveInfo {
+    // Filter out ejected/unmounted removable drives, empty card reader slots, empty optical drives,
+    // and detached fixed/virtual disks whose volume is no longer mounted.
+    if kind != DriveKind::Network && !volume_ok && (!space_ok || total_bytes == 0) {
+        #[expect(
+            unsafe_code,
+            reason = "Double-checking drive root accessibility before hiding unready drive"
+        )]
+        // SAFETY: `root_wide` is a stack-allocated NUL-terminated UTF-16 drive root.
+        let root_ok = unsafe { GetFileAttributesW(root_pcwstr) } != INVALID_FILE_ATTRIBUTES;
+        if !root_ok || matches!(kind, DriveKind::Removable | DriveKind::CdRom) {
+            return None;
+        }
+    }
+
+    Some(DriveInfo {
         root,
         label,
         fs_name,
         kind,
         total_bytes,
         free_bytes,
-    }
+    })
 }
 
 /// Zero-channel, low-allocation Win32 directory visitor using `FindFirstFileExW`
@@ -906,6 +967,10 @@ pub fn list_shell_namespace(
 /// - Returns [`FsError::InvalidPath`] if `parsing_name` is empty or contains an interior NUL.
 /// - Returns [`FsError::Cancelled`] if `current_gen` changed or `sink` disconnected.
 /// - Returns [`FsError::Win32`] if COM initialization, shell item binding, or enumeration fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Streams Recycle Bin fast path, Network Places, Windows Home dead-item filtering, and general COM Shell folders"
+)]
 pub fn stream_shell_namespace(
     parsing_name: &str,
     interner: &ExtInterner,
@@ -924,6 +989,31 @@ pub fn stream_shell_namespace(
         return stream_network_places(interner, generation, current_gen, sink);
     }
 
+    let is_recycle_bin = parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder");
+    if is_recycle_bin && let Ok(entries) = crate::recycle_bin::list_recycle_bin_fast(interner) {
+        if is_cancelled(generation, current_gen) {
+            return Err(FsError::Cancelled);
+        }
+        if !entries.is_empty() && sink.send(entries).is_err() {
+            return Err(FsError::Cancelled);
+        }
+        return Ok(());
+    }
+
+    let is_windows_home = is_windows_home_clsid(parsing_name);
+    let mounted_drives_mask = if is_windows_home {
+        #[expect(
+            unsafe_code,
+            reason = "Checking mounted logical drive bitmask via GetLogicalDrives to filter dead Home entries"
+        )]
+        // SAFETY: `GetLogicalDrives` takes no pointers and is thread-safe.
+        unsafe {
+            GetLogicalDrives()
+        }
+    } else {
+        0
+    };
+
     let Some(_com) = ComApartmentGuard::init_sta() else {
         return Err(FsError::Win32 {
             api: "CoInitializeEx",
@@ -932,7 +1022,6 @@ pub fn stream_shell_namespace(
         });
     };
 
-    let is_recycle_bin = parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder");
     let folder_item: IShellItem = if is_recycle_bin {
         #[expect(
             unsafe_code,
@@ -1001,11 +1090,17 @@ pub fn stream_shell_namespace(
                 continue;
             };
             if let Some(entry) = build_shell_entry(&item, is_recycle_bin, false, interner) {
+                if is_windows_home && !shell_entry_target_exists(&entry, mounted_drives_mask) {
+                    continue;
+                }
                 pending.push(entry);
-                let flush_threshold = if first_batch_sent { 128 } else { 32 };
-                if pending.len() >= flush_threshold
-                    || last_flush.elapsed() >= Duration::from_millis(120)
-                {
+                let flush_threshold = if first_batch_sent { 128 } else { 12 };
+                let flush_delay = if first_batch_sent {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_millis(40)
+                };
+                if pending.len() >= flush_threshold || last_flush.elapsed() >= flush_delay {
                     let to_send = std::mem::take(&mut pending);
                     if sink.send(to_send).is_err() {
                         return Err(FsError::Cancelled);
@@ -1024,22 +1119,49 @@ pub fn stream_shell_namespace(
     Ok(())
 }
 
+fn is_windows_home_clsid(parsing_name: &str) -> bool {
+    let lower = parsing_name.to_ascii_lowercase();
+    lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+        || lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+}
+
+fn shell_entry_target_exists(entry: &ShellEntry, mounted_drives_mask: u32) -> bool {
+    let target = entry.parsing_name.as_str();
+    if !is_filesystem_parsing_name(target) {
+        return true;
+    }
+    let bytes = target.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let bit = bytes[0].to_ascii_uppercase() - b'A';
+        if (mounted_drives_mask & (1_u32 << bit)) == 0 {
+            return false;
+        }
+        return std::fs::symlink_metadata(target).is_ok();
+    }
+    true
+}
+
 static NETWORK_DISCOVERY_CACHE: OnceLock<Mutex<Vec<ShellEntry>>> = OnceLock::new();
 
 fn network_cache() -> &'static Mutex<Vec<ShellEntry>> {
     NETWORK_DISCOVERY_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+/// Clears the cached Network discovery entries so an explicit refresh (`F5`) forces fresh network
+/// enumeration.
+pub fn clear_network_discovery_cache() {
+    network_cache().lock().clear();
+}
+
 /// Fast multi-stage streaming enumeration for `shell:NetworkPlacesFolder`:
-/// 1. Instant pass (< 80ms): emits cached Network discoveries + `FOLDERID_ComputerFolder` media /
-///    network servers + `NetHood` shortcuts immediately so the view paints right away.
-/// 2. Active LAN SSDP `M-SEARCH` discovery (~0.3–1.4s) resolving every responding device UUID
-///    directly to its native Windows Shell `IShellItem`.
-/// 3. Background Windows Network folder enumeration (`IShellFolder::EnumObjects`) populating
-///    `NETWORK_DISCOVERY_CACHE` for SMB/WSD devices without stalling `"Loading..."` for 30s+.
+/// 1. Instant pass (< 1ms): emits cached Network discoveries immediately so the view paints
+///    without blocking.
+/// 2. Parallel background `ComputerFolder` + `NetHood` shortcut collection, active LAN SSDP
+///    `M-SEARCH` discovery, and full Windows Network folder enumeration (`IShellFolder::EnumObjects`)
+///    streaming entries live with a tight idle cutoff so the view never stalls in "Loading...".
 #[expect(
     clippy::too_many_lines,
-    reason = "Coordinates instant cache/ComputerFolder pass, active SSDP M-SEARCH, and background Network discovery"
+    reason = "Coordinates instant cache pass with parallel ComputerFolder, SSDP M-SEARCH, and Network folder discovery"
 )]
 fn stream_network_places(
     interner: &ExtInterner,
@@ -1047,22 +1169,14 @@ fn stream_network_places(
     current_gen: &AtomicU64,
     sink: &Sender<Vec<ShellEntry>>,
 ) -> Result<(), FsError> {
-    const NETWORK_TOTAL_BUDGET: Duration = Duration::from_secs(3);
-    const NETWORK_IDLE_AFTER_FOUND: Duration = Duration::from_millis(1200);
-    const NETWORK_POLL_SLICE: Duration = Duration::from_millis(50);
-
-    let Some(_com) = ComApartmentGuard::init_sta() else {
-        return Err(FsError::Win32 {
-            api: "CoInitializeEx",
-            code: 0,
-            path: Some(PathBuf::from("shell:NetworkPlacesFolder")),
-        });
-    };
+    const NETWORK_TOTAL_BUDGET: Duration = Duration::from_millis(1800);
+    const NETWORK_IDLE_AFTER_FOUND: Duration = Duration::from_millis(650);
+    const NETWORK_POLL_SLICE: Duration = Duration::from_millis(40);
 
     let mut seen_keys: HashSet<String> = HashSet::new();
     let mut initial_batch: Vec<ShellEntry> = Vec::new();
 
-    // Stage 1a: Instant in-memory cache from previous discoveries in this session (< 1ms).
+    // Stage 1: Instant in-memory cache from previous discoveries in this session (< 1ms).
     {
         let cached = network_cache().lock();
         for entry in cached.iter() {
@@ -1077,32 +1191,6 @@ fn stream_network_places(
         }
     }
 
-    // Stage 1b: Cached Media Servers & Network Locations already known to `FOLDERID_ComputerFolder`
-    // and `NetHood` (returns in < 80ms on Windows 11, making media servers browsable immediately).
-    let mut comp_locs = Vec::new();
-    let mut comp_seen = HashSet::new();
-    collect_computer_folder_network_locations(&mut comp_locs, &mut comp_seen);
-    collect_nethood_shortcuts(&mut comp_locs, &mut comp_seen);
-    for loc in comp_locs {
-        let name = loc.name;
-        let name_fold = CompactString::new(name.to_lowercase());
-        let entry = ShellEntry {
-            file: FileEntry {
-                name,
-                name_fold,
-                ext_id: ExtId::NONE,
-                size: 0,
-                modified_ns: 0,
-                created_ns: 0,
-                flags: EntryFlags::DIR,
-            },
-            parsing_name: loc.target,
-        };
-        if seen_keys.insert(network_entry_dedup_key(&entry)) {
-            initial_batch.push(entry);
-        }
-    }
-
     if is_cancelled(generation, current_gen) {
         return Err(FsError::Cancelled);
     }
@@ -1111,10 +1199,41 @@ fn stream_network_places(
         return Err(FsError::Cancelled);
     }
 
-    // Stage 2: Fast UDP SSDP M-SEARCH discovery (~300-1400ms) for LAN UPnP/DLNA Media Servers,
-    // Media Renderers, Smart TVs, and routers, resolving each discovered UUID directly to its
-    // native Windows Shell item so real Windows device icons and open/properties actions work!
     let (disc_tx, disc_rx) = unbounded::<ShellEntry>();
+
+    // Stage 2a: Off-thread ComputerFolder media servers & NetHood shortcuts.
+    let comp_tx = disc_tx.clone();
+    let _ = std::thread::Builder::new()
+        .name("explorer-net-comp".to_owned())
+        .spawn(move || {
+            let Some(_com) = ComApartmentGuard::init_sta() else {
+                return;
+            };
+            let mut comp_locs = Vec::new();
+            let mut comp_seen = HashSet::new();
+            collect_computer_folder_network_locations(&mut comp_locs, &mut comp_seen);
+            collect_nethood_shortcuts(&mut comp_locs, &mut comp_seen);
+            for loc in comp_locs {
+                let name = loc.name;
+                let name_fold = CompactString::new(name.to_lowercase());
+                let entry = ShellEntry {
+                    file: FileEntry {
+                        name,
+                        name_fold,
+                        ext_id: ExtId::NONE,
+                        size: 0,
+                        modified_ns: 0,
+                        created_ns: 0,
+                        flags: EntryFlags::DIR,
+                    },
+                    parsing_name: loc.target,
+                };
+                cache_network_entry(&entry);
+                let _ = comp_tx.send(entry);
+            }
+        });
+
+    // Stage 2b: Fast UDP SSDP M-SEARCH discovery for LAN UPnP/DLNA Media Servers, Smart TVs, and routers.
     let ssdp_tx = disc_tx.clone();
     let _ = std::thread::Builder::new()
         .name("explorer-ssdp-discover".to_owned())
@@ -1693,6 +1812,119 @@ pub fn list_windows_pinned_folders() -> Vec<PathBuf> {
     results
 }
 
+/// Discovers connected USB / OTG / MTP / PTP portable devices (phones, tablets, digital cameras,
+/// media players) exposed under Windows `This PC` (`FOLDERID_ComputerFolder`).
+#[must_use]
+pub fn list_portable_devices() -> Vec<PortableDevice> {
+    let mut devices = Vec::new();
+    let Some(_com) = ComApartmentGuard::init_sta() else {
+        return devices;
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Querying FOLDERID_ComputerFolder shell item to enumerate USB/OTG/MTP portable devices"
+    )]
+    // SAFETY: `FOLDERID_ComputerFolder` is a valid known-folder GUID.
+    let Ok(computer): windows::core::Result<IShellItem> =
+        (unsafe { SHGetKnownFolderItem(&FOLDERID_ComputerFolder, KF_FLAG_DEFAULT, None) })
+    else {
+        return devices;
+    };
+
+    #[expect(
+        unsafe_code,
+        reason = "Enumerating child items of Windows ComputerFolder via BHID_EnumItems"
+    )]
+    // SAFETY: `computer` is a valid `IShellItem` COM pointer and `BHID_EnumItems` is valid.
+    let Ok(enum_items): windows::core::Result<IEnumShellItems> =
+        (unsafe { computer.BindToHandler(None, &BHID_EnumItems) })
+    else {
+        return devices;
+    };
+
+    let mut seen = HashSet::new();
+    loop {
+        let mut batch: [Option<IShellItem>; 1] = [None];
+        let mut fetched = 0_u32;
+        #[expect(
+            unsafe_code,
+            reason = "Fetching next child IShellItem from ComputerFolder IEnumShellItems"
+        )]
+        // SAFETY: `batch` has length 1 and `fetched` is a valid stack output pointer.
+        let hr = unsafe { enum_items.Next(&mut batch, Some(&raw mut fetched)) };
+        if hr.is_err() || fetched == 0 {
+            break;
+        }
+        let Some(item) = batch[0].take() else {
+            break;
+        };
+
+        let Some(name) = shell_item_display_name(&item, SIGDN_NORMALDISPLAY) else {
+            continue;
+        };
+        let Some(parsing) = shell_item_display_name(&item, SIGDN_DESKTOPABSOLUTEPARSING) else {
+            continue;
+        };
+
+        #[expect(
+            unsafe_code,
+            reason = "Checking SFGAO_FILESYSTEM | SFGAO_FOLDER attributes on ComputerFolder child"
+        )]
+        // SAFETY: `item` is a valid `IShellItem` COM pointer.
+        let attrs = unsafe { item.GetAttributes(SFGAO_FILESYSTEM | SFGAO_FOLDER) }
+            .unwrap_or(SFGAO_FLAGS(0));
+        let is_fs = (attrs & SFGAO_FILESYSTEM) == SFGAO_FILESYSTEM;
+        let is_folder = (attrs & SFGAO_FOLDER) == SFGAO_FOLDER;
+
+        if is_portable_device_item(&parsing, is_fs, is_folder)
+            && seen.insert(parsing.to_ascii_lowercase())
+        {
+            devices.push(PortableDevice {
+                name: CompactString::new(&name),
+                parsing_name: parsing,
+            });
+        }
+    }
+
+    devices
+}
+
+fn is_portable_device_item(parsing: &str, is_fs: bool, is_folder: bool) -> bool {
+    if is_drive_root_str(parsing) {
+        return false;
+    }
+    let lower = parsing.to_ascii_lowercase();
+    // Explicit Windows Portable Device (WPD / MTP / PTP / USB / OTG) device interface paths.
+    if lower.contains(r"\\?\usb#")
+        || lower.contains("wpdbusenum")
+        || lower.contains(r"\\?\swd#")
+        || lower.contains(r"\\?\umb#")
+        || lower.contains(r"\\?\hid#")
+    {
+        return true;
+    }
+    if is_fs || !is_folder {
+        return false;
+    }
+    // Exclude network shares, web/FTP locations, and UPnP/DLNA media servers (`uuid:...`).
+    if lower.starts_with(r"\\")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("dav://")
+        || lower.contains("uuid:")
+    {
+        return false;
+    }
+    // Exclude Windows 10/11 built-in known user folders that occasionally appear under ComputerFolder
+    // as CLSID namespace extensions (`::{...}` without a device path suffix).
+    if lower.starts_with("::{") && !lower.contains('\\') {
+        return false;
+    }
+    false
+}
+
 /// Discovers Windows "Network locations" (mapped network drives, Windows Explorer Network
 /// Shortcuts in `NetHood`, and shell network/media locations under "This PC").
 #[must_use]
@@ -1800,6 +2032,10 @@ fn collect_computer_folder_network_locations(
         };
 
         if is_non_network_drive_root(&parsing) {
+            continue;
+        }
+        // Keep USB / OTG / MTP / PTP portable devices in `This PC -> Portable Devices`, not Network.
+        if is_portable_device_item(&parsing, false, true) {
             continue;
         }
 

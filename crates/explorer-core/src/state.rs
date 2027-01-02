@@ -9,7 +9,7 @@ use explorer_fs::Location;
 
 use crate::error::CoreError;
 use crate::settings::{AppSettings, ViewMode};
-use crate::sort::{SortColumn, SortDirection};
+use crate::sort::{GroupBy, SortColumn, SortDirection};
 
 /// Maximum number of entries retained in a tab's back or forward navigation stack.
 pub const MAX_HISTORY_LEN: usize = 64;
@@ -84,6 +84,8 @@ pub struct TabState {
     pub sort_column: SortColumn,
     /// Active sort ordering direction for directory entries in this tab.
     pub sort_direction: SortDirection,
+    /// Active Windows-style grouping criterion for directory entries in this tab.
+    pub group_by: GroupBy,
     /// Active layout mode for directory entries in this tab.
     pub view_mode: ViewMode,
     selection: Vec<usize>,
@@ -91,16 +93,37 @@ pub struct TabState {
 }
 
 impl TabState {
-    /// Creates a new tab rooted at `location` with default sorting (`Name`, `Ascending`).
+    /// Creates a new tab rooted at `location` with default sorting (`Name`, `Ascending`, no grouping).
     #[must_use]
     pub const fn new(id: TabId, location: Location, view_mode: ViewMode) -> Self {
+        Self::new_with_sort_and_group(
+            id,
+            location,
+            view_mode,
+            SortColumn::Name,
+            SortDirection::Ascending,
+            GroupBy::None,
+        )
+    }
+
+    /// Creates a new tab rooted at `location` with explicit sort column, direction, and grouping.
+    #[must_use]
+    pub const fn new_with_sort_and_group(
+        id: TabId,
+        location: Location,
+        view_mode: ViewMode,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
+        group_by: GroupBy,
+    ) -> Self {
         Self {
             id,
             location,
             back_stack: VecDeque::new(),
             forward_stack: VecDeque::new(),
-            sort_column: SortColumn::Name,
-            sort_direction: SortDirection::Ascending,
+            sort_column,
+            sort_direction,
+            group_by,
             view_mode,
             selection: Vec::new(),
             generation: 1,
@@ -359,8 +382,35 @@ impl WindowState {
     /// Appends a new tab at `location` with `default_view`, activates it, and returns its
     /// [`TabId`].
     pub fn open_tab(&mut self, location: Location, default_view: ViewMode, tab_id: TabId) -> TabId {
-        self.tabs
-            .push(TabState::new(tab_id, location, default_view));
+        self.open_tab_with_defaults(
+            location,
+            default_view,
+            SortColumn::Name,
+            SortDirection::Ascending,
+            GroupBy::None,
+            tab_id,
+        )
+    }
+
+    /// Appends a new tab at `location` with explicit view, sort, and grouping defaults, activates
+    /// it, and returns its [`TabId`].
+    pub fn open_tab_with_defaults(
+        &mut self,
+        location: Location,
+        default_view: ViewMode,
+        sort_column: SortColumn,
+        sort_direction: SortDirection,
+        group_by: GroupBy,
+        tab_id: TabId,
+    ) -> TabId {
+        self.tabs.push(TabState::new_with_sort_and_group(
+            tab_id,
+            location,
+            default_view,
+            sort_column,
+            sort_direction,
+            group_by,
+        ));
         self.active_tab = self.tabs.len().saturating_sub(1);
         tab_id
     }
@@ -513,7 +563,14 @@ impl AppState {
     pub fn open_window(&mut self, initial_location: Location) -> WindowId {
         let window_id = WindowId(next_monotonic_id(&mut self.next_window_id));
         let tab_id = TabId(next_monotonic_id(&mut self.next_tab_id));
-        let initial_tab = TabState::new(tab_id, initial_location, self.settings.default_view);
+        let initial_tab = TabState::new_with_sort_and_group(
+            tab_id,
+            initial_location,
+            self.settings.default_view,
+            self.settings.default_sort_column,
+            self.settings.default_sort_direction,
+            self.settings.default_group_by,
+        );
         self.windows.push(WindowState::new(window_id, initial_tab));
         self.focused_window = Some(window_id);
         window_id
@@ -574,11 +631,21 @@ impl AppState {
         location: Location,
     ) -> Result<TabId, CoreError> {
         let default_view = self.settings.default_view;
+        let sort_col = self.settings.default_sort_column;
+        let sort_dir = self.settings.default_sort_direction;
+        let group_by = self.settings.default_group_by;
         let Some(window) = self.windows.iter_mut().find(|win| win.id == window_id) else {
             return Err(CoreError::InvalidWindow(window_id));
         };
         let tab_id = TabId(next_monotonic_id(&mut self.next_tab_id));
-        Ok(window.open_tab(location, default_view, tab_id))
+        Ok(window.open_tab_with_defaults(
+            location,
+            default_view,
+            sort_col,
+            sort_dir,
+            group_by,
+            tab_id,
+        ))
     }
 
     /// Replaces all tabs in `window_id` with newly allocated [`TabState`] entries (used when
@@ -590,24 +657,31 @@ impl AppState {
     pub fn replace_window_tabs(
         &mut self,
         window_id: WindowId,
-        specs: &[(Location, ViewMode, SortColumn, SortDirection)],
+        specs: &[(Location, ViewMode, SortColumn, SortDirection, GroupBy)],
         active_tab_index: usize,
     ) -> Result<(), CoreError> {
         let mut new_tabs = Vec::with_capacity(specs.len().max(1));
         if specs.is_empty() {
             let tab_id = TabId(next_monotonic_id(&mut self.next_tab_id));
-            new_tabs.push(TabState::new(
+            new_tabs.push(TabState::new_with_sort_and_group(
                 tab_id,
                 Location::ThisPc,
                 self.settings.default_view,
+                self.settings.default_sort_column,
+                self.settings.default_sort_direction,
+                self.settings.default_group_by,
             ));
         } else {
-            for (loc, view, col, dir) in specs {
+            for (loc, view, col, dir, group) in specs {
                 let tab_id = TabId(next_monotonic_id(&mut self.next_tab_id));
-                let mut tab = TabState::new(tab_id, loc.clone(), *view);
-                tab.sort_column = *col;
-                tab.sort_direction = *dir;
-                new_tabs.push(tab);
+                new_tabs.push(TabState::new_with_sort_and_group(
+                    tab_id,
+                    loc.clone(),
+                    *view,
+                    *col,
+                    *dir,
+                    *group,
+                ));
             }
         }
         let Some(window) = self.windows.iter_mut().find(|win| win.id == window_id) else {
@@ -722,6 +796,28 @@ fn parent_location(location: &Location) -> Option<Location> {
             Some(Location::ZipArchive {
                 archive_path: archive_path.clone(),
                 inner_dir: CompactString::new(parent_inner),
+            })
+        }
+        Location::Remote {
+            scheme,
+            host,
+            port,
+            username,
+            path,
+        } => {
+            let trimmed = path.trim_end_matches('/');
+            if trimmed.is_empty() {
+                return Some(Location::ThisPc);
+            }
+            let parent_path = trimmed
+                .rfind('/')
+                .map_or("/", |idx| if idx == 0 { "/" } else { &trimmed[..idx] });
+            Some(Location::Remote {
+                scheme: *scheme,
+                host: host.clone(),
+                port: *port,
+                username: username.clone(),
+                path: CompactString::new(parent_path),
             })
         }
     }

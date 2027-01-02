@@ -3,12 +3,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write as _;
 use std::num::NonZeroUsize;
 use std::ops::Range;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,35 +13,41 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 
 use explorer_core::{
-    Locale, ShortcutAction, SortColumn, SortDirection, TextKey, ViewMode, format_bytes, tr,
+    GroupBy, Locale, ShortcutAction, SortColumn, SortDirection, TextKey, ViewMode, civil_from_days,
+    compute_entry_groups, format_bytes, tr,
 };
 use explorer_fs::{
     EntryFlags, ExtId, ExtInterner, FileEntry, IconCache, Location, RgbaImage, ThumbnailCache,
-    is_per_file_icon_ext,
+    is_per_file_icon_ext, local_utc_offset_secs,
 };
 use explorer_search::{SearchHit, fold_search_text};
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AnyElement, App, AppContext, Context, Entity, FocusHandle, ImageSource, InteractiveElement,
-    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ObjectFit,
-    ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent, SharedString, Size,
-    StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window, actions,
-    deferred, div, img, px, rgb, rgba, uniform_list,
+    IntoElement, KeyBinding, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseDownEvent,
+    MouseMoveEvent, ObjectFit, ParentElement, Pixels, Point, Render, RenderImage, ScrollEvent,
+    SharedString, StatefulInteractiveElement, Styled, StyledImage, UniformListScrollHandle, Window,
+    actions, div, img, list, px, rgb, rgba, uniform_list,
 };
 use image::{Frame, ImageBuffer, Rgba};
 use lru::LruCache;
-use serde::Serialize;
 
+#[cfg(test)]
+pub use crate::context_menu::run_shell_menu_command;
+pub use crate::context_menu::{
+    ContextMenuAction, ContextMenuProps, ContextMenuState, ShellMenuRequestPayload,
+    ShellPropertiesRequestPayload, open_in_powershell, open_in_terminal,
+    render_context_menu_overlay, run_shell_menu_helper, spawn_shell_properties_helper,
+};
 use crate::icons::{AppIcon, palette, render_icon, render_tinted_badge};
 use crate::theme::FluentTheme;
+use crate::ui_shared::themed_inline_input;
 
 const DETAILS_ROW_HEIGHT: f32 = 28.0;
 const LIST_ROW_HEIGHT: f32 = 26.0;
 const LARGE_ICON_GAP: f32 = 12.0;
 const THUMBNAIL_EDGE_PX: u32 = 160;
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 const RENDER_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_PATH_ICON_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
 const RENDER_THUMB_CACHE_CAP: NonZeroUsize = NonZeroUsize::MIN.saturating_add(255);
@@ -354,180 +357,6 @@ pub fn filename_stem_selection_range(name: &str, is_dir: bool) -> Range<usize> {
     }
 }
 
-/// JSON request payload sent to `explorer-shell-helper.exe` on standard input.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
-pub struct ShellMenuRequestPayload {
-    /// Owner window handle (`HWND` as `isize`).
-    pub owner_hwnd: isize,
-    /// Horizontal screen coordinate in physical pixels.
-    pub screen_x: i32,
-    /// Vertical screen coordinate in physical pixels.
-    pub screen_y: i32,
-    /// Target filesystem paths for the classic Windows Shell context menu.
-    pub paths: Vec<PathBuf>,
-    /// Whether the classic Windows Shell menu should render in Windows Dark Mode.
-    pub dark_mode: bool,
-}
-
-/// Executes a prepared `explorer-shell-helper` [`Command`] with `payload` piped to stdin.
-///
-/// Maps spawn failures, I/O errors, or non-zero child exit codes to a non-fatal `Err(String)`
-/// and logs a warning without panicking.
-///
-/// # Errors
-///
-/// Returns an `Err(String)` if spawning fails, writing stdin fails, or the child exits non-zero.
-pub fn run_shell_menu_command(
-    cmd: &mut Command,
-    payload: &ShellMenuRequestPayload,
-) -> Result<(), String> {
-    let json = serde_json::to_string(payload)
-        .map_err(|err| format!("failed to serialize shell menu request: {err}"))?;
-
-    let mut child = cmd
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|err| format!("failed to spawn explorer-shell-helper: {err}"))?;
-
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(err) = stdin.write_all(json.as_bytes())
-    {
-        tracing::warn!(
-            ?err,
-            "failed to write request JSON to explorer-shell-helper"
-        );
-        return Err(format!("failed to write request JSON: {err}"));
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("failed waiting for explorer-shell-helper: {err}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        tracing::warn!(
-            code = output.status.code(),
-            stderr = %stderr.trim(),
-            "explorer-shell-helper exited with non-zero status"
-        );
-        return Err(format!(
-            "explorer-shell-helper exited with status {:?}",
-            output.status.code()
-        ));
-    }
-
-    Ok(())
-}
-
-/// Executes `explorer-shell-helper.exe` synchronously (intended for background executors)
-/// returning when the classic Windows Shell context menu finishes.
-pub fn run_shell_menu_helper(payload: &ShellMenuRequestPayload) {
-    if payload.paths.is_empty() {
-        return;
-    }
-    let helper_exe = resolve_shell_helper_path();
-    let mut cmd = Command::new(&helper_exe);
-    if let Err(err) = run_shell_menu_command(&mut cmd, payload) {
-        tracing::warn!(%err, helper = %helper_exe.display(), "shell context menu helper failed");
-    }
-}
-
-fn resolve_shell_helper_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join("explorer-shell-helper.exe");
-        if sibling.is_file() {
-            return sibling;
-        }
-    }
-    PathBuf::from("explorer-shell-helper.exe")
-}
-
-/// Opens `dir` in Windows Terminal (`wt.exe`), falling back to a new PowerShell or `cmd.exe`
-/// console window (`CREATE_NEW_CONSOLE`) so it always launches reliably from a GUI subsystem app.
-pub fn open_in_terminal(dir: &Path) {
-    let target_dir = if dir.is_dir() {
-        dir
-    } else {
-        dir.parent().unwrap_or(dir)
-    };
-    let raw = target_dir.to_string_lossy();
-    let trimmed = raw.trim_end_matches('\\');
-    let wt_arg = if trimmed.len() == 2 && trimmed.ends_with(':') {
-        format!("{trimmed}\\.")
-    } else {
-        trimmed.to_owned()
-    };
-
-    if Command::new("wt.exe")
-        .arg("-d")
-        .arg(&wt_arg)
-        .current_dir(target_dir)
-        .spawn()
-        .is_ok()
-    {
-        return;
-    }
-
-    if Command::new("powershell.exe")
-        .arg("-NoExit")
-        .current_dir(target_dir)
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
-        .is_ok()
-    {
-        return;
-    }
-
-    if let Err(err) = Command::new("cmd.exe")
-        .arg("/K")
-        .current_dir(target_dir)
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
-    {
-        tracing::warn!(?err, path = %target_dir.display(), "failed to launch terminal");
-    }
-}
-
-/// Returns the path to Visual Studio Code if present on `PATH` or in `%LOCALAPPDATA%`.
-#[must_use]
-pub fn find_vscode_executable() -> Option<PathBuf> {
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            for candidate in ["Code.exe", "code.cmd"] {
-                let full = dir.join(candidate);
-                if full.is_file() {
-                    return Some(full);
-                }
-            }
-        }
-    }
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        let user_install = PathBuf::from(local_app_data)
-            .join("Programs")
-            .join("Microsoft VS Code")
-            .join("Code.exe");
-        if user_install.is_file() {
-            return Some(user_install);
-        }
-    }
-    None
-}
-
-/// Opens `target` in Visual Studio Code if installed.
-pub fn open_in_vscode(target: &Path) {
-    let Some(exe) = find_vscode_executable() else {
-        return;
-    };
-    if let Err(err) = Command::new(&exe).arg(target).spawn() {
-        tracing::warn!(?err, exe = %exe.display(), target = %target.display(), "failed to launch VS Code");
-    }
-}
-
 /// Reversible file operation stored on the per-window `Ctrl+Z` undo stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UndoAction {
@@ -543,15 +372,12 @@ pub enum UndoAction {
         /// `(original_src, moved_dst)` pairs recorded when the move succeeded.
         moves: Vec<(PathBuf, PathBuf)>,
     },
-}
-
-/// Floating GPUI context menu state.
-#[derive(Debug, Clone)]
-pub struct ContextMenuState {
-    /// Window-relative anchor position where the menu was opened.
-    pub position: Point<Pixels>,
-    /// Index of the right-clicked entry, or `None` when right-clicking background space.
-    pub target_index: Option<usize>,
+    /// Reverts a Recycle Bin deletion by restoring the matching `$Recycle.Bin` entry back to its
+    /// original path (with elevated Shell fallback for protected folders such as `System32`).
+    Recycle {
+        /// Original filesystem paths that were sent to the Recycle Bin.
+        orig_paths: Vec<PathBuf>,
+    },
 }
 
 type RenderIconLru = Rc<RefCell<LruCache<(ExtId, bool), Arc<RenderImage>>>>;
@@ -631,31 +457,6 @@ pub fn rgba_to_render_image(src: &RgbaImage) -> Option<Arc<RenderImage>> {
     let buf: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_raw(src.width, src.height, bgra)?;
     let frame = Frame::new(buf);
     Some(Arc::new(RenderImage::new(vec![frame])))
-}
-
-/// Context menu action dispatched from the GPUI floating context menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContextMenuAction {
-    Open,
-    OpenInNewTab,
-    OpenInSplitPane,
-    OpenFileLocation,
-    CopyPath,
-    ExtractHere,
-    Cut,
-    Copy,
-    Paste,
-    Rename,
-    Delete,
-    DeletePermanent,
-    RestoreItem,
-    EmptyRecycleBin,
-    OpenInTerminal,
-    OpenInVsCode,
-    PinToggle,
-    AiOrganize,
-    Properties,
-    WindowsShellMenu,
 }
 
 /// Timeout after which incremental type-ahead prefix typing resets to a fresh search.
@@ -814,6 +615,8 @@ pub type ZoomDeltaCallback = Box<dyn Fn(i8, &mut Window, &mut App)>;
 pub type DropIntoFolderCallback = Box<dyn Fn(PathBuf, DraggedEntries, bool, &mut Window, &mut App)>;
 /// Callback invoked to open an Access Denied folder as Administrator.
 pub type OpenAsAdminCallback = Box<dyn Fn(&mut Window, &mut App)>;
+/// Callback invoked when the user clicks a Windows-style group header to collapse/expand it.
+pub type ToggleGroupCallback = Box<dyn Fn(CompactString, &mut Window, &mut App)>;
 
 /// Callbacks connecting [`FileListState`] rendering to [`crate::shell::ExplorerWindow`].
 #[expect(
@@ -827,6 +630,7 @@ pub struct FileListCallbacks {
     pub on_open_index: OpenIndexCallback,
     pub on_open_context_menu: OpenContextMenuCallback,
     pub on_sort_column: SortColumnCallback,
+    pub on_toggle_group: ToggleGroupCallback,
     pub on_request_icon: RequestIconCallback,
     pub on_request_large_icon: RequestIconCallback,
     pub on_request_path_icon: RequestPathIconCallback,
@@ -854,9 +658,13 @@ pub type PendingDragCell = Rc<Cell<Option<(usize, Point<Pixels>)>>>;
 pub type MarqueeCell = Rc<RefCell<Option<MarqueeSelection>>>;
 
 /// View-local UI state for one virtualized file list pane (scroll handle, focus, inline rename,
-/// context menu, selection anchor, rubber-band marquee, zoom step, type-ahead buffer, and undo stack).
+/// context menu, selection anchor, rubber-band marquee, zoom step, type-ahead buffer, collapsed
+/// group headers, and undo stack).
 pub struct FileListState {
     pub scroll_handle: UniformListScrollHandle,
+    pub grouped_grid_list: ListState,
+    pub grouped_grid_layout: Cell<(usize, u8, usize)>,
+    pub collapsed_groups: HashSet<CompactString>,
     pub focus_handle: FocusHandle,
     pub selection_anchor: Option<usize>,
     pub renaming_index: Option<usize>,
@@ -877,6 +685,9 @@ impl FileListState {
     pub fn new(rename_input: Entity<InputState>, focus_handle: FocusHandle) -> Self {
         Self {
             scroll_handle: UniformListScrollHandle::new(),
+            grouped_grid_list: ListState::new(0, ListAlignment::Top, px(240.0)),
+            grouped_grid_layout: Cell::new((0, 0, 0)),
+            collapsed_groups: HashSet::new(),
             focus_handle,
             selection_anchor: None,
             renaming_index: None,
@@ -1097,6 +908,10 @@ impl FileListRenderCaches {
 }
 
 /// Snapshot of view properties needed to render one virtualized file list pane.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent per-pane render capability flags passed to virtualized file list"
+)]
 pub struct FileListRenderProps<'a> {
     pub pane_idx: usize,
     pub pane_id: u64,
@@ -1111,9 +926,11 @@ pub struct FileListRenderProps<'a> {
     pub zoom_step: u8,
     pub sort_column: SortColumn,
     pub sort_direction: SortDirection,
+    pub group_by: GroupBy,
     pub is_loading: bool,
     pub load_error: Option<&'a str>,
     pub load_error_is_access_denied: bool,
+    pub show_file_extensions: bool,
     pub search_active: bool,
     pub search_hits: &'a Arc<Vec<SearchHit>>,
     pub search_root: Option<&'a Path>,
@@ -1123,24 +940,165 @@ pub struct FileListRenderProps<'a> {
     pub locale: Locale,
 }
 
+/// Formats an entry's display label respecting the user's "Show File Extensions" preference.
+///
+/// Directories and dotfiles (such as `.gitignore`) always keep their full name.
+#[must_use]
+fn display_entry_name(entry: &FileEntry, show_extensions: bool) -> String {
+    if show_extensions || entry.flags.is_dir() {
+        return entry.name.to_string();
+    }
+    let name = entry.name.as_str();
+    if let Some(dot) = name.rfind('.')
+        && dot > 0
+        && dot + 1 < name.len()
+    {
+        return name[..dot].to_owned();
+    }
+    name.to_owned()
+}
+
+const GROUP_HEADER_HEIGHT: f32 = 36.0;
+
+#[derive(Debug, Clone)]
+enum VisualRow {
+    GroupHeader {
+        id: CompactString,
+        label: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Entry(usize),
+}
+
+#[derive(Debug, Clone)]
+enum GridVisualRow {
+    GroupHeader {
+        id: CompactString,
+        label: String,
+        count: usize,
+        collapsed: bool,
+    },
+    TileRow {
+        start: usize,
+        end: usize,
+    },
+}
+
+fn effective_group_by_for_location(location: &Location, group_by: GroupBy) -> GroupBy {
+    // Network discovery devices lack file modification timestamps; avoid showing a redundant
+    // single "Unspecified" date group on `shell:NetworkPlacesFolder`.
+    if group_by == GroupBy::DateModified
+        && matches!(
+            location,
+            Location::Shell { parsing_name, .. }
+                if parsing_name.eq_ignore_ascii_case("shell:NetworkPlacesFolder")
+        )
+    {
+        return GroupBy::None;
+    }
+    group_by
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
+}
+
+fn build_visual_rows(
+    entries: &[FileEntry],
+    group_by: GroupBy,
+    collapsed_groups: &HashSet<CompactString>,
+    interner: &ExtInterner,
+    locale: Locale,
+) -> Arc<Vec<VisualRow>> {
+    if group_by == GroupBy::None || entries.is_empty() {
+        return Arc::new((0..entries.len()).map(VisualRow::Entry).collect());
+    }
+    let groups = compute_entry_groups(
+        entries,
+        group_by,
+        interner,
+        locale,
+        current_unix_secs(),
+        local_utc_offset_secs(),
+    );
+    let mut rows = Vec::with_capacity(entries.len() + groups.len());
+    for g in groups {
+        let collapsed = collapsed_groups.contains(&g.id);
+        let count = g.range.len();
+        rows.push(VisualRow::GroupHeader {
+            id: g.id,
+            label: g.label,
+            count,
+            collapsed,
+        });
+        if !collapsed {
+            rows.extend(g.range.map(VisualRow::Entry));
+        }
+    }
+    Arc::new(rows)
+}
+
+fn build_grid_visual_rows(
+    entries: &[FileEntry],
+    group_by: GroupBy,
+    collapsed_groups: &HashSet<CompactString>,
+    columns: usize,
+    interner: &ExtInterner,
+    locale: Locale,
+) -> Arc<Vec<GridVisualRow>> {
+    let cols = columns.max(1);
+    let groups = compute_entry_groups(
+        entries,
+        group_by,
+        interner,
+        locale,
+        current_unix_secs(),
+        local_utc_offset_secs(),
+    );
+    let mut rows = Vec::with_capacity(groups.len() + entries.len().div_ceil(cols));
+    for g in groups {
+        let collapsed = collapsed_groups.contains(&g.id);
+        let count = g.range.len();
+        rows.push(GridVisualRow::GroupHeader {
+            id: g.id,
+            label: g.label,
+            count,
+            collapsed,
+        });
+        if !collapsed {
+            let mut cur = g.range.start;
+            while cur < g.range.end {
+                let end = (cur + cols).min(g.range.end);
+                rows.push(GridVisualRow::TileRow { start: cur, end });
+                cur = end;
+            }
+        }
+    }
+    Arc::new(rows)
+}
+
 /// Computes the entry indices intersected by a marquee selection rectangle in window coordinates.
 #[allow(clippy::too_many_arguments)]
 fn compute_marquee_hit_indices(
     anchor: Point<Pixels>,
     current: Point<Pixels>,
     list_bounds: gpui_kit::Bounds<Pixels>,
-    scroll_offset: Point<Pixels>,
+    scroll_y: f32,
     view_mode: ViewMode,
     zoom_metrics: ZoomMetrics,
     viewport_width: Pixels,
     entry_count: usize,
+    visual_rows: Option<&[VisualRow]>,
+    grid_rows: Option<&[GridVisualRow]>,
 ) -> Vec<usize> {
     if entry_count == 0 {
         return Vec::new();
     }
     let origin_x = f32::from(list_bounds.origin.x);
     let origin_y = f32::from(list_bounds.origin.y);
-    let scroll_y = -f32::from(scroll_offset.y);
 
     let sel_left = f32::from(anchor.x).min(f32::from(current.x)) - origin_x;
     let sel_right = f32::from(anchor.x).max(f32::from(current.x)) - origin_x;
@@ -1159,31 +1117,68 @@ fn compute_marquee_hit_indices(
             let first = (sel_top / row_h).floor().max(0.0) as usize;
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
             let last = (sel_bottom / row_h).floor().max(0.0) as usize;
-            if sel_bottom >= 0.0 && first < entry_count {
+            if let Some(rows) = visual_rows {
+                if sel_bottom >= 0.0 && first < rows.len() {
+                    let end = last.min(rows.len().saturating_sub(1));
+                    for row in &rows[first..=end] {
+                        if let VisualRow::Entry(idx) = *row {
+                            hits.push(idx);
+                        }
+                    }
+                }
+            } else if sel_bottom >= 0.0 && first < entry_count {
                 let end = last.min(entry_count.saturating_sub(1));
                 hits.extend(first..=end);
             }
         }
         ViewMode::LargeIcons => {
-            let cols =
-                compute_grid_columns_for_tile(f32::from(viewport_width), zoom_metrics.tile_width);
-            let row_h = zoom_metrics.row_height;
             let stride_x = zoom_metrics.tile_width + LARGE_ICON_GAP;
-            for idx in 0..entry_count {
-                let r = idx / cols;
-                let c = idx % cols;
-                #[allow(clippy::cast_precision_loss)]
-                let tile_left = 12.0 + (c as f32) * stride_x;
-                let tile_right = tile_left + zoom_metrics.tile_width;
-                #[allow(clippy::cast_precision_loss)]
-                let tile_top = 6.0 + (r as f32) * row_h;
-                let tile_bottom = tile_top + zoom_metrics.tile_height;
-                if tile_right >= sel_left
-                    && tile_left <= sel_right
-                    && tile_bottom >= sel_top
-                    && tile_top <= sel_bottom
-                {
-                    hits.push(idx);
+            if let Some(rows) = grid_rows {
+                let mut y = 0.0_f32;
+                for row in rows {
+                    match row {
+                        GridVisualRow::GroupHeader { .. } => {
+                            y += GROUP_HEADER_HEIGHT;
+                        }
+                        GridVisualRow::TileRow { start, end } => {
+                            let tile_top = y + 6.0;
+                            let tile_bottom = tile_top + zoom_metrics.tile_height;
+                            if tile_bottom >= sel_top && tile_top <= sel_bottom {
+                                for (c, idx) in (*start..*end).enumerate() {
+                                    #[allow(clippy::cast_precision_loss)]
+                                    let tile_left = 12.0 + (c as f32) * stride_x;
+                                    let tile_right = tile_left + zoom_metrics.tile_width;
+                                    if tile_right >= sel_left && tile_left <= sel_right {
+                                        hits.push(idx);
+                                    }
+                                }
+                            }
+                            y += zoom_metrics.row_height;
+                        }
+                    }
+                }
+            } else {
+                let cols = compute_grid_columns_for_tile(
+                    f32::from(viewport_width),
+                    zoom_metrics.tile_width,
+                );
+                let row_h = zoom_metrics.row_height;
+                for idx in 0..entry_count {
+                    let r = idx / cols;
+                    let c = idx % cols;
+                    #[allow(clippy::cast_precision_loss)]
+                    let tile_left = 12.0 + (c as f32) * stride_x;
+                    let tile_right = tile_left + zoom_metrics.tile_width;
+                    #[allow(clippy::cast_precision_loss)]
+                    let tile_top = 6.0 + (r as f32) * row_h;
+                    let tile_bottom = tile_top + zoom_metrics.tile_height;
+                    if tile_right >= sel_left
+                        && tile_left <= sel_right
+                        && tile_bottom >= sel_top
+                        && tile_top <= sel_bottom
+                    {
+                        hits.push(idx);
+                    }
                 }
             }
         }
@@ -1217,7 +1212,10 @@ pub fn render_file_list(
     let marquee_down = Rc::clone(&state.marquee);
     let marquee_move = Rc::clone(&state.marquee);
     let marquee_up = Rc::clone(&state.marquee);
+    let marquee_up_out = Rc::clone(&state.marquee);
+    let has_load_error = props.load_error.is_some();
     let scroll_for_marquee = state.scroll_handle.clone();
+    let grouped_list_for_marquee = state.grouped_grid_list.clone();
     let base_sel_snapshot = props.selection.to_vec();
     let entry_count = if props.search_active {
         props.search_hits.len()
@@ -1229,7 +1227,47 @@ pub fn render_file_list(
     } else {
         props.view_mode
     };
+    let effective_group = if props.search_active {
+        GroupBy::None
+    } else {
+        effective_group_by_for_location(props.location, props.group_by)
+    };
     let viewport_width = props.viewport_width;
+    let grid_metrics = zoom_step_metrics(props.zoom_step.max(2));
+    let grid_columns =
+        compute_grid_columns_for_tile(f32::from(viewport_width), grid_metrics.tile_width);
+    let visual_rows: Option<Arc<Vec<VisualRow>>> = if !props.search_active
+        && matches!(effective_view_mode, ViewMode::Details | ViewMode::List)
+        && effective_group != GroupBy::None
+    {
+        Some(build_visual_rows(
+            props.entries,
+            effective_group,
+            &state.collapsed_groups,
+            props.interner,
+            props.locale,
+        ))
+    } else {
+        None
+    };
+    let grid_visual_rows: Option<Arc<Vec<GridVisualRow>>> = if !props.search_active
+        && effective_view_mode == ViewMode::LargeIcons
+        && effective_group != GroupBy::None
+    {
+        Some(build_grid_visual_rows(
+            props.entries,
+            effective_group,
+            &state.collapsed_groups,
+            grid_columns,
+            props.interner,
+            props.locale,
+        ))
+    } else {
+        None
+    };
+    let use_grouped_grid = grid_visual_rows.is_some();
+    let visual_rows_for_marquee = visual_rows.clone();
+    let grid_rows_for_marquee = grid_visual_rows.clone();
     let pane_fs_dir = match props.location {
         Location::Fs(p) => Some(p.clone()),
         _ => None,
@@ -1263,6 +1301,10 @@ pub fn render_file_list(
         .on_mouse_down(
             MouseButton::Left,
             move |event: &MouseDownEvent, window, cx| {
+                if has_load_error || entry_count == 0 {
+                    *marquee_down.borrow_mut() = None;
+                    return;
+                }
                 let additive = event.modifiers.control;
                 *marquee_down.borrow_mut() = Some(MarqueeSelection {
                     anchor: event.position,
@@ -1298,8 +1340,15 @@ pub fn render_file_list(
                 window.refresh();
             }
         })
+        .on_mouse_up_out(MouseButton::Left, move |_, window, _| {
+            if marquee_up_out.borrow_mut().take().is_some() {
+                window.refresh();
+            }
+        })
         .on_mouse_move(move |event: &MouseMoveEvent, window, cx| {
-            if event.pressed_button == Some(MouseButton::Left) {
+            let btn_pressed = event.pressed_button == Some(MouseButton::Left)
+                && explorer_fs::is_left_mouse_button_down();
+            if btn_pressed && !has_load_error {
                 let next_indices = {
                     let mut guard = marquee_move.borrow_mut();
                     if let Some(m) = guard.as_mut() {
@@ -1310,18 +1359,38 @@ pub fn render_file_list(
                             m.active = true;
                         }
                         if m.active {
-                            let base = &scroll_for_marquee.0.borrow().base_handle;
-                            let list_bounds = base.bounds();
-                            let scroll_offset = base.offset();
+                            let (list_bounds, scroll_y) = if use_grouped_grid {
+                                let bounds = grouped_list_for_marquee.viewport_bounds();
+                                let top = grouped_list_for_marquee.logical_scroll_top();
+                                let mut acc = 0.0_f32;
+                                if let Some(rows) = grid_rows_for_marquee.as_deref() {
+                                    for row in rows.iter().take(top.item_ix) {
+                                        acc += match row {
+                                            GridVisualRow::GroupHeader { .. } => {
+                                                GROUP_HEADER_HEIGHT
+                                            }
+                                            GridVisualRow::TileRow { .. } => {
+                                                grid_metrics.row_height
+                                            }
+                                        };
+                                    }
+                                }
+                                (bounds, acc + f32::from(top.offset_in_item))
+                            } else {
+                                let base = &scroll_for_marquee.0.borrow().base_handle;
+                                (base.bounds(), -f32::from(base.offset().y))
+                            };
                             let mut hits = compute_marquee_hit_indices(
                                 m.anchor,
                                 m.current,
                                 list_bounds,
-                                scroll_offset,
+                                scroll_y,
                                 effective_view_mode,
                                 zoom_metrics,
                                 viewport_width,
                                 entry_count,
+                                visual_rows_for_marquee.as_deref().map(Vec::as_slice),
+                                grid_rows_for_marquee.as_deref().map(Vec::as_slice),
                             );
                             if m.additive {
                                 hits.extend(m.base_selection.iter().copied());
@@ -1634,6 +1703,7 @@ pub fn render_file_list(
                     state,
                     props,
                     &selected_set,
+                    visual_rows,
                     DETAILS_ROW_HEIGHT,
                     false,
                     show_modified,
@@ -1647,6 +1717,7 @@ pub fn render_file_list(
                     state,
                     props,
                     &selected_set,
+                    visual_rows,
                     LIST_ROW_HEIGHT,
                     true,
                     false,
@@ -1656,43 +1727,61 @@ pub fn render_file_list(
                 ));
             }
             ViewMode::LargeIcons => {
-                container = container.child(render_uniform_grid(state, props, &selected_set, &cb));
+                container = container.child(render_uniform_grid(
+                    state,
+                    props,
+                    &selected_set,
+                    grid_visual_rows,
+                    &cb,
+                ));
             }
         }
+    }
+
+    if props.load_error.is_some() || !explorer_fs::is_left_mouse_button_down() {
+        *state.marquee.borrow_mut() = None;
     }
 
     if let Some(m) = state.marquee.borrow().as_ref()
         && m.active
     {
-        let list_bounds = state.scroll_handle.0.borrow().base_handle.bounds();
-        let header_offset = if effective_view_mode == ViewMode::Details {
-            28.0_f32
+        let list_bounds = if use_grouped_grid {
+            state.grouped_grid_list.viewport_bounds()
         } else {
-            0.0_f32
+            state.scroll_handle.0.borrow().base_handle.bounds()
         };
-        let root_origin_x = f32::from(list_bounds.origin.x);
-        let root_origin_y = f32::from(list_bounds.origin.y) - header_offset;
-        let left = (f32::from(m.anchor.x).min(f32::from(m.current.x)) - root_origin_x).max(0.0);
-        let top = (f32::from(m.anchor.y).min(f32::from(m.current.y)) - root_origin_y).max(0.0);
-        let width = (f32::from(m.anchor.x) - f32::from(m.current.x))
-            .abs()
-            .max(2.0);
-        let height = (f32::from(m.anchor.y) - f32::from(m.current.y))
-            .abs()
-            .max(2.0);
-        container = container.child(
-            div()
-                .id(("marquee-rect", pane_id))
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(width))
-                .h(px(height))
-                .rounded(px(3.0))
-                .bg(rgba((props.theme.accent << 8) | 0x26))
-                .border_1()
-                .border_color(rgb(props.theme.accent)),
-        );
+        if f32::from(list_bounds.size.width) > 1.0 && f32::from(list_bounds.size.height) > 1.0 {
+            let header_offset = if effective_view_mode == ViewMode::Details {
+                28.0_f32
+            } else {
+                0.0_f32
+            };
+            let root_origin_x = f32::from(list_bounds.origin.x);
+            let root_origin_y = f32::from(list_bounds.origin.y) - header_offset;
+            let max_w = f32::from(list_bounds.size.width);
+            let max_h = f32::from(list_bounds.size.height) + header_offset;
+            let anchor_x = (f32::from(m.anchor.x) - root_origin_x).clamp(0.0, max_w);
+            let anchor_y = (f32::from(m.anchor.y) - root_origin_y).clamp(0.0, max_h);
+            let cur_x = (f32::from(m.current.x) - root_origin_x).clamp(0.0, max_w);
+            let cur_y = (f32::from(m.current.y) - root_origin_y).clamp(0.0, max_h);
+            let left = anchor_x.min(cur_x);
+            let top = anchor_y.min(cur_y);
+            let width = (anchor_x - cur_x).abs().max(2.0);
+            let height = (anchor_y - cur_y).abs().max(2.0);
+            container = container.child(
+                div()
+                    .id(("marquee-rect", pane_id))
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width))
+                    .h(px(height))
+                    .rounded(px(3.0))
+                    .bg(rgba((props.theme.accent << 8) | 0x26))
+                    .border_1()
+                    .border_color(rgb(props.theme.accent)),
+            );
+        }
     }
 
     if let Some(ta) = props.typeahead_query
@@ -1823,14 +1912,87 @@ fn render_details_header(
 
 #[expect(
     clippy::too_many_arguments,
+    reason = "Renders a Windows 11 collapsible group section header inside virtualized lists and grids"
+)]
+fn render_group_header_row(
+    pane_id: u64,
+    row_slot: usize,
+    group_id: CompactString,
+    label: &str,
+    count: usize,
+    collapsed: bool,
+    row_height: f32,
+    theme: FluentTheme,
+    cb: &Rc<FileListCallbacks>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let cb_toggle = Rc::clone(cb);
+    let el_id = pane_id
+        .saturating_mul(1_000_000)
+        .saturating_add(500_000)
+        .saturating_add(row_slot as u64);
+    let chevron = if collapsed {
+        AppIcon::ChevronRight
+    } else {
+        AppIcon::ChevronDown
+    };
+
+    div()
+        .id(("group-hdr", el_id))
+        .h(px(row_height))
+        .w_full()
+        .px(px(14.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .cursor_pointer()
+        .rounded(px(6.0))
+        .hover(|s| s.bg(theme.hover_bg()))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            (cb_toggle.on_toggle_group)(group_id.clone(), window, cx);
+        })
+        .child(render_icon(chevron, 13.0, theme.accent))
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(theme.text_primary))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(10.0))
+                .bg(theme.bg_card())
+                .border_1()
+                .border_color(rgb(theme.border_subtle))
+                .text_xs()
+                .text_color(rgb(theme.text_muted))
+                .child(count.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h(px(1.0))
+                .ml(px(4.0))
+                .bg(rgb(theme.border_subtle)),
+        )
+}
+
+#[expect(
+    clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
     clippy::too_many_lines,
-    reason = "Virtualized Details/List rows resolve selection, dimmed state, icons, inline rename, and drag-drop"
+    reason = "Virtualized Details/List rows resolve Windows-style group headers, selection, dimmed state, icons, inline rename, and drag-drop"
 )]
 fn render_uniform_rows(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
     selected_set: &HashSet<usize>,
+    visual_rows: Option<Arc<Vec<VisualRow>>>,
     row_height: f32,
     compact_list: bool,
     show_modified: bool,
@@ -1841,6 +2003,7 @@ fn render_uniform_rows(
     let pane_idx = props.pane_idx;
     let pane_id = props.pane_id;
     let entries = Arc::clone(props.entries);
+    let total_rows = visual_rows.as_deref().map_or(entries.len(), Vec::len);
     let shell_parsing_names = Arc::clone(props.shell_parsing_names);
     let interner = Arc::clone(props.interner);
     let location = props.location.clone();
@@ -1850,6 +2013,7 @@ fn render_uniform_rows(
         Location::Shell { parsing_name, .. }
             if !parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
     );
+    let show_file_extensions = props.show_file_extensions;
     let theme = props.theme;
     let locale = props.locale;
     let renaming_index = state.renaming_index;
@@ -1868,10 +2032,37 @@ fn render_uniform_rows(
 
     uniform_list(
         ("file-list-rows", pane_id),
-        entries.len(),
+        total_rows,
         move |range, _window, cx| {
             let mut items = Vec::with_capacity(range.len());
-            for idx in range {
+            for row_slot in range {
+                let idx = if let Some(ref rows) = visual_rows {
+                    match rows.get(row_slot) {
+                        Some(VisualRow::GroupHeader {
+                            id,
+                            label,
+                            count,
+                            collapsed,
+                        }) => {
+                            items.push(render_group_header_row(
+                                pane_id,
+                                row_slot,
+                                id.clone(),
+                                label,
+                                *count,
+                                *collapsed,
+                                row_height,
+                                theme,
+                                &cb,
+                            ));
+                            continue;
+                        }
+                        Some(VisualRow::Entry(entry_idx)) => *entry_idx,
+                        None => continue,
+                    }
+                } else {
+                    row_slot
+                };
                 let Some(entry) = entries.get(idx) else {
                     continue;
                 };
@@ -1979,6 +2170,7 @@ fn render_uniform_rows(
                     show_modified,
                     show_kind,
                     show_size,
+                    show_file_extensions,
                     theme,
                     locale,
                     &pending_drag,
@@ -2023,6 +2215,7 @@ fn render_row_item(
     show_modified: bool,
     show_kind: bool,
     show_size: bool,
+    show_file_extensions: bool,
     theme: FluentTheme,
     locale: Locale,
     pending_drag: &PendingDragCell,
@@ -2061,7 +2254,7 @@ fn render_row_item(
             .child(
                 div()
                     .w(px(260.0))
-                    .child(Input::new(rename_input).cleanable(false)),
+                    .child(themed_inline_input(rename_input, theme)),
             );
         if let Some(err_key) = rename_error {
             edit_box = edit_box.child(
@@ -2083,7 +2276,7 @@ fn render_row_item(
             } else {
                 theme.text_primary
             }))
-            .child(entry.name.to_string())
+            .child(display_entry_name(entry, show_file_extensions))
             .into_any_element()
     };
 
@@ -2569,12 +2762,13 @@ pub fn compute_grid_columns_for_tile(avail_width_px: f32, tile_width: f32) -> us
 
 #[expect(
     clippy::too_many_lines,
-    reason = "Virtualized Large Icons grid resolves shell icons, per-file icons, thumbnails, zoom metrics, and drag-drop"
+    reason = "Virtualized Large Icons grid resolves Windows-style group headers, shell icons, per-file icons, thumbnails, zoom metrics, and drag-drop"
 )]
 fn render_uniform_grid(
     state: &FileListState,
     props: &FileListRenderProps<'_>,
     selected_set: &HashSet<usize>,
+    grid_visual_rows: Option<Arc<Vec<GridVisualRow>>>,
     cb: &Rc<FileListCallbacks>,
 ) -> AnyElement {
     let pane_idx = props.pane_idx;
@@ -2589,6 +2783,7 @@ fn render_uniform_grid(
         Location::Shell { parsing_name, .. }
             if !parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder")
     );
+    let show_file_extensions = props.show_file_extensions;
     let theme = props.theme;
     let locale = props.locale;
     let renaming_index = state.renaming_index;
@@ -2599,6 +2794,7 @@ fn render_uniform_grid(
     let selected_count = selected_snapshot.len();
     let pending_drag = Rc::clone(&state.pending_drag);
     let deferred_select = Rc::clone(&state.deferred_select);
+    let cb_hdr = Rc::clone(cb);
     let cb = Rc::clone(cb);
     let metrics = zoom_step_metrics(props.zoom_step.max(2));
     let columns =
@@ -2610,6 +2806,180 @@ fn render_uniform_grid(
     let render_shell_icons = Rc::clone(&props.caches.render_shell_icons);
     let render_thumbs = Rc::clone(&props.caches.render_thumbs);
 
+    let render_tile_slice = move |start: usize, end: usize, cx: &mut App| -> gpui_kit::Div {
+        let mut row_div = div()
+            .h(px(metrics.row_height))
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex()
+            .flex_row()
+            .gap(px(LARGE_ICON_GAP));
+
+        for idx in start..end {
+            let Some(entry) = entries.get(idx) else {
+                continue;
+            };
+            let is_selected = selected_set.contains(&idx);
+            let is_renaming = renaming_index == Some(idx);
+            let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
+            let entry_fs_path = match &location {
+                Location::Fs(dir) => Some(dir.join(entry.name.as_str())),
+                _ => None,
+            };
+            let is_dimmed = entry_fs_path
+                .as_ref()
+                .is_some_and(|p| dimmed_paths.contains(p));
+            let (drag_paths, drag_archive) = match &location {
+                Location::Fs(dir) => {
+                    let paths = if is_selected && selected_snapshot.len() > 1 {
+                        selected_snapshot
+                            .iter()
+                            .filter_map(|&sel_i| entries.get(sel_i))
+                            .map(|e| dir.join(e.name.as_str()))
+                            .collect()
+                    } else {
+                        vec![dir.join(entry.name.as_str())]
+                    };
+                    (paths, None)
+                }
+                Location::ZipArchive {
+                    archive_path,
+                    inner_dir,
+                } => {
+                    let to_inner = |name: &str| {
+                        if inner_dir.is_empty() {
+                            name.to_owned()
+                        } else {
+                            format!("{inner_dir}/{name}")
+                        }
+                    };
+                    let inner_list: Vec<String> = if is_selected && selected_snapshot.len() > 1 {
+                        selected_snapshot
+                            .iter()
+                            .filter_map(|&sel_i| entries.get(sel_i))
+                            .map(|e| to_inner(e.name.as_str()))
+                            .collect()
+                    } else {
+                        vec![to_inner(entry.name.as_str())]
+                    };
+                    (Vec::new(), Some((archive_path.clone(), inner_list)))
+                }
+                _ => (Vec::new(), None),
+            };
+            let is_shell_item = matches!(&location, Location::Shell { .. });
+            let uses_path_icon = matches!(&location, Location::Fs(_))
+                && !entry.flags.is_dir()
+                && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
+
+            let mut visual = None;
+            let mut is_thumbnail = false;
+            if is_shell_item {
+                if let Some(parsing_name) = shell_parsing_names.get(&entry.name)
+                    && !parsing_name.is_empty()
+                {
+                    if let Some(icon) = render_shell_icons.borrow_mut().get(parsing_name) {
+                        visual = Some(Arc::clone(icon));
+                    } else {
+                        (cb.on_request_shell_icon)(parsing_name.clone(), cx);
+                    }
+                }
+            } else if !entry.flags.is_dir()
+                && let Some(full_path) = entry_fs_path.clone()
+            {
+                if uses_path_icon {
+                    if let Some(icon) = render_path_icons.borrow_mut().get(&full_path) {
+                        visual = Some(Arc::clone(icon));
+                    } else {
+                        (cb.on_request_path_icon)(full_path, entry.flags, cx);
+                    }
+                } else if let Some(thumb) = render_thumbs
+                    .borrow_mut()
+                    .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
+                {
+                    visual = Some(Arc::clone(thumb));
+                    is_thumbnail = true;
+                } else {
+                    (cb.on_request_thumbnail)(full_path, entry.flags, cx);
+                }
+            }
+            if visual.is_none() && !uses_path_icon && !is_shell_item {
+                visual = render_large_icons
+                    .borrow_mut()
+                    .get(&(entry.ext_id, entry.flags.is_dir()))
+                    .cloned();
+                if visual.is_none() {
+                    (cb.on_request_large_icon)(entry.ext_id, ext_str, entry.flags.is_dir(), cx);
+                }
+            }
+
+            row_div = row_div.child(render_grid_tile(
+                pane_idx,
+                pane_id,
+                idx,
+                entry,
+                entry_fs_path,
+                drag_paths,
+                drag_archive,
+                visual,
+                is_thumbnail,
+                is_network_shell,
+                is_selected,
+                selected_count,
+                is_dimmed,
+                is_renaming,
+                metrics,
+                &rename_input,
+                rename_error,
+                show_file_extensions,
+                theme,
+                locale,
+                &pending_drag,
+                &deferred_select,
+                &cb,
+            ));
+        }
+        row_div
+    };
+
+    if let Some(rows) = grid_visual_rows {
+        let layout_key = (rows.len(), props.zoom_step, columns);
+        if state.grouped_grid_layout.get() != layout_key {
+            state.grouped_grid_layout.set(layout_key);
+            state.grouped_grid_list.reset(rows.len());
+        }
+        return list(
+            state.grouped_grid_list.clone(),
+            move |row_ix, _window, cx| match rows.get(row_ix) {
+                Some(GridVisualRow::GroupHeader {
+                    id,
+                    label,
+                    count,
+                    collapsed,
+                }) => render_group_header_row(
+                    pane_id,
+                    row_ix,
+                    id.clone(),
+                    label,
+                    *count,
+                    *collapsed,
+                    GROUP_HEADER_HEIGHT,
+                    theme,
+                    &cb_hdr,
+                )
+                .into_any_element(),
+                Some(GridVisualRow::TileRow { start, end }) => {
+                    render_tile_slice(*start, *end, cx).into_any_element()
+                }
+                None => div().into_any_element(),
+            },
+        )
+        .flex_1()
+        .size_full()
+        .into_any_element();
+    }
+
+    let entries_len = props.entries.len();
     uniform_list(
         ("file-list-grid", pane_id),
         row_count,
@@ -2617,145 +2987,8 @@ fn render_uniform_grid(
             let mut grid_rows = Vec::with_capacity(range.len());
             for grid_row in range {
                 let start = grid_row * columns;
-                let end = (start + columns).min(entries.len());
-                let mut row_div = div()
-                    .h(px(metrics.row_height))
-                    .w_full()
-                    .px(px(12.0))
-                    .py(px(6.0))
-                    .flex()
-                    .flex_row()
-                    .gap(px(LARGE_ICON_GAP));
-
-                for idx in start..end {
-                    let Some(entry) = entries.get(idx) else {
-                        continue;
-                    };
-                    let is_selected = selected_set.contains(&idx);
-                    let is_renaming = renaming_index == Some(idx);
-                    let ext_str = interner.resolve(entry.ext_id).map(|s| s.to_string());
-                    let entry_fs_path = match &location {
-                        Location::Fs(dir) => Some(dir.join(entry.name.as_str())),
-                        _ => None,
-                    };
-                    let is_dimmed = entry_fs_path
-                        .as_ref()
-                        .is_some_and(|p| dimmed_paths.contains(p));
-                    let (drag_paths, drag_archive) = match &location {
-                        Location::Fs(dir) => {
-                            let paths = if is_selected && selected_snapshot.len() > 1 {
-                                selected_snapshot
-                                    .iter()
-                                    .filter_map(|&sel_i| entries.get(sel_i))
-                                    .map(|e| dir.join(e.name.as_str()))
-                                    .collect()
-                            } else {
-                                vec![dir.join(entry.name.as_str())]
-                            };
-                            (paths, None)
-                        }
-                        Location::ZipArchive {
-                            archive_path,
-                            inner_dir,
-                        } => {
-                            let to_inner = |name: &str| {
-                                if inner_dir.is_empty() {
-                                    name.to_owned()
-                                } else {
-                                    format!("{inner_dir}/{name}")
-                                }
-                            };
-                            let inner_list: Vec<String> =
-                                if is_selected && selected_snapshot.len() > 1 {
-                                    selected_snapshot
-                                        .iter()
-                                        .filter_map(|&sel_i| entries.get(sel_i))
-                                        .map(|e| to_inner(e.name.as_str()))
-                                        .collect()
-                                } else {
-                                    vec![to_inner(entry.name.as_str())]
-                                };
-                            (Vec::new(), Some((archive_path.clone(), inner_list)))
-                        }
-                        _ => (Vec::new(), None),
-                    };
-                    let is_shell_item = matches!(&location, Location::Shell { .. });
-                    let uses_path_icon = matches!(&location, Location::Fs(_))
-                        && !entry.flags.is_dir()
-                        && ext_str.as_deref().is_some_and(is_per_file_icon_ext);
-
-                    let mut visual = None;
-                    let mut is_thumbnail = false;
-                    if is_shell_item {
-                        if let Some(parsing_name) = shell_parsing_names.get(&entry.name)
-                            && !parsing_name.is_empty()
-                        {
-                            if let Some(icon) = render_shell_icons.borrow_mut().get(parsing_name) {
-                                visual = Some(Arc::clone(icon));
-                            } else {
-                                (cb.on_request_shell_icon)(parsing_name.clone(), cx);
-                            }
-                        }
-                    } else if !entry.flags.is_dir()
-                        && let Some(full_path) = entry_fs_path.clone()
-                    {
-                        if uses_path_icon {
-                            if let Some(icon) = render_path_icons.borrow_mut().get(&full_path) {
-                                visual = Some(Arc::clone(icon));
-                            } else {
-                                (cb.on_request_path_icon)(full_path, entry.flags, cx);
-                            }
-                        } else if let Some(thumb) = render_thumbs
-                            .borrow_mut()
-                            .get(&(full_path.clone(), THUMBNAIL_EDGE_PX))
-                        {
-                            visual = Some(Arc::clone(thumb));
-                            is_thumbnail = true;
-                        } else {
-                            (cb.on_request_thumbnail)(full_path, entry.flags, cx);
-                        }
-                    }
-                    if visual.is_none() && !uses_path_icon && !is_shell_item {
-                        visual = render_large_icons
-                            .borrow_mut()
-                            .get(&(entry.ext_id, entry.flags.is_dir()))
-                            .cloned();
-                        if visual.is_none() {
-                            (cb.on_request_large_icon)(
-                                entry.ext_id,
-                                ext_str,
-                                entry.flags.is_dir(),
-                                cx,
-                            );
-                        }
-                    }
-
-                    row_div = row_div.child(render_grid_tile(
-                        pane_idx,
-                        pane_id,
-                        idx,
-                        entry,
-                        entry_fs_path,
-                        drag_paths,
-                        drag_archive,
-                        visual,
-                        is_thumbnail,
-                        is_network_shell,
-                        is_selected,
-                        selected_count,
-                        is_dimmed,
-                        is_renaming,
-                        metrics,
-                        &rename_input,
-                        rename_error,
-                        theme,
-                        locale,
-                        &pending_drag,
-                        &deferred_select,
-                        &cb,
-                    ));
-                }
-                grid_rows.push(row_div);
+                let end = (start + columns).min(entries_len);
+                grid_rows.push(render_tile_slice(start, end, cx));
             }
             grid_rows
         },
@@ -2790,6 +3023,7 @@ fn render_grid_tile(
     metrics: ZoomMetrics,
     rename_input: &Entity<InputState>,
     rename_error: Option<TextKey>,
+    show_file_extensions: bool,
     theme: FluentTheme,
     locale: Locale,
     pending_drag: &PendingDragCell,
@@ -2894,7 +3128,7 @@ fn render_grid_tile(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child(Input::new(rename_input).cleanable(false));
+            .child(themed_inline_input(rename_input, theme));
         if let Some(err_key) = rename_error {
             edit_box = edit_box.child(
                 div()
@@ -2912,7 +3146,7 @@ fn render_grid_tile(
             .text_center()
             .text_xs()
             .text_color(rgb(theme.text_primary))
-            .child(entry.name.to_string())
+            .child(display_entry_name(entry, show_file_extensions))
             .into_any_element()
     };
 
@@ -3047,561 +3281,17 @@ fn render_grid_tile(
     tile.child(preview_el).child(label_el)
 }
 
-/// Context state describing available actions and viewport bounds for [`render_context_menu_overlay`].
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "Context menu capability flags control Windows 11-style menu visibility"
-)]
-#[derive(Debug, Clone, Copy)]
-pub struct ContextMenuProps {
-    pub has_selection: bool,
-    pub has_clipboard: bool,
-    pub has_vscode: bool,
-    pub search_active: bool,
-    pub is_folder_target: bool,
-    pub can_split_pane: bool,
-    pub is_archive_target: bool,
-    pub is_archive_view: bool,
-    pub is_recycle_bin: bool,
-    pub pin_state: Option<bool>,
-    pub viewport: Size<Pixels>,
-}
-
-/// Renders the Windows 11-style floating GPUI context menu overlay with automatic viewport clamping
-/// so right-clicking near the bottom or right window edges never hides the menu off-screen.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Windows 11-style context menu builds quick-action bar, context rows, and viewport clamping"
-)]
-pub fn render_context_menu_overlay(
-    menu: &ContextMenuState,
-    props: ContextMenuProps,
-    theme: FluentTheme,
-    locale: Locale,
-    on_action: impl Fn(ContextMenuAction, &mut Window, &mut App) + 'static,
-    on_dismiss: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let on_action = Rc::new(on_action);
-    let on_dismiss = Rc::new(on_dismiss);
-    let on_dismiss_bg = Rc::clone(&on_dismiss);
-
-    let quick_btn = |id: &'static str,
-                     icon: AppIcon,
-                     label_key: TextKey,
-                     action: ContextMenuAction,
-                     enabled: bool,
-                     danger: bool| {
-        let on_act = Rc::clone(&on_action);
-        let icon_color = if !enabled {
-            theme.border
-        } else if danger {
-            theme.danger
-        } else {
-            theme.text_primary
-        };
-        let label_color = if !enabled {
-            theme.text_muted
-        } else if danger {
-            theme.danger
-        } else {
-            theme.text_secondary
-        };
-        let mut btn = div()
-            .id(id)
-            .flex_1()
-            .min_w(px(0.0))
-            .h(px(44.0))
-            .px(px(2.0))
-            .rounded(px(6.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(2.0))
-            .child(render_icon(icon, 14.0, icon_color))
-            .child(
-                div()
-                    .w_full()
-                    .truncate()
-                    .text_center()
-                    .text_size(px(9.5))
-                    .text_color(rgb(label_color))
-                    .child(tr(locale, label_key)),
-            );
-        if enabled {
-            btn = btn
-                .cursor_pointer()
-                .hover(move |s| {
-                    if danger {
-                        s.bg(theme.danger_hover_bg())
-                    } else {
-                        s.bg(theme.hover_bg())
-                    }
-                })
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_act(action, window, cx);
-                });
-        }
-        btn
-    };
-
-    let item = |id: &'static str,
-                icon: AppIcon,
-                icon_color: u32,
-                key: TextKey,
-                action: ContextMenuAction,
-                enabled: bool,
-                danger: bool| {
-        let on_act = Rc::clone(&on_action);
-        let fg = if !enabled {
-            theme.text_muted
-        } else if danger {
-            theme.danger
-        } else {
-            theme.text_primary
-        };
-        let ic = if enabled { icon_color } else { theme.border };
-        let mut row = div()
-            .id(id)
-            .w_full()
-            .px(px(10.0))
-            .py(px(6.0))
-            .rounded(px(6.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(9.0))
-            .text_xs()
-            .text_color(rgb(fg))
-            .child(render_icon(icon, 14.0, ic))
-            .child(tr(locale, key));
-
-        if enabled {
-            row = row
-                .cursor_pointer()
-                .hover(move |s| {
-                    if danger {
-                        s.bg(theme.danger_hover_bg())
-                    } else {
-                        s.bg(theme.hover_bg())
-                    }
-                })
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cx.stop_propagation();
-                    on_act(action, window, cx);
-                });
-        }
-        row
-    };
-
-    let divider = || {
-        div()
-            .h(px(1.0))
-            .w_full()
-            .my(px(3.0))
-            .bg(rgb(theme.border_subtle))
-    };
-
-    let mut row_count: usize = 0;
-    let mut divider_count: usize = 0;
-
-    let mut rows: Vec<AnyElement> = Vec::new();
-    if props.is_recycle_bin {
-        if props.has_selection {
-            rows.push(
-                item(
-                    "ctx-restore",
-                    AppIcon::Refresh,
-                    theme.accent,
-                    TextKey::RestoreItem,
-                    ContextMenuAction::RestoreItem,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-            rows.push(
-                item(
-                    "ctx-del-perm",
-                    AppIcon::Trash,
-                    theme.danger,
-                    TextKey::RecycleBinDeletePermanent,
-                    ContextMenuAction::DeletePermanent,
-                    true,
-                    true,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-        rows.push(
-            item(
-                "ctx-empty-recycle",
-                AppIcon::Trash,
-                theme.danger,
-                TextKey::EmptyRecycleBin,
-                ContextMenuAction::EmptyRecycleBin,
-                true,
-                true,
-            )
-            .into_any_element(),
-        );
-        row_count += 1;
-        if props.has_selection {
-            rows.push(divider().into_any_element());
-            divider_count += 1;
-            rows.push(
-                item(
-                    "ctx-props",
-                    AppIcon::Info,
-                    theme.text_secondary,
-                    TextKey::Properties,
-                    ContextMenuAction::Properties,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-    } else {
-        // Windows 11 top quick-action icon strip: Cut | Copy | Paste | Rename | Delete
-        let quick_bar = div()
-            .w_full()
-            .px(px(2.0))
-            .py(px(2.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .child(quick_btn(
-                "ctx-q-cut",
-                AppIcon::Scissors,
-                TextKey::Cut,
-                ContextMenuAction::Cut,
-                props.has_selection && !props.is_archive_view,
-                false,
-            ))
-            .child(quick_btn(
-                "ctx-q-copy",
-                AppIcon::Copy,
-                TextKey::Copy,
-                ContextMenuAction::Copy,
-                props.has_selection,
-                false,
-            ))
-            .child(quick_btn(
-                "ctx-q-paste",
-                AppIcon::Clipboard,
-                TextKey::Paste,
-                ContextMenuAction::Paste,
-                props.has_clipboard && !props.is_archive_view,
-                false,
-            ))
-            .child(quick_btn(
-                "ctx-q-rename",
-                AppIcon::Pencil,
-                TextKey::Rename,
-                ContextMenuAction::Rename,
-                props.has_selection && !props.search_active && !props.is_archive_view,
-                false,
-            ))
-            .child(quick_btn(
-                "ctx-q-delete",
-                AppIcon::Trash,
-                TextKey::Delete,
-                ContextMenuAction::Delete,
-                props.has_selection && !props.is_archive_view,
-                true,
-            ));
-        rows.push(quick_bar.into_any_element());
-        rows.push(divider().into_any_element());
-        divider_count += 1;
-
-        if props.has_selection {
-            rows.push(
-                item(
-                    "ctx-open",
-                    AppIcon::FolderOpen,
-                    palette::FOLDER,
-                    TextKey::Open,
-                    ContextMenuAction::Open,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-        if props.is_folder_target && menu.target_index.is_some() {
-            rows.push(
-                item(
-                    "ctx-open-tab",
-                    AppIcon::Plus,
-                    theme.accent,
-                    TextKey::OpenInNewTab,
-                    ContextMenuAction::OpenInNewTab,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-            if props.can_split_pane {
-                rows.push(
-                    item(
-                        "ctx-open-split",
-                        AppIcon::Columns,
-                        theme.accent,
-                        TextKey::OpenInSplitPane,
-                        ContextMenuAction::OpenInSplitPane,
-                        true,
-                        false,
-                    )
-                    .into_any_element(),
-                );
-                row_count += 1;
-            }
-        }
-        if props.search_active && menu.target_index.is_some() {
-            rows.push(
-                item(
-                    "ctx-open-location",
-                    AppIcon::ExternalLink,
-                    theme.accent,
-                    TextKey::OpenFileLocation,
-                    ContextMenuAction::OpenFileLocation,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-        if props.is_archive_target {
-            rows.push(
-                item(
-                    "ctx-extract-here",
-                    AppIcon::Archive,
-                    palette::ARCHIVE,
-                    TextKey::ExtractHere,
-                    ContextMenuAction::ExtractHere,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-        if props.has_selection {
-            rows.push(
-                item(
-                    "ctx-copy-path",
-                    AppIcon::Copy,
-                    theme.text_secondary,
-                    TextKey::CopyPath,
-                    ContextMenuAction::CopyPath,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-        if let Some(is_pinned) = props.pin_state {
-            let (key, color) = if is_pinned {
-                (TextKey::UnpinFromQuickAccess, theme.accent)
-            } else {
-                (TextKey::PinToQuickAccess, palette::FOLDER)
-            };
-            rows.push(
-                item(
-                    "ctx-pin-toggle",
-                    AppIcon::Pin,
-                    color,
-                    key,
-                    ContextMenuAction::PinToggle,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-
-        rows.push(divider().into_any_element());
-        divider_count += 1;
-
-        rows.push(
-            item(
-                "ctx-term",
-                AppIcon::Terminal,
-                theme.text_secondary,
-                TextKey::OpenInTerminal,
-                ContextMenuAction::OpenInTerminal,
-                true,
-                false,
-            )
-            .into_any_element(),
-        );
-        row_count += 1;
-
-        if props.has_vscode {
-            rows.push(
-                item(
-                    "ctx-vscode",
-                    AppIcon::Code,
-                    palette::THIS_PC,
-                    TextKey::OpenInVsCode,
-                    ContextMenuAction::OpenInVsCode,
-                    true,
-                    false,
-                )
-                .into_any_element(),
-            );
-            row_count += 1;
-        }
-
-        rows.push(
-            item(
-                "ctx-ai",
-                AppIcon::Sparkles,
-                palette::AI,
-                TextKey::AiOrganizeWithAi,
-                ContextMenuAction::AiOrganize,
-                true,
-                false,
-            )
-            .into_any_element(),
-        );
-        row_count += 1;
-
-        rows.push(divider().into_any_element());
-        divider_count += 1;
-
-        rows.push(
-            item(
-                "ctx-props",
-                AppIcon::Info,
-                theme.text_secondary,
-                TextKey::Properties,
-                ContextMenuAction::Properties,
-                props.has_selection,
-                false,
-            )
-            .into_any_element(),
-        );
-        row_count += 1;
-
-        rows.push(
-            item(
-                "ctx-win-menu",
-                AppIcon::Layers,
-                theme.text_secondary,
-                TextKey::WindowsShellMenu,
-                ContextMenuAction::WindowsShellMenu,
-                props.has_selection,
-                false,
-            )
-            .into_any_element(),
-        );
-        row_count += 1;
-    }
-
-    let menu_w: f32 = 276.0;
-    let quick_bar_h: f32 = if props.is_recycle_bin { 0.0 } else { 50.0 };
-    #[allow(clippy::cast_precision_loss)]
-    let menu_h: f32 = quick_bar_h + (row_count as f32) * 30.0 + (divider_count as f32) * 8.0 + 18.0;
-
-    let vp_w = f32::from(props.viewport.width).max(320.0);
-    let vp_h = f32::from(props.viewport.height).max(240.0);
-    let clamped_x = f32::from(menu.position.x)
-        .min((vp_w - menu_w - 8.0).max(8.0))
-        .max(8.0);
-    let raw_y = f32::from(menu.position.y);
-    let clamped_y = if raw_y + menu_h + 8.0 > vp_h {
-        (raw_y - menu_h)
-            .max(8.0)
-            .min((vp_h - menu_h - 8.0).max(8.0))
-    } else {
-        raw_y.max(8.0)
-    };
-
-    let mut panel = div()
-        .id("context-menu-panel")
-        .absolute()
-        .left(px(clamped_x))
-        .top(px(clamped_y))
-        .w(px(menu_w))
-        .p(px(6.0))
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .rounded(px(10.0))
-        .bg(rgb(theme.surface))
-        .border_1()
-        .border_color(rgb(theme.border))
-        .shadow_lg()
-        // Stop MouseDown from bubbling to `#context-menu-backdrop`, which otherwise dismisses
-        // and unmounts the panel before child `.on_click(...)` handlers fire on MouseUp.
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            cx.stop_propagation();
-        })
-        .on_mouse_down(MouseButton::Right, |_, _, cx| {
-            cx.stop_propagation();
-        });
-    for el in rows {
-        panel = panel.child(el);
-    }
-
-    deferred(
-        div()
-            .id("context-menu-backdrop")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                on_dismiss_bg(window, cx);
-            })
-            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
-                on_dismiss(window, cx);
-            })
-            .child(panel),
-    )
-    .into_any_element()
-}
-
 fn format_modified_ns(ns: i64) -> String {
     if ns <= 0 {
         return String::new();
     }
-    let secs = ns / 1_000_000_000;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
+    let local_secs = (ns / 1_000_000_000).saturating_add(local_utc_offset_secs());
+    let days = local_secs.div_euclid(86_400);
+    let rem = local_secs.rem_euclid(86_400);
     let hour = rem / 3600;
     let minute = (rem % 3600) / 60;
     let (year, month, day) = civil_from_days(days);
     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
-}
-
-fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
-    let z = days_since_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097).cast_unsigned();
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = yoe.cast_signed() + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (
-        year,
-        u32::try_from(m).unwrap_or(1),
-        u32::try_from(d).unwrap_or(1),
-    )
 }
 
 #[cfg(test)]

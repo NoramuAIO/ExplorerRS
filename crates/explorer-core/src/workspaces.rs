@@ -12,12 +12,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use compact_str::CompactString;
 use directories::ProjectDirs;
-use explorer_fs::Location;
+use explorer_fs::{Location, RemoteScheme};
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::settings::ViewMode;
-use crate::sort::{SortColumn, SortDirection};
+use crate::sort::{GroupBy, SortColumn, SortDirection};
 
 const MAX_TEMP_ATTEMPTS: usize = 1024;
 static TEMP_WORKSPACE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -100,6 +100,20 @@ pub enum SerializedLocation {
         /// Human-readable display title.
         display_name: String,
     },
+    /// Remote FTP or SFTP directory.
+    Remote {
+        /// Protocol (`"ftp"` or `"sftp"`).
+        scheme: String,
+        /// Hostname or IP address.
+        host: String,
+        /// TCP port.
+        port: u16,
+        /// Optional username.
+        #[serde(default)]
+        username: Option<String>,
+        /// Remote POSIX directory path.
+        path: String,
+    },
 }
 
 impl From<&Location> for SerializedLocation {
@@ -122,6 +136,19 @@ impl From<&Location> for SerializedLocation {
             } => Self::Shell {
                 parsing_name: parsing_name.clone(),
                 display_name: display_name.to_string(),
+            },
+            Location::Remote {
+                scheme,
+                host,
+                port,
+                username,
+                path,
+            } => Self::Remote {
+                scheme: scheme.as_str().to_owned(),
+                host: host.to_string(),
+                port: *port,
+                username: username.as_ref().map(ToString::to_string),
+                path: path.to_string(),
             },
         }
     }
@@ -150,6 +177,26 @@ impl SerializedLocation {
                 parsing_name: parsing_name.clone(),
                 display_name: CompactString::new(display_name),
             },
+            Self::Remote {
+                scheme,
+                host,
+                port,
+                username,
+                path,
+            } => {
+                let parsed_scheme = if scheme.eq_ignore_ascii_case("sftp") {
+                    RemoteScheme::Sftp
+                } else {
+                    RemoteScheme::Ftp
+                };
+                Location::Remote {
+                    scheme: parsed_scheme,
+                    host: CompactString::new(host),
+                    port: *port,
+                    username: username.as_deref().map(CompactString::new),
+                    path: CompactString::new(if path.is_empty() { "/" } else { path }),
+                }
+            }
         }
     }
 }
@@ -166,6 +213,8 @@ pub struct WorkspacePaneState {
     pub sort_column: SortColumn,
     /// Saved sort direction.
     pub sort_direction: SortDirection,
+    /// Saved grouping mode (`None`, `DateModified`, `Name`, `Kind`, `Size`).
+    pub group_by: GroupBy,
     /// Saved zoom step (`0..=12`, default `1` = Details, `5` = standard `LargeIcons`).
     pub zoom_step: u8,
 }
@@ -175,8 +224,9 @@ impl Default for WorkspacePaneState {
         Self {
             location: SerializedLocation::ThisPc,
             view_mode: ViewMode::Details,
-            sort_column: SortColumn::Name,
-            sort_direction: SortDirection::Ascending,
+            sort_column: SortColumn::Modified,
+            sort_direction: SortDirection::Descending,
+            group_by: GroupBy::DateModified,
             zoom_step: 1,
         }
     }
@@ -513,6 +563,7 @@ mod tests {
                     view_mode: ViewMode::Details,
                     sort_column: SortColumn::Modified,
                     sort_direction: SortDirection::Descending,
+                    group_by: crate::sort::GroupBy::DateModified,
                     zoom_step: 1,
                 },
                 WorkspacePaneState {
@@ -520,6 +571,7 @@ mod tests {
                     view_mode: ViewMode::LargeIcons,
                     sort_column: SortColumn::Name,
                     sort_direction: SortDirection::Ascending,
+                    group_by: crate::sort::GroupBy::None,
                     zoom_step: 6,
                 },
             ],
@@ -532,6 +584,7 @@ mod tests {
                 view_mode: ViewMode::List,
                 sort_column: SortColumn::Size,
                 sort_direction: SortDirection::Descending,
+                group_by: crate::sort::GroupBy::None,
                 zoom_step: 0,
             }],
             pinned_folders: vec![PathBuf::from(r"F:\Projeler")],

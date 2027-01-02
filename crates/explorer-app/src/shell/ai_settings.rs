@@ -57,7 +57,8 @@ impl ExplorerWindow {
             | Location::Linux
             | Location::NetworkLocations
             | Location::ZipArchive { .. }
-            | Location::Shell { .. } => None,
+            | Location::Shell { .. }
+            | Location::Remote { .. } => None,
         }
     }
 
@@ -697,6 +698,17 @@ impl ExplorerWindow {
             return;
         }
 
+        let new_sort_col = new_settings.default_sort_column;
+        let new_sort_dir = new_settings.default_sort_direction;
+        let new_group_by = new_settings.default_group_by;
+        let sort_or_group_changed = {
+            let state = self.app_state.borrow();
+            let old = state.settings();
+            old.default_sort_column != new_sort_col
+                || old.default_sort_direction != new_sort_dir
+                || old.default_group_by != new_group_by
+        };
+
         self.provider_store = self.settings_modal.provider_store.clone();
         self.locale = new_settings.locale.unwrap_or_else(detect_system_locale);
         self.theme = FluentTheme::for_preference(new_settings.theme);
@@ -709,6 +721,9 @@ impl ExplorerWindow {
         {
             let mut state = self.app_state.borrow_mut();
             *state.settings_mut() = new_settings;
+        }
+        if sort_or_group_changed {
+            self.apply_sort_and_group_to_all_panes(new_sort_col, new_sort_dir, new_group_by, cx);
         }
         reload_all_keybindings(cx, &shortcuts_snapshot);
         self.settings_modal.recording_shortcut = None;
@@ -728,11 +743,28 @@ impl ExplorerWindow {
         let e_tab = entity.clone();
         let e_locale = entity.clone();
         let e_theme = entity.clone();
+        let e_def_sort = entity.clone();
+        let e_def_grp = entity.clone();
+        let e_prev_sz = entity.clone();
+        let e_show_ext = entity.clone();
+        let e_maxpin_unlim = entity.clone();
+        let e_maxpin_adj = entity.clone();
+        let e_conf_move = entity.clone();
+        let e_conf_rb = entity.clone();
         let e_thumb = entity.clone();
         let e_search = entity.clone();
         let e_journal = entity.clone();
         let e_set_def = entity.clone();
         let e_rest_def = entity.clone();
+        let e_tog_item = entity.clone();
+        let e_tog_shift = entity.clone();
+        let e_draft_shift = entity.clone();
+        let e_add_cust = entity.clone();
+        let e_tog_cust = entity.clone();
+        let e_rm_cust = entity.clone();
+        let e_tog_new = entity.clone();
+        let e_add_new = entity.clone();
+        let e_rm_new = entity.clone();
         let e_rec = entity.clone();
         let e_cap = entity.clone();
         let e_reset_one = entity.clone();
@@ -750,6 +782,11 @@ impl ExplorerWindow {
             &self.settings_base_url_input,
             &self.settings_model_input,
             &self.settings_api_key_input,
+            &self.settings_custom_label_input,
+            &self.settings_custom_cmd_input,
+            &self.settings_custom_args_input,
+            &self.settings_new_label_input,
+            &self.settings_new_ext_input,
             self.theme,
             self.locale,
             SettingsModalCallbacks {
@@ -782,6 +819,78 @@ impl ExplorerWindow {
                 on_set_theme: Box::new(move |thm: ThemePreference, _, cx| {
                     e_theme.update(cx, |this, cx| {
                         this.settings_modal.draft_settings.theme = thm;
+                        cx.notify();
+                    });
+                }),
+                on_set_default_sort: Box::new(move |(col, dir), _, cx| {
+                    e_def_sort.update(cx, |this, cx| {
+                        this.settings_modal.draft_settings.default_sort_column = col;
+                        this.settings_modal.draft_settings.default_sort_direction = dir;
+                        cx.notify();
+                    });
+                }),
+                on_set_default_group_by: Box::new(move |grp, _, cx| {
+                    e_def_grp.update(cx, |this, cx| {
+                        this.settings_modal.draft_settings.default_group_by = grp;
+                        cx.notify();
+                    });
+                }),
+                on_set_preview_size: Box::new(move |sz, _, cx| {
+                    e_prev_sz.update(cx, |this, cx| {
+                        this.settings_modal.draft_settings.preview_size = sz;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_show_extensions: Box::new(move |_, cx| {
+                    e_show_ext.update(cx, |this, cx| {
+                        let cur = this.settings_modal.draft_settings.show_file_extensions;
+                        this.settings_modal.draft_settings.show_file_extensions = !cur;
+                        cx.notify();
+                    });
+                }),
+                on_set_max_pinned_unlimited: Box::new(move |_, cx| {
+                    e_maxpin_unlim.update(cx, |this, cx| {
+                        this.settings_modal.draft_settings.max_pinned_folders = None;
+                        cx.notify();
+                    });
+                }),
+                on_adjust_max_pinned: Box::new(move |delta, _, cx| {
+                    e_maxpin_adj.update(cx, |this, cx| {
+                        let cur = this
+                            .settings_modal
+                            .draft_settings
+                            .max_pinned_folders
+                            .unwrap_or(10);
+                        let next = if delta.is_negative() {
+                            cur.saturating_sub(delta.unsigned_abs()).max(1)
+                        } else {
+                            cur.saturating_add(delta.cast_unsigned())
+                        };
+                        this.settings_modal.draft_settings.max_pinned_folders = Some(next);
+                        cx.notify();
+                    });
+                }),
+                on_toggle_confirm_move_recycle: Box::new(move |_, cx| {
+                    e_conf_move.update(cx, |this, cx| {
+                        let cur = this
+                            .settings_modal
+                            .draft_settings
+                            .confirm_move_to_recycle_bin;
+                        this.settings_modal
+                            .draft_settings
+                            .confirm_move_to_recycle_bin = !cur;
+                        cx.notify();
+                    });
+                }),
+                on_toggle_confirm_recycle_delete: Box::new(move |_, cx| {
+                    e_conf_rb.update(cx, |this, cx| {
+                        let cur = this
+                            .settings_modal
+                            .draft_settings
+                            .confirm_recycle_bin_delete;
+                        this.settings_modal
+                            .draft_settings
+                            .confirm_recycle_bin_delete = !cur;
                         cx.notify();
                     });
                 }),
@@ -853,6 +962,167 @@ impl ExplorerWindow {
                     if let Err(err) = open_windows_default_apps_settings() {
                         tracing::warn!(?err, "failed to open Windows Default Apps settings");
                     }
+                }),
+                on_toggle_menu_item: Box::new(move |(id, def_shift), _, cx| {
+                    e_tog_item.update(cx, |this, cx| {
+                        this.settings_modal
+                            .draft_settings
+                            .context_menu
+                            .toggle_item_enabled(&id, def_shift);
+                        cx.notify();
+                    });
+                }),
+                on_toggle_menu_item_shift: Box::new(move |(id, def_shift), _, cx| {
+                    e_tog_shift.update(cx, |this, cx| {
+                        this.settings_modal
+                            .draft_settings
+                            .context_menu
+                            .toggle_item_shift_only(&id, def_shift);
+                        cx.notify();
+                    });
+                }),
+                on_toggle_draft_custom_shift: Box::new(move |_, cx| {
+                    e_draft_shift.update(cx, |this, cx| {
+                        this.settings_modal.draft_custom_shift_only =
+                            !this.settings_modal.draft_custom_shift_only;
+                        cx.notify();
+                    });
+                }),
+                on_add_custom_menu_item: Box::new(move |window, cx| {
+                    e_add_cust.update(cx, |this, cx| {
+                        let label = this
+                            .settings_custom_label_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        let command = this
+                            .settings_custom_cmd_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        let args = this
+                            .settings_custom_args_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        if !label.is_empty() && !command.is_empty() {
+                            let id = format!("custom:{}", uuid::Uuid::new_v4());
+                            this.settings_modal
+                                .draft_settings
+                                .context_menu
+                                .custom_entries
+                                .push(explorer_core::CustomMenuEntry {
+                                    id,
+                                    label,
+                                    command,
+                                    args,
+                                    shift_only: this.settings_modal.draft_custom_shift_only,
+                                    enabled: true,
+                                });
+                            this.settings_custom_label_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            this.settings_custom_cmd_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            this.settings_custom_args_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_custom_menu_item: Box::new(move |idx, _, cx| {
+                    e_tog_cust.update(cx, |this, cx| {
+                        if let Some(item) = this
+                            .settings_modal
+                            .draft_settings
+                            .context_menu
+                            .custom_entries
+                            .get_mut(idx)
+                        {
+                            item.enabled = !item.enabled;
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_remove_custom_menu_item: Box::new(move |idx, _, cx| {
+                    e_rm_cust.update(cx, |this, cx| {
+                        let list = &mut this
+                            .settings_modal
+                            .draft_settings
+                            .context_menu
+                            .custom_entries;
+                        if idx < list.len() {
+                            list.remove(idx);
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_toggle_new_template: Box::new(move |tpl_id, _, cx| {
+                    e_tog_new.update(cx, |this, cx| {
+                        this.settings_modal
+                            .draft_settings
+                            .context_menu
+                            .toggle_new_template(&tpl_id);
+                        cx.notify();
+                    });
+                }),
+                on_add_custom_new_item: Box::new(move |window, cx| {
+                    e_add_new.update(cx, |this, cx| {
+                        let label = this
+                            .settings_new_label_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        let raw_ext = this
+                            .settings_new_ext_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .to_owned();
+                        if !label.is_empty() && !raw_ext.is_empty() {
+                            let extension = if raw_ext.starts_with('.') {
+                                raw_ext
+                            } else {
+                                format!(".{raw_ext}")
+                            };
+                            this.settings_modal
+                                .draft_settings
+                                .context_menu
+                                .custom_new_entries
+                                .push(explorer_core::CustomNewEntry {
+                                    extension,
+                                    label,
+                                    template_text: String::new(),
+                                    enabled: true,
+                                });
+                            this.settings_new_label_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            this.settings_new_ext_input.update(cx, |i, cx| {
+                                i.set_value("", window, cx);
+                            });
+                            cx.notify();
+                        }
+                    });
+                }),
+                on_remove_custom_new_item: Box::new(move |idx, _, cx| {
+                    e_rm_new.update(cx, |this, cx| {
+                        let list = &mut this
+                            .settings_modal
+                            .draft_settings
+                            .context_menu
+                            .custom_new_entries;
+                        if idx < list.len() {
+                            list.remove(idx);
+                            cx.notify();
+                        }
+                    });
                 }),
                 on_begin_record_shortcut: Box::new(move |action, window, cx| {
                     e_rec.update(cx, |this, cx| {

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::i18n::Locale;
+use crate::sort::{GroupBy, SortColumn, SortDirection};
 
 /// Default thumbnail LRU cache budget in megabytes (Spec §8).
 pub const DEFAULT_THUMBNAIL_CACHE_MB: u16 = 16;
@@ -62,6 +63,186 @@ pub enum ViewMode {
     LargeIcons,
 }
 
+/// Preview drawer width preset configurable in Settings.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewSize {
+    /// Compact preview pane (`300px` wide).
+    Small,
+    /// Balanced default preview pane (`420px` wide).
+    #[default]
+    Medium,
+    /// Expanded media/document preview pane (`560px` wide).
+    Large,
+}
+
+impl PreviewSize {
+    /// Returns the drawer width in logical pixels.
+    #[must_use]
+    pub const fn width_px(self) -> f32 {
+        match self {
+            Self::Small => 300.0,
+            Self::Medium => 420.0,
+            Self::Large => 560.0,
+        }
+    }
+
+    /// Returns the preferred preview media frame edge in pixels.
+    #[must_use]
+    pub const fn media_edge_px(self) -> u32 {
+        match self {
+            Self::Small => 420,
+            Self::Medium => 640,
+            Self::Large => 900,
+        }
+    }
+}
+
+/// User-defined custom command added to the right-click or `Shift + Right-Click` menu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomMenuEntry {
+    /// Unique stable identifier for toggling/deletion.
+    pub id: String,
+    /// Display label shown in the context menu.
+    pub label: String,
+    /// Executable path or command name (e.g. `notepad++.exe`, `code`, `wt.exe`).
+    pub command: String,
+    /// Argument template supporting `{path}` (selected item) and `{dir}` (target folder).
+    #[serde(default)]
+    pub args: String,
+    /// When `true`, appears only when holding `Shift` while right-clicking.
+    #[serde(default)]
+    pub shift_only: bool,
+    /// Whether this custom item is currently active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// User-defined custom template item in the `New >` right-click submenu.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomNewEntry {
+    /// Extension with leading dot (e.g. `.md`, `.rs`, `.py`).
+    pub extension: String,
+    /// Display name shown inside the `New >` menu (e.g. `Markdown Document`).
+    pub label: String,
+    /// Optional initial UTF-8 content written into newly created files.
+    #[serde(default)]
+    pub template_text: String,
+    /// Whether this item is currently active.
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Persistent customization for normal right-click, `Shift + Right-Click`, and `New >` menus.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextMenuConfig {
+    /// Built-in or discovered item IDs hidden from the standard right-click menu.
+    pub disabled_builtin_ids: Vec<String>,
+    /// Extra `Shift + Right-Click` item IDs hidden by the user.
+    pub disabled_shift_ids: Vec<String>,
+    /// Optional per-item override (`id -> shift_only`) moving items between Normal and Shift menus.
+    pub shift_only_overrides: BTreeMap<String, bool>,
+    /// User-added custom context menu actions (normal or Shift-only).
+    pub custom_entries: Vec<CustomMenuEntry>,
+    /// Windows `ShellNew` template IDs or extensions hidden from `New >`.
+    pub disabled_new_exts: Vec<String>,
+    /// User-added custom `New >` file templates.
+    pub custom_new_entries: Vec<CustomNewEntry>,
+}
+
+impl ContextMenuConfig {
+    /// Returns `true` when item `id` is enabled in the context menu.
+    #[must_use]
+    pub fn is_item_enabled(&self, id: &str, default_shift_only: bool) -> bool {
+        let shift_only = self.is_item_shift_only(id, default_shift_only);
+        if shift_only {
+            !self.disabled_shift_ids.iter().any(|x| x == id)
+        } else {
+            !self.disabled_builtin_ids.iter().any(|x| x == id)
+        }
+    }
+
+    /// Returns whether item `id` requires `Shift + Right-Click`.
+    #[must_use]
+    pub fn is_item_shift_only(&self, id: &str, default_shift_only: bool) -> bool {
+        self.shift_only_overrides
+            .get(id)
+            .copied()
+            .unwrap_or(default_shift_only)
+    }
+
+    /// Returns `true` if item `id` should appear given `shift_held`.
+    #[must_use]
+    pub fn should_show_item(&self, id: &str, default_shift_only: bool, shift_held: bool) -> bool {
+        if !self.is_item_enabled(id, default_shift_only) {
+            return false;
+        }
+        let shift_only = self.is_item_shift_only(id, default_shift_only);
+        !shift_only || shift_held
+    }
+
+    /// Toggles whether item `id` is enabled.
+    pub fn toggle_item_enabled(&mut self, id: &str, default_shift_only: bool) {
+        let shift_only = self.is_item_shift_only(id, default_shift_only);
+        let list = if shift_only {
+            &mut self.disabled_shift_ids
+        } else {
+            &mut self.disabled_builtin_ids
+        };
+        if let Some(pos) = list.iter().position(|x| x == id) {
+            list.remove(pos);
+        } else {
+            list.push(id.to_owned());
+        }
+    }
+
+    /// Toggles whether item `id` appears in Normal right-click vs `Shift + Right-Click` only.
+    pub fn toggle_item_shift_only(&mut self, id: &str, default_shift_only: bool) {
+        let cur = self.is_item_shift_only(id, default_shift_only);
+        let next = !cur;
+        if next == default_shift_only {
+            self.shift_only_overrides.remove(id);
+        } else {
+            self.shift_only_overrides.insert(id.to_owned(), next);
+        }
+        // Keep enabled state consistent across buckets.
+        self.disabled_builtin_ids.retain(|x| x != id);
+        self.disabled_shift_ids.retain(|x| x != id);
+    }
+
+    /// Returns `true` when `New >` template `tpl_id` is enabled.
+    #[must_use]
+    pub fn is_new_template_enabled(&self, tpl_id: &str) -> bool {
+        !self.disabled_new_exts.iter().any(|x| x == tpl_id)
+    }
+
+    /// Toggles visibility of a Windows `New >` template ID.
+    pub fn toggle_new_template(&mut self, tpl_id: &str) {
+        if let Some(pos) = self.disabled_new_exts.iter().position(|x| x == tpl_id) {
+            self.disabled_new_exts.remove(pos);
+        } else {
+            self.disabled_new_exts.push(tpl_id.to_owned());
+        }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_sort_column() -> SortColumn {
+    SortColumn::Modified
+}
+
+const fn default_sort_direction() -> SortDirection {
+    SortDirection::Descending
+}
+
+const fn default_group_by() -> GroupBy {
+    GroupBy::DateModified
+}
+
 /// Folder-naming language policy used by the AI Organizer.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,6 +258,10 @@ pub enum AiLanguageMode {
 ///
 /// API keys and credentials are **never** stored in this struct; they live exclusively in Windows
 /// Credential Manager under `ExplorerRS/` via `explorer_fs::CredentialStore`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent persisted user preference toggles in settings.toml"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -94,8 +279,35 @@ pub struct AppSettings {
     pub theme: ThemePreference,
     /// Default file view mode for newly opened tabs.
     pub default_view: ViewMode,
+    /// Default directory sort column (`modified` by default so newest files appear first).
+    #[serde(default = "default_sort_column")]
+    pub default_sort_column: SortColumn,
+    /// Default directory sort direction (`descending` by default so newest files appear first).
+    #[serde(default = "default_sort_direction")]
+    pub default_sort_direction: SortDirection,
+    /// Default directory grouping (`date_modified` by default for Windows-style Today/Yesterday headers).
+    #[serde(default = "default_group_by")]
+    pub default_group_by: GroupBy,
     /// Whether hidden files and folders are visible by default.
     pub show_hidden: bool,
+    /// Whether file extensions (e.g. `.txt`, `.mp4`) are displayed in file lists (default `true`).
+    #[serde(default = "default_true")]
+    pub show_file_extensions: bool,
+    /// Preview drawer width preset (`small`, `medium`, `large`).
+    #[serde(default)]
+    pub preview_size: PreviewSize,
+    /// Optional maximum number of pinned folders shown in Quick Access (`None` = unlimited, no cap).
+    #[serde(default)]
+    pub max_pinned_folders: Option<usize>,
+    /// Whether moving files/folders to the Recycle Bin asks for confirmation first.
+    #[serde(default = "default_true")]
+    pub confirm_move_to_recycle_bin: bool,
+    /// Whether permanently deleting items inside the Recycle Bin asks for confirmation first.
+    #[serde(default = "default_true")]
+    pub confirm_recycle_bin_delete: bool,
+    /// Right-click menu, `Shift + Right-Click`, and `New >` submenu customization.
+    #[serde(default)]
+    pub context_menu: ContextMenuConfig,
     /// Whether AI Organizer may propose renames for single ambiguous filenames.
     pub ai_rename_ambiguous: bool,
     /// Whether AI Organizer excludes cloud-only (`OneDrive`) placeholders by default.
@@ -122,7 +334,16 @@ impl Default for AppSettings {
             locale: None,
             theme: ThemePreference::System,
             default_view: ViewMode::Details,
+            default_sort_column: default_sort_column(),
+            default_sort_direction: default_sort_direction(),
+            default_group_by: default_group_by(),
             show_hidden: false,
+            show_file_extensions: true,
+            preview_size: PreviewSize::Medium,
+            max_pinned_folders: None,
+            confirm_move_to_recycle_bin: true,
+            confirm_recycle_bin_delete: true,
+            context_menu: ContextMenuConfig::default(),
             ai_rename_ambiguous: true,
             ai_exclude_cloud_placeholders: true,
             ai_language_mode: AiLanguageMode::UiLanguage,
@@ -374,6 +595,7 @@ mod tests {
                 "open_workspaces".to_owned(),
                 "ctrl-shift-k".to_owned(),
             )]),
+            ..AppSettings::default()
         };
 
         save_settings_atomic(&path, &custom).unwrap();

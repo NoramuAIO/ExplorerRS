@@ -26,6 +26,10 @@ pub struct BreadcrumbSegment {
 }
 
 /// Splits a [`Location`] into clickable [`BreadcrumbSegment`]s from `This PC` down to the leaf.
+#[expect(
+    clippy::too_many_lines,
+    reason = "Handles ThisPc, Linux, NetworkLocations, Fs, Shell (including Windows Home), ZipArchive, and Remote breadcrumbs"
+)]
 #[must_use]
 pub fn breadcrumb_segments(loc: &Location, locale: Locale) -> Vec<BreadcrumbSegment> {
     let mut segments = vec![BreadcrumbSegment {
@@ -53,11 +57,61 @@ pub fn breadcrumb_segments(loc: &Location, locale: Locale) -> Vec<BreadcrumbSegm
             push_fs_segments(path, &mut segments);
             segments
         }
-        Location::Shell { display_name, .. } => {
+        Location::Shell {
+            parsing_name,
+            display_name,
+        } => {
+            let lower = parsing_name.to_ascii_lowercase();
+            let label = if lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+                || lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+            {
+                tr(locale, TextKey::WindowsHome).to_owned()
+            } else {
+                display_name.to_string()
+            };
             segments.push(BreadcrumbSegment {
-                label: display_name.to_string(),
+                label,
                 location: loc.clone(),
             });
+            segments
+        }
+        Location::Remote {
+            scheme,
+            host,
+            port,
+            username,
+            path,
+        } => {
+            let root_label = if *port == scheme.default_port() {
+                format!("{}://{host}", scheme.as_str())
+            } else {
+                format!("{}://{host}:{port}", scheme.as_str())
+            };
+            segments.push(BreadcrumbSegment {
+                label: root_label,
+                location: Location::Remote {
+                    scheme: *scheme,
+                    host: host.clone(),
+                    port: *port,
+                    username: username.clone(),
+                    path: CompactString::const_new("/"),
+                },
+            });
+            let mut acc = String::new();
+            for part in path.split('/').filter(|p| !p.is_empty()) {
+                acc.push('/');
+                acc.push_str(part);
+                segments.push(BreadcrumbSegment {
+                    label: part.to_owned(),
+                    location: Location::Remote {
+                        scheme: *scheme,
+                        host: host.clone(),
+                        port: *port,
+                        username: username.clone(),
+                        path: CompactString::new(&acc),
+                    },
+                });
+            }
             segments
         }
         Location::ZipArchive {
@@ -173,6 +227,26 @@ pub fn parse_address_input(raw: &str) -> Location {
             display_name: CompactString::new(trimmed),
         };
     }
+    if let Some(parsed) = explorer_fs::parse_remote_url(trimmed) {
+        if let Some(pass) = parsed.inline_password
+            && let Location::Remote {
+                scheme,
+                ref host,
+                port,
+                ref username,
+                ..
+            } = parsed.location
+        {
+            let _ = explorer_fs::save_remote_password(
+                scheme,
+                host,
+                port,
+                username.as_deref().unwrap_or(""),
+                &pass,
+            );
+        }
+        return parsed.location;
+    }
     if trimmed.starts_with("::") || trimmed.starts_with("shell:") {
         return Location::Shell {
             parsing_name: trimmed.to_owned(),
@@ -224,7 +298,32 @@ pub fn location_display_string(loc: &Location, locale: Locale) -> String {
         Location::Linux => tr(locale, TextKey::Linux).to_owned(),
         Location::NetworkLocations => tr(locale, TextKey::NetworkLocations).to_owned(),
         Location::Fs(path) => path.to_string_lossy().into_owned(),
-        Location::Shell { display_name, .. } => display_name.to_string(),
+        Location::Shell {
+            parsing_name,
+            display_name,
+        } => {
+            let lower = parsing_name.to_ascii_lowercase();
+            if lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+                || lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+            {
+                tr(locale, TextKey::WindowsHome).to_owned()
+            } else {
+                display_name.to_string()
+            }
+        }
+        Location::Remote {
+            scheme,
+            host,
+            port,
+            username,
+            path,
+        } => explorer_fs::format_remote_uri(
+            *scheme,
+            host,
+            *port,
+            username.as_deref().unwrap_or(""),
+            path,
+        ),
         Location::ZipArchive {
             archive_path,
             inner_dir,
@@ -282,12 +381,14 @@ pub struct ToolbarProps<'a> {
     pub address_editing: bool,
     pub address_input: &'a Entity<InputState>,
     pub search_input: &'a Entity<InputState>,
+    #[expect(dead_code, reason = "Retained for hybrid search scope filtering")]
     pub search_scope: SearchScope,
     pub can_pin_location: bool,
     pub location_is_pinned: bool,
     pub has_selection: bool,
     pub has_clipboard: bool,
     pub view_mode: ViewMode,
+    pub sort_dropdown_open: bool,
     pub pane_count: usize,
     pub max_panes: usize,
     pub preview_open: bool,
@@ -332,7 +433,7 @@ pub fn render_toolbar(props: &ToolbarProps<'_>, cb: ToolbarCallbacks) -> AnyElem
             cb.navigate,
             cb.begin_address_edit,
             cb.toggle_pin_location,
-            cb.toggle_search_scope,
+            &cb.toggle_search_scope,
         ))
         .child(render_command_row(
             props,
@@ -364,20 +465,16 @@ fn render_nav_row(
     navigate: NavigateCallback,
     begin_address_edit: ActionCallback,
     toggle_pin_location: ActionCallback,
-    toggle_search_scope: ActionCallback,
+    toggle_search_scope: &ActionCallback,
 ) -> gpui_kit::Div {
     let theme = props.theme;
     let locale = props.locale;
+    let _ = toggle_search_scope;
     let segments = breadcrumb_segments(props.location, locale);
     let search_placeholder = tr(locale, TextKey::SearchPlaceholder);
-    let scope_label = match props.search_scope {
-        SearchScope::ActiveFolder => tr(locale, TextKey::SearchScopeActiveFolder),
-        SearchScope::PinnedFolders => tr(locale, TextKey::SearchScopePinnedFolders),
-    };
     let on_navigate = std::rc::Rc::new(navigate);
     let on_begin_edit = std::rc::Rc::new(begin_address_edit);
     let on_toggle_pin = std::rc::Rc::new(toggle_pin_location);
-    let on_toggle_scope = std::rc::Rc::new(toggle_search_scope);
 
     let (loc_icon, loc_color) = location_icon_and_color(props.location);
 
@@ -430,18 +527,19 @@ fn render_nav_row(
             segments,
             loc_icon,
             loc_color,
-            props.can_pin_location,
+            false,
             props.location_is_pinned,
             theme,
             &on_navigate,
             on_begin_edit,
-            on_toggle_pin,
+            std::rc::Rc::clone(&on_toggle_pin),
         ))
-        .child(render_search_scope_pill(
-            props.search_scope,
+        .child(render_pin_folder_pill(
+            props.can_pin_location,
+            props.location_is_pinned,
             theme,
-            scope_label,
-            on_toggle_scope,
+            locale,
+            on_toggle_pin,
         ))
         .child(render_search_box(props.search_input, theme))
         .child(
@@ -450,6 +548,64 @@ fn render_nav_row(
                 .hidden()
                 .child(search_placeholder),
         )
+}
+
+fn render_pin_folder_pill(
+    can_pin: bool,
+    is_pinned: bool,
+    theme: FluentTheme,
+    locale: Locale,
+    on_toggle_pin: std::rc::Rc<ActionCallback>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let label = if is_pinned {
+        tr(locale, TextKey::PinnedFolder)
+    } else {
+        tr(locale, TextKey::PinFolder)
+    };
+    let fg = if !can_pin {
+        theme.text_muted
+    } else if is_pinned {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    let mut pill = div()
+        .id("toolbar-pin-folder-pill")
+        .h(px(32.0))
+        .px(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .rounded(px(8.0))
+        .border_1()
+        .text_xs()
+        .font_medium()
+        .text_color(rgb(fg))
+        .child(render_icon(AppIcon::Pin, 13.0, fg))
+        .child(label);
+
+    if can_pin {
+        pill = pill.cursor_pointer().on_click(move |_, window, cx| {
+            on_toggle_pin(window, cx);
+        });
+        if is_pinned {
+            pill = pill
+                .bg(theme.selection_bg())
+                .border_color(theme.selection_border());
+        } else {
+            pill = pill
+                .bg(theme.bg_input())
+                .border_color(rgb(theme.border))
+                .hover(|s| s.bg(theme.bg_card_hover()));
+        }
+    } else {
+        pill = pill
+            .bg(theme.bg_input())
+            .border_color(rgb(theme.border_subtle))
+            .opacity(0.55);
+    }
+    pill
 }
 
 fn render_search_box(search_input: &Entity<InputState>, theme: FluentTheme) -> gpui_kit::Div {
@@ -484,56 +640,6 @@ fn render_search_box(search_input: &Entity<InputState>, theme: FluentTheme) -> g
                         .text_color(rgb(theme.text_primary)),
                 ),
         )
-}
-
-fn render_search_scope_pill(
-    scope: SearchScope,
-    theme: FluentTheme,
-    scope_label: &'static str,
-    on_toggle_scope: std::rc::Rc<ActionCallback>,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
-    let is_pinned = scope == SearchScope::PinnedFolders;
-    let icon = if is_pinned {
-        AppIcon::Pin
-    } else {
-        AppIcon::Folder
-    };
-    let fg = if is_pinned {
-        theme.accent
-    } else {
-        theme.text_secondary
-    };
-    let mut pill = div()
-        .id("search-scope-pill")
-        .h(px(32.0))
-        .px(px(10.0))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .text_xs()
-        .font_medium()
-        .text_color(rgb(fg))
-        .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            on_toggle_scope(window, cx);
-        })
-        .child(render_icon(icon, 13.0, fg))
-        .child(scope_label);
-
-    if is_pinned {
-        pill = pill
-            .bg(theme.selection_bg())
-            .border_color(theme.selection_border());
-    } else {
-        pill = pill
-            .bg(theme.bg_input())
-            .border_color(rgb(theme.border))
-            .hover(|s| s.bg(theme.bg_card_hover()));
-    }
-    pill
 }
 
 #[expect(
@@ -857,9 +963,18 @@ fn render_command_actions(
                 AppIcon::ArrowUpDown,
                 tr(locale, TextKey::Sort),
                 true,
-                false,
+                props.sort_dropdown_open,
                 theme,
             )
+            .child(render_icon(
+                AppIcon::ChevronDown,
+                11.0,
+                if props.sort_dropdown_open {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                },
+            ))
             .on_click(move |_, window, cx| {
                 cycle_sort(window, cx);
             }),

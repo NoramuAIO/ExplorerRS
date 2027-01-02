@@ -4,11 +4,13 @@
 
 mod access_denied_modal;
 mod ai_drawer;
+mod context_menu;
 mod file_list;
 mod icons;
 mod ipc;
 mod preview_drawer;
 mod properties_modal;
+mod remote_modal;
 mod settings_modal;
 mod shell;
 mod sidebar;
@@ -16,6 +18,7 @@ mod status_bar;
 mod theme;
 mod titlebar;
 mod toolbar;
+mod ui_shared;
 mod win32_chrome;
 mod workspaces_modal;
 
@@ -46,6 +49,7 @@ use crate::win32_chrome::query_process_memory_stats;
 struct CliArgs {
     measure_idle_ram: bool,
     new_window: bool,
+    elevated: bool,
     path: Option<PathBuf>,
 }
 
@@ -53,6 +57,7 @@ impl CliArgs {
     fn parse() -> Self {
         let mut measure_idle_ram = false;
         let mut new_window = false;
+        let mut elevated = false;
         let mut path = None;
 
         for arg in std::env::args_os().skip(1) {
@@ -61,6 +66,7 @@ impl CliArgs {
                 match s {
                     "--measure-idle-ram" => measure_idle_ram = true,
                     "--new-window" => new_window = true,
+                    "--elevated" => elevated = true,
                     "/e" | "/e," | "/n" | "/n," | "/separate" => {}
                     _ if path.is_none() => {
                         let cleaned = s
@@ -94,6 +100,7 @@ impl CliArgs {
         Self {
             measure_idle_ram,
             new_window,
+            elevated,
             path,
         }
     }
@@ -106,15 +113,43 @@ pub(crate) fn location_from_cli_path(path: Option<PathBuf>) -> Location {
         return Location::ThisPc;
     };
     let raw = p.to_string_lossy();
+    if let Some(parsed) = explorer_fs::parse_remote_url(&raw) {
+        if let Some(pass) = parsed.inline_password
+            && let Location::Remote {
+                scheme,
+                ref host,
+                port,
+                ref username,
+                ..
+            } = parsed.location
+        {
+            let _ = explorer_fs::save_remote_password(
+                scheme,
+                host,
+                port,
+                username.as_deref().unwrap_or(""),
+                &pass,
+            );
+        }
+        return parsed.location;
+    }
     if raw.starts_with("::") || raw.starts_with("shell:") {
         if raw.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
             || raw.eq_ignore_ascii_case("shell:MyComputerFolder")
         {
             return Location::ThisPc;
         }
+        let lower = raw.to_ascii_lowercase();
+        let friendly = if lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+            || lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+        {
+            CompactString::const_new("Home")
+        } else {
+            CompactString::new(raw.as_ref())
+        };
         return Location::Shell {
             parsing_name: raw.into_owned(),
-            display_name: CompactString::new(p.to_string_lossy().as_ref()),
+            display_name: friendly,
         };
     }
     if explorer_fs::is_recycle_bin_disk_path(&p) {
@@ -150,7 +185,20 @@ pub(crate) fn location_from_cli_path(path: Option<PathBuf>) -> Location {
     Location::Fs(p)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "Entry point handles OpenSSH askpass, CLI parsing, elevated IPC bypass, settings, services, and GPUI app run"
+)]
 fn main() -> Result<()> {
+    // Fast-path OpenSSH `SSH_ASKPASS` responder used by native Windows `sftp.exe` connections.
+    if let Ok(secret) = std::env::var("EXPLORERRS_ASKPASS_SECRET") {
+        use std::io::Write as _;
+        let _ = std::io::stdout().write_all(secret.as_bytes());
+        let _ = std::io::stdout().write_all(b"\n");
+        let _ = std::io::stdout().flush();
+        return Ok(());
+    }
+
     let cli = CliArgs::parse();
     if cli.measure_idle_ram {
         crate::win32_chrome::attach_parent_console_if_available();
@@ -170,7 +218,10 @@ fn main() -> Result<()> {
     };
     let initial_path = cli.path.clone();
 
-    let ipc_server = if cli.measure_idle_ram {
+    // Never forward elevated Administrator instances back to a non-elevated primary instance via
+    // IPC — otherwise `Open as Administrator` would silently downgrade back to a standard token.
+    let skip_ipc = cli.measure_idle_ram || cli.elevated || explorer_fs::is_process_elevated();
+    let ipc_server = if skip_ipc {
         None
     } else {
         let cmd = if cli.new_window {

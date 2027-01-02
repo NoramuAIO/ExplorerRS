@@ -657,6 +657,168 @@ define_text_keys! {
     ExtractingProgress => ("Çıkarılıyor", "Extracting"),
     /// Live progress badge shown while emptying the entire Recycle Bin.
     EmptyingRecycleBin => ("Geri Dönüşüm Kutusu boşaltılıyor...", "Emptying Recycle Bin..."),
+
+    /// Settings label for Preview pane width preset.
+    SettingsPreviewSize => ("Önizleme Boyutu", "Preview Size"),
+    /// Small preview pane preset.
+    PreviewSizeSmall => ("Küçük", "Small"),
+    /// Medium preview pane preset.
+    PreviewSizeMedium => ("Orta", "Medium"),
+    /// Large preview pane preset.
+    PreviewSizeLarge => ("Büyük", "Large"),
+    /// Settings toggle for displaying file extensions.
+    SettingsShowFileExtensions => ("Dosya Uzantılarını Göster", "Show File Extensions"),
+    /// Settings label for maximum pinned folders in Quick Access (`None` = unlimited).
+    SettingsMaxPinnedFolders => ("Maks. Sabitlenen Klasör", "Max Pinned Folders"),
+    /// Label indicating unlimited pinned folders.
+    Unlimited => ("Sınırsız", "Unlimited"),
+    /// Settings toggle for asking confirmation before moving items to Recycle Bin.
+    SettingsConfirmMoveToRecycle => ("Geri Dönüşüm Kutusuna Taşırken Sor", "Confirm Move to Recycle Bin"),
+    /// Settings toggle for asking confirmation before permanently deleting items in Recycle Bin.
+    SettingsConfirmRecycleDelete => ("Geri Dönüşüm Kutusunda Kalıcı Silerken Sor", "Confirm Permanent Delete in Recycle Bin"),
+    /// Settings tab for customizing Right-Click, Shift+Right-Click, and `New >` menus.
+    SettingsTabContextMenu => ("Sağ Tık & Yeni", "Context & New"),
+    /// Section heading for normal Right-Click items in Settings.
+    ContextMenuNormalItems => ("Sağ Tık Menüsü Öğeleri", "Right-Click Menu Items"),
+    /// Section heading for Shift + Right-Click extra items in Settings.
+    ContextMenuShiftItems => ("Shift + Sağ Tık Ekstra Öğeler", "Shift + Right-Click Extra Items"),
+    /// Section heading for user-defined custom Right-Click commands.
+    ContextMenuCustomItems => ("Özel Sağ Tık Öğeleri", "Custom Right-Click Items"),
+    /// Section heading for `New >` submenu items in Settings.
+    NewMenuItems => ("Yeni > Menüsü Öğeleri", "New > Menu Items"),
+    /// Button to add a custom item to context menu or `New >` menu.
+    AddCustomItem => ("Ekle", "Add"),
+    /// Right-click `New >` cascading submenu label.
+    ContextMenuNew => ("Yeni", "New"),
+    /// `New > Text Document` default label.
+    NewTextDocument => ("Metin Belgesi", "Text Document"),
+    /// Shift + Right-Click `Open PowerShell here` action.
+    OpenPowerShellHere => ("PowerShell'i Burada Aç", "Open PowerShell here"),
+    /// Context menu action to run an executable as Windows Administrator.
+    RunAsAdmin => ("Yönetici olarak çalıştır", "Run as administrator"),
+    /// Shift + Right-Click action to run an executable as a different Windows user.
+    RunAsDifferentUser => ("Farklı kullanıcı olarak çalıştır", "Run as different user"),
+    /// Context menu action to create a `.lnk` Windows shortcut beside the selected item.
+    CreateShortcut => ("Kısayol oluştur", "Create shortcut"),
+    /// Context menu action to undo the last rename, move, or recycle deletion.
+    UndoAction => ("Geri Al", "Undo"),
+    /// Toolbar button to pin the active folder to Quick Access.
+    PinFolder => ("Klasörü Sabitle", "Pin Folder"),
+    /// Toolbar button state when the active folder is already pinned.
+    PinnedFolder => ("Sabitlendi", "Pinned"),
+    /// Sidebar divider heading for user-pinned folders below Videos.
+    PinnedFolders => ("Sabitlenenler", "Pinned"),
+    /// Remote FTP/SFTP connection dialog title.
+    RemoteConnectTitle => ("FTP / SFTP Bağlantısı", "FTP / SFTP Connection"),
+    /// Remote FTP/SFTP username input label.
+    RemoteUsername => ("Kullanıcı Adı", "Username"),
+    /// Remote FTP/SFTP password input label.
+    RemotePassword => ("Parola", "Password"),
+    /// Remote FTP/SFTP connect button.
+    RemoteConnect => ("Bağlan", "Connect"),
+    /// Anonymous FTP login button.
+    RemoteAnonymous => ("Anonim Bağlan", "Connect Anonymously"),
+    /// Friendly name for Windows Home virtual shell folder (`::{F874310E-...}`).
+    WindowsHome => ("Giriş", "Home"),
+    /// Elevated Administrator window indicator badge.
+    AdminBadge => ("Yönetici", "Admin"),
+    /// Video preview frame badge label.
+    KindVideo => ("Video", "Video"),
+    /// Audio file preview badge label.
+    KindAudio => ("Ses Dosyası", "Audio"),
+    /// PDF document preview badge label.
+    KindPdf => ("PDF Belgesi", "PDF Document"),
+    /// Office document preview badge label.
+    KindDocument => ("Belge", "Document"),
+    /// Source code / text preview badge label.
+    KindCode => ("Kod / Metin", "Code / Text"),
+    /// Shortcut preview badge label.
+    KindShortcut => ("Kısayol", "Shortcut"),
+    /// Executable preview badge label.
+    KindApplication => ("Uygulama", "Application"),
+    /// Shift-only badge toggle label for custom context menu items.
+    ShiftOnlyLabel => ("Sadece Shift", "Shift only"),
+    /// Generic enabled state label.
+    EnabledLabel => ("Açık", "On"),
+    /// Generic disabled state label.
+    DisabledLabel => ("Kapalı", "Off"),
+    /// Settings heading for default directory sort order.
+    SettingsDefaultSort => ("Varsayılan Dosya Sıralaması", "Default File Sort"),
+    /// Settings heading for default Windows-style grouping.
+    SettingsDefaultGroupBy => ("Varsayılan Gruplandırma", "Default Group By"),
+    /// Sort preset: Date Modified descending (newest first).
+    SortNewestFirst => ("Önce En Yeni", "Newest First"),
+    /// Sort preset: Date Modified ascending (oldest first).
+    SortOldestFirst => ("Önce En Eski", "Oldest First"),
+    /// Sort preset: Name ascending (A-Z).
+    SortNameAsc => ("Ad (A–Z)", "Name (A–Z)"),
+    /// Sort preset: Name descending (Z-A).
+    SortNameDesc => ("Ad (Z–A)", "Name (Z–A)"),
+    /// Sort preset: Size descending (largest first).
+    SortLargestFirst => ("Önce En Büyük", "Largest First"),
+    /// Sort column: Random shuffled order.
+    SortRandom => ("Rastgele", "Random"),
+    /// Sort direction: Ascending.
+    SortAscending => ("Artan", "Ascending"),
+    /// Sort direction: Descending.
+    SortDescending => ("Azalan", "Descending"),
+    /// Toolbar/Settings grouping section title.
+    GroupByTitle => ("Gruplandır", "Group by"),
+    /// Group By: None (flat list).
+    GroupByNone => ("Yok", "None"),
+    /// Group By: Date Modified with Windows-style bucket example.
+    GroupByDateModified => (
+        "Değiştirme Tarihi (Bugün, Dün...)",
+        "Date Modified (Today, Yesterday...)"
+    ),
+    /// Group By: Date Modified short label for toolbar popover.
+    GroupByDateShort => ("Değiştirme Tarihi", "Date Modified"),
+    /// Windows-style date group header: Today.
+    GroupToday => ("Bugün", "Today"),
+    /// Windows-style date group header: Yesterday.
+    GroupYesterday => ("Dün", "Yesterday"),
+    /// Windows-style date group header: Earlier this week.
+    GroupEarlierThisWeek => ("Bu haftanın başlarında", "Earlier this week"),
+    /// Windows-style date group header: Last week.
+    GroupLastWeek => ("Geçen hafta", "Last week"),
+    /// Windows-style date group header: Earlier this month.
+    GroupEarlierThisMonth => ("Bu ayın başlarında", "Earlier this month"),
+    /// Windows-style date group header: Last month.
+    GroupLastMonth => ("Geçen ay", "Last month"),
+    /// Windows-style date group header: Earlier this year.
+    GroupEarlierThisYear => ("Bu yılın başlarında", "Earlier this year"),
+    /// Windows-style date group header: A long time ago.
+    GroupLongTimeAgo => ("Uzun zaman önce", "A long time ago"),
+    /// Windows-style date group header: Unspecified date.
+    GroupUnspecified => ("Belirtilmemiş", "Unspecified"),
+    /// Size group header: Empty (0 KB).
+    GroupSizeEmpty => ("Boş (0 KB)", "Empty (0 KB)"),
+    /// Size group header: Tiny (0 - 16 KB).
+    GroupSizeTiny => ("Çok Küçük (0 – 16 KB)", "Tiny (0 – 16 KB)"),
+    /// Size group header: Small (16 KB - 1 MB).
+    GroupSizeSmall => ("Küçük (16 KB – 1 MB)", "Small (16 KB – 1 MB)"),
+    /// Size group header: Medium (1 - 128 MB).
+    GroupSizeMedium => ("Orta (1 – 128 MB)", "Medium (1 – 128 MB)"),
+    /// Size group header: Large (128 MB - 1 GB).
+    GroupSizeLarge => ("Büyük (128 MB – 1 GB)", "Large (128 MB – 1 GB)"),
+    /// Size group header: Huge (1 - 4 GB).
+    GroupSizeHuge => ("Çok Büyük (1 – 4 GB)", "Huge (1 – 4 GB)"),
+    /// Size group header: Gigantic (> 4 GB).
+    GroupSizeGigantic => ("Devasa (> 4 GB)", "Gigantic (> 4 GB)"),
+    /// Group header for folders when grouped by type or size.
+    GroupFolders => ("Klasörler", "Folders"),
+    /// Group header for symbols/other names.
+    GroupOther => ("Diğer", "Other"),
+    /// Action to re-randomize order when Random sort is active.
+    ReshuffleRandom => ("Yeniden Karıştır", "Reshuffle"),
+    /// Localized word appended on copy collisions (`Folder - Copy`, `Klasör - Kopya`).
+    CopySuffixWord => ("Kopya", "Copy"),
+    /// Section heading for USB / OTG / MTP / PTP portable devices under This PC.
+    PortableDevices => ("USB & Taşınabilir Cihazlar", "USB & Portable Devices"),
+    /// Fallback label for removable USB / OTG storage drives.
+    RemovableDrive => ("USB / Çıkarılabilir Disk", "USB / Removable Drive"),
+    /// Subtitle label for a connected portable device (phone, camera, OTG).
+    PortableDevice => ("Taşınabilir Cihaz", "Portable Device"),
 }
 
 /// Returns the static localized UI string for `(locale, key)` with zero heap allocation.

@@ -15,16 +15,22 @@ pub mod workspaces;
 pub use error::CoreError;
 pub use i18n::{Locale, TextKey, detect_system_locale, format_bytes, locale_from_lang_id, tr};
 pub use settings::{
-    AiLanguageMode, AppSettings, DEFAULT_JOURNAL_RETENTION, DEFAULT_SEARCH_INDEX_MB,
-    DEFAULT_THUMBNAIL_CACHE_MB, MAX_JOURNAL_RETENTION, MAX_SEARCH_INDEX_MB, MAX_THUMBNAIL_CACHE_MB,
-    MIN_JOURNAL_RETENTION, MIN_SEARCH_INDEX_MB, MIN_THUMBNAIL_CACHE_MB, ThemePreference, ViewMode,
+    AiLanguageMode, AppSettings, ContextMenuConfig, CustomMenuEntry, CustomNewEntry,
+    DEFAULT_JOURNAL_RETENTION, DEFAULT_SEARCH_INDEX_MB, DEFAULT_THUMBNAIL_CACHE_MB,
+    MAX_JOURNAL_RETENTION, MAX_SEARCH_INDEX_MB, MAX_THUMBNAIL_CACHE_MB, MIN_JOURNAL_RETENTION,
+    MIN_SEARCH_INDEX_MB, MIN_THUMBNAIL_CACHE_MB, PreviewSize, ThemePreference, ViewMode,
     default_settings_path, load_settings, save_settings_atomic,
 };
 pub use shortcuts::{
     ShortcutAction, effective_shortcut_binding, format_shortcut_display, is_valid_shortcut_binding,
     normalize_shortcut_binding,
 };
-pub use sort::{SortColumn, SortDirection, compare_natural, sort_entries, sort_entries_by_key};
+pub use sort::{
+    DateGroup, EntryGroupRange, GroupBy, NameGroup, SizeGroup, SortColumn, SortDirection,
+    civil_from_days, compare_natural, compute_entry_groups, date_group_for_timestamp,
+    sort_and_group_entries_by_key, sort_entries, sort_entries_by_key,
+    sort_entries_by_key_with_seed, sort_entries_with_seed,
+};
 pub use state::{
     AppState, ClipboardIntent, ClipboardOp, CloseTabOutcome, MAX_HISTORY_LEN, RightDrawer, TabId,
     TabState, WindowId, WindowState,

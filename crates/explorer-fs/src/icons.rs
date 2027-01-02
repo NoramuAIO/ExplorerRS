@@ -28,7 +28,7 @@ use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     SHGFI_PIDL, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SHGetImageList,
     SHIL_EXTRALARGE, SHIL_JUMBO, SHParseDisplayName, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
-    SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
+    SIIGBF_INCACHEONLY, SIIGBF_RESIZETOFIT, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 use windows::core::{HRESULT, PCWSTR};
@@ -1002,14 +1002,49 @@ fn load_shell_thumbnail_on_sta(
         cy: edge_i32,
     };
 
+    let cache_only = (flags.0 & SIIGBF_INCACHEONLY.0) != 0;
     #[expect(
         unsafe_code,
         reason = "Extracting shell thumbnail bitmap via IShellItemImageFactory::GetImage"
     )]
     // SAFETY: `factory` is a valid COM interface pointer initialized on this STA thread.
-    let hbm = match unsafe { factory.GetImage(size, flags) } {
+    let first_attempt = unsafe { factory.GetImage(size, flags) };
+
+    let hbm = match first_attempt {
         Ok(hbm) => BitmapGuard(hbm),
-        Err(err) if is_no_thumbnail_hresult(err.code()) => return Ok(None),
+        Err(err) if is_no_thumbnail_hresult(err.code()) => {
+            if cache_only {
+                return Ok(None);
+            }
+            // Some video codecs (e.g. MP4/HEVC/AV1) fail `SIIGBF_THUMBNAILONLY` at large edges
+            // (512px) or return `WTS_E_EXTRACTIONPENDING` until queried at 256px / `RESIZETOFIT`.
+            let retry_edge = edge_i32.min(256);
+            let retry_size = SIZE {
+                cx: retry_edge,
+                cy: retry_edge,
+            };
+            let retry_flags = SIIGBF(SIIGBF_THUMBNAILONLY.0 | SIIGBF_RESIZETOFIT.0);
+            #[expect(
+                unsafe_code,
+                reason = "Retrying shell thumbnail extraction at 256px RESIZETOFIT for video/media codecs"
+            )]
+            // SAFETY: `factory` is a valid COM interface pointer on this STA thread.
+            let second = unsafe { factory.GetImage(retry_size, retry_flags) }.or_else(|_| {
+                let fallback_flags = SIIGBF(SIIGBF_RESIZETOFIT.0);
+                #[expect(
+                    unsafe_code,
+                    reason = "Final fallback shell thumbnail extraction with SIIGBF_RESIZETOFIT"
+                )]
+                // SAFETY: `factory` is a valid COM interface pointer on this STA thread.
+                unsafe {
+                    factory.GetImage(retry_size, fallback_flags)
+                }
+            });
+            match second {
+                Ok(hbm) => BitmapGuard(hbm),
+                Err(_) => return Ok(None),
+            }
+        }
         Err(err) => {
             return Err(FsError::Win32 {
                 api: "IShellItemImageFactory::GetImage",
@@ -1024,11 +1059,11 @@ fn load_shell_thumbnail_on_sta(
     }
 
     let (width, height, pixels) = hbitmap_to_rgba_vec(hbm.0)?;
-    Ok(Some(RgbaImage {
+    Ok(Some(ensure_visible_alpha(RgbaImage {
         width,
         height,
         pixels: Arc::from(pixels),
-    }))
+    })))
 }
 
 const fn is_no_thumbnail_hresult(hr: HRESULT) -> bool {

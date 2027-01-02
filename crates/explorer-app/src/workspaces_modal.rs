@@ -9,8 +9,7 @@ use explorer_core::{
     Locale, TextKey, WORKSPACE_COLOR_PALETTE, Workspace, WorkspaceIcon, WorkspaceStore, tr,
 };
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::Sizable;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
     StatefulInteractiveElement, Styled, Window, deferred, div, px, rgb, rgba,
@@ -18,6 +17,7 @@ use gpui_kit::{
 
 use crate::icons::{AppIcon, render_icon, render_tinted_badge};
 use crate::theme::FluentTheme;
+use crate::ui_shared::themed_input;
 
 /// Maps a [`WorkspaceIcon`] to its embedded [`AppIcon`].
 #[must_use]
@@ -395,16 +395,8 @@ pub fn render_workspaces_modal(
                 .flex()
                 .flex_row()
                 .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(name_input).small().cleanable(true)),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .child(Input::new(desc_input).small().cleanable(true)),
-                ),
+                .child(div().flex_1().child(themed_input(name_input, theme, true)))
+                .child(div().flex_1().child(themed_input(desc_input, theme, true))),
         )
         .child(form_footer);
 

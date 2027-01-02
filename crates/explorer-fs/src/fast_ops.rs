@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ELEVATION_REQUIRED, HWND, MAX_PATH, RPC_E_CHANGED_MODE, WIN32_ERROR,
+    CloseHandle, ERROR_ELEVATION_REQUIRED, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, HANDLE,
+    HWND, MAX_PATH, RPC_E_CHANGED_MODE, WIN32_ERROR,
 };
+use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::Storage::FileSystem::{
     CopyFileW, DeleteFileW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_FLAGS_AND_ATTRIBUTES,
@@ -22,7 +24,8 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree, CoUninitialize,
 };
 use windows::Win32::System::Threading::{
-    CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateProcessW, GetCurrentProcess, OpenProcessToken, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, STARTUPINFOW,
 };
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -252,8 +255,56 @@ pub fn launch_via_shell_execute_fast(
     })
 }
 
+/// Returns `true` when the current process token is running with Windows Administrator elevation.
+#[must_use]
+pub fn is_process_elevated() -> bool {
+    let mut token = HANDLE::default();
+    #[expect(
+        unsafe_code,
+        reason = "Opening current process token to check Windows UAC elevation state"
+    )]
+    // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) }.is_err() {
+        return false;
+    }
+
+    let mut elevation = TOKEN_ELEVATION::default();
+    #[allow(clippy::cast_possible_truncation)]
+    let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+    let mut returned = 0_u32;
+    #[expect(
+        unsafe_code,
+        reason = "Querying TokenElevation from process token via GetTokenInformation"
+    )]
+    // SAFETY: `token` is a valid handle opened above and `elevation` has size `size`.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elevation).cast()),
+            size,
+            &raw mut returned,
+        )
+    }
+    .is_ok();
+
+    #[expect(
+        unsafe_code,
+        reason = "Closing process token handle after elevation check"
+    )]
+    // SAFETY: `token` was opened by `OpenProcessToken`.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+
+    ok && elevation.TokenIsElevated != 0
+}
+
 /// Launches an elevated (`runas`) instance of `ExplorerRS` directly at `folder_path` so the user
 /// can inspect administrator-protected folders from our Fluent 2 Access Denied modal.
+///
+/// Passes `--elevated --new-window` so the elevated child process never forwards back to a
+/// non-elevated primary instance via IPC.
 ///
 /// # Errors
 ///
@@ -265,7 +316,7 @@ pub fn open_folder_as_admin(folder_path: &Path, owner_hwnd: Option<isize>) -> Re
         source,
     })?;
     let exe_wide = to_shell_wide_path(&exe)?;
-    let params = format!("--new-window \"{}\"", folder_path.display());
+    let params = format!("--elevated --new-window \"{}\"", folder_path.display());
     let mut params_wide: Vec<u16> = params.encode_utf16().collect();
     params_wide.push(0);
 
@@ -333,34 +384,93 @@ pub fn fast_move_paths(srcs: &[PathBuf], dst_dir: &Path) -> FastBatchOutcome {
     outcome
 }
 
-/// Fast non-overwriting copy using Win32 `CopyFileW(bFailIfExists = TRUE)` for files and
-/// recursive directory copies.
+/// Resolves a collision-free copy destination path inside `dst_dir` using the localized
+/// `copy_word` (for example `"Kopya"` in Turkish or `"Copy"` in English):
 ///
-/// Collisions, symlinks/reparse items, and access-denied paths are returned in
-/// [`FastBatchOutcome::fallback`] so the caller can hand only those to `IFileOperation` or show
-/// the Fluent 2 Access Denied dialog.
+/// - When `dst_dir\<name>` does not exist, returns `dst_dir\<name>`.
+/// - When a folder or extensionless file collides:
+///   `Folder - Copy`, `Folder - Copy (2)`, `Folder - Copy (3)`, ...
+///   (`Klasör - Kopya`, `Klasör - Kopya (2)`, `Klasör - Kopya (3)`, ...)
+/// - When a regular file with extension collides:
+///   `report - Copy.pdf`, `report - Copy (2).pdf`, `report - Copy (3).pdf`, ...
+#[must_use]
+pub fn resolve_unique_copy_destination(src: &Path, dst_dir: &Path, copy_word: &str) -> PathBuf {
+    let Some(name_os) = src.file_name() else {
+        return dst_dir.to_path_buf();
+    };
+    let direct = dst_dir.join(name_os);
+    if fs::symlink_metadata(extended_path_buf(&direct)).is_err() {
+        return direct;
+    }
+
+    let suffix = if copy_word.trim().is_empty() {
+        "Copy"
+    } else {
+        copy_word.trim()
+    };
+    let is_dir = fs::symlink_metadata(extended_path_buf(src)).is_ok_and(|m| m.is_dir());
+    let name_str = name_os.to_string_lossy();
+    let (stem, ext_suffix) = if is_dir {
+        (name_str.as_ref(), "")
+    } else if let Some(dot_idx) = name_str.rfind('.')
+        && dot_idx > 0
+        && dot_idx + 1 < name_str.len()
+    {
+        (&name_str[..dot_idx], &name_str[dot_idx..])
+    } else {
+        (name_str.as_ref(), "")
+    };
+
+    let first_name = format!("{stem} - {suffix}{ext_suffix}");
+    let first_candidate = dst_dir.join(&first_name);
+    if fs::symlink_metadata(extended_path_buf(&first_candidate)).is_err() {
+        return first_candidate;
+    }
+
+    for n in 2_u32..10_000 {
+        let numbered_name = format!("{stem} - {suffix} ({n}){ext_suffix}");
+        let candidate = dst_dir.join(&numbered_name);
+        if fs::symlink_metadata(extended_path_buf(&candidate)).is_err() {
+            return candidate;
+        }
+    }
+
+    direct
+}
+
+/// Fast non-overwriting copy using Win32 `CopyFileW(bFailIfExists = TRUE)` for files and
+/// recursive directory copies, defaulting collision names to English `"Copy"`.
 #[must_use]
 pub fn fast_copy_paths(srcs: &[PathBuf], dst_dir: &Path) -> FastBatchOutcome {
+    fast_copy_paths_with_copy_label(srcs, dst_dir, "Copy")
+}
+
+/// Fast non-overwriting copy using Win32 `CopyFileW(bFailIfExists = TRUE)` for files and
+/// recursive directory copies, automatically naming collisions using localized `copy_word`
+/// (`Folder - Copy`, `Folder - Copy (2)`, ... or `Klasör - Kopya`, `Klasör - Kopya (2)`, ...).
+///
+/// Symlinks/reparse items and access-denied paths are returned in [`FastBatchOutcome::fallback`]
+/// so the caller can hand only those to `IFileOperation` or show the Fluent 2 Access Denied dialog.
+#[must_use]
+pub fn fast_copy_paths_with_copy_label(
+    srcs: &[PathBuf],
+    dst_dir: &Path,
+    copy_word: &str,
+) -> FastBatchOutcome {
     let mut outcome = FastBatchOutcome::default();
     let dst_key = normalize_cmp_path(dst_dir);
 
     for src in srcs {
-        let Some(name) = src.file_name() else {
-            continue;
-        };
-        let src_key = normalize_cmp_path(src);
-        // Same-folder copy needs Windows Explorer's " - Copy" conflict naming -> hand to fallback.
-        if let Some(parent) = src.parent()
-            && normalize_cmp_path(parent) == dst_key
-        {
-            outcome.fallback.push(src.clone());
+        if src.file_name().is_none() {
             continue;
         }
+        let src_key = normalize_cmp_path(src);
+        // Never copy a folder recursively into itself or one of its own subdirectories.
         if dst_key == src_key || dst_key.starts_with(&format!("{src_key}\\")) {
             continue;
         }
 
-        let dst = dst_dir.join(name);
+        let dst = resolve_unique_copy_destination(src, dst_dir, copy_word);
         match copy_entry_no_overwrite(src, &dst) {
             Ok(()) => outcome.succeeded += 1,
             Err(err) => {
@@ -644,8 +754,11 @@ pub fn delete_recycle_bin_item(
     let candidate = Path::new(disk_str);
     if is_recycle_bin_disk_path(candidate) {
         let ext_candidate = extended_path_buf(candidate);
-        if fs::symlink_metadata(&ext_candidate).is_ok() {
-            delete_path_recursive_fast(candidate)?;
+        if fs::symlink_metadata(&ext_candidate).is_ok()
+            && let Err(err) = delete_path_recursive_fast(candidate)
+            && !is_not_found_error(&err)
+        {
+            return Err(err);
         }
         // Always remove the companion `$I...` (or `$R...`) record using extended `\\?\` paths so
         // orphan metadata entries never linger in the Recycle Bin.
@@ -670,10 +783,24 @@ pub fn delete_recycle_bin_item(
         return Ok(());
     }
 
-    invoke_item_canonical_verb_by_parsing_name(parsing_name, "delete", owner_hwnd, true)
+    match invoke_item_canonical_verb_by_parsing_name(parsing_name, "delete", owner_hwnd, true) {
+        Ok(()) => Ok(()),
+        Err(err) if is_not_found_error(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
 }
 
-/// Permanently deletes a batch of Recycle Bin items in parallel (up to 4 worker threads), updating
+fn is_not_found_error(err: &FsError) -> bool {
+    match err {
+        FsError::Io { source, .. } => source.kind() == std::io::ErrorKind::NotFound,
+        FsError::Win32 { code, .. } => {
+            *code == ERROR_FILE_NOT_FOUND.0 || *code == ERROR_PATH_NOT_FOUND.0 || *code == 1168
+        }
+        _ => false,
+    }
+}
+
+/// Permanently deletes a batch of Recycle Bin items in parallel (up to 8 worker threads), updating
 /// `progress_done` atomically after each item and notifying Windows Shell once on completion so
 /// the desktop Recycle Bin icon refreshes immediately.
 #[must_use]
@@ -686,7 +813,7 @@ pub fn delete_recycle_bin_items_parallel(
         return RecycleDeleteOutcome::default();
     }
 
-    let worker_count = parsing_names.len().min(4);
+    let worker_count = parsing_names.len().min(8);
     let mut outcome = RecycleDeleteOutcome::default();
     let mut touched_dirs: HashSet<PathBuf> = HashSet::new();
 
@@ -1214,6 +1341,46 @@ mod tests {
         assert_eq!(deleted.succeeded, 1);
         assert_eq!(deleted.fallback, Vec::<std::path::PathBuf>::new());
         assert!(!dst_parent.join("tree").exists());
+    }
+
+    #[test]
+    fn fast_copy_names_colliding_folders_and_files_with_localized_copy_sequence() {
+        use super::fast_copy_paths_with_copy_label;
+
+        let tmp = TempDir::new().unwrap();
+        let folder = tmp.path().join("Klasor");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("a.txt"), b"ok").unwrap();
+
+        // Turkish: 1st -> "Klasor - Kopya", 2nd -> "Klasor - Kopya (2)", 3rd -> "Klasor - Kopya (3)"
+        for _ in 0..3 {
+            let res =
+                fast_copy_paths_with_copy_label(std::slice::from_ref(&folder), tmp.path(), "Kopya");
+            assert_eq!(res.succeeded, 1);
+            assert_eq!(res.fallback, Vec::<std::path::PathBuf>::new());
+        }
+        assert!(tmp.path().join("Klasor - Kopya").join("a.txt").exists());
+        assert!(tmp.path().join("Klasor - Kopya (2)").join("a.txt").exists());
+        assert!(tmp.path().join("Klasor - Kopya (3)").join("a.txt").exists());
+
+        // Dotted folder name must keep dots intact, not split as a file extension.
+        let dotted = tmp.path().join("v1.0");
+        fs::create_dir(&dotted).unwrap();
+        let res_dot =
+            fast_copy_paths_with_copy_label(std::slice::from_ref(&dotted), tmp.path(), "Copy");
+        assert_eq!(res_dot.succeeded, 1);
+        assert!(tmp.path().join("v1.0 - Copy").is_dir());
+
+        // Regular files preserve their extension after the copy suffix.
+        let file = tmp.path().join("rapor.pdf");
+        fs::write(&file, b"pdf").unwrap();
+        for _ in 0..2 {
+            let res =
+                fast_copy_paths_with_copy_label(std::slice::from_ref(&file), tmp.path(), "Copy");
+            assert_eq!(res.succeeded, 1);
+        }
+        assert!(tmp.path().join("rapor - Copy.pdf").is_file());
+        assert!(tmp.path().join("rapor - Copy (2).pdf").is_file());
     }
 
     #[test]

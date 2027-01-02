@@ -1188,6 +1188,25 @@ unsafe fn duplicate_hglobal(src: HGLOBAL) -> Option<HGLOBAL> {
     Some(dst)
 }
 
+/// Returns `true` while the physical Win32 primary mouse button (`VK_LBUTTON`) is held down.
+///
+/// Used by marquee drag selection to immediately cancel a stale rubber-band box if the button was
+/// released outside the application window.
+#[must_use]
+pub fn is_left_mouse_button_down() -> bool {
+    #[expect(
+        unsafe_code,
+        reason = "Querying physical left mouse button state via Win32 GetAsyncKeyState(VK_LBUTTON)"
+    )]
+    // SAFETY: `GetAsyncKeyState` takes a virtual key integer and has no pointer preconditions.
+    let state = unsafe {
+        windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(
+            windows::Win32::UI::Input::KeyboardAndMouse::VK_LBUTTON.0,
+        ))
+    };
+    state < 0
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;

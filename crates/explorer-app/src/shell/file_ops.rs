@@ -12,19 +12,23 @@ use std::time::Duration;
 use compact_str::CompactString;
 use crossbeam_channel::{TryRecvError as CrossbeamTryRecvError, unbounded};
 use explorer_core::{
-    ClipboardIntent, ClipboardOp, SortColumn, SortDirection, TextKey, default_settings_path,
-    save_settings_atomic, sort_entries, tr,
+    ClipboardIntent, ClipboardOp, SortColumn, SortDirection, TextKey, current_unix_epoch_s,
+    default_settings_path, save_settings_atomic, sort_and_group_entries_by_key, tr,
 };
 use explorer_fs::{
     DropEffect, FileEntry, Location, ShellOpKind, SystemClipboardOp, clear_clipboard_if_sequence,
-    clipboard_sequence_number, delete_recycle_bin_items_parallel, empty_recycle_bin,
-    extract_archive_all, extract_archive_entry_to_temp, fast_copy_paths, fast_delete_permanent,
-    fast_move_paths, has_clipboard_files, invoke_shell_item_verb, invoke_shell_item_verb_async,
-    is_filesystem_parsing_name, is_supported_archive_ext, open_folder_as_admin,
-    open_path_default_async, open_properties_dialog_async, open_shell_target_async,
-    pin_to_windows_quick_access, read_clipboard_files, resolve_shortcut_target,
-    set_file_read_only_hidden, stage_archive_entries_for_transfer, unpin_from_windows_quick_access,
-    write_clipboard_files,
+    clipboard_sequence_number, create_new_custom_file, create_new_from_template,
+    create_windows_shortcut, delete_recycle_bin_items_parallel, discover_new_item_templates,
+    discover_shell_tools, download_remote_file_to_temp, empty_recycle_bin, extract_archive_all,
+    extract_archive_entry_to_temp, fast_copy_paths_with_copy_label, fast_delete_permanent,
+    fast_move_paths, find_most_recent_recycled_entry, format_remote_uri, has_clipboard_files,
+    invoke_shell_item_verb, invoke_shell_item_verb_async, is_filesystem_parsing_name,
+    is_supported_archive_ext, join_remote_path, launch_context_command, launch_with_shell_verb,
+    local_utc_offset_secs, open_folder_as_admin, open_path_default_async,
+    open_properties_dialog_async, open_shell_target_async, pin_to_windows_quick_access,
+    read_clipboard_files, resolve_shortcut_target, restore_most_recent_recycled_path,
+    restore_recycle_bin_item_fast, save_remote_password, set_file_read_only_hidden,
+    stage_archive_entries_for_transfer, unpin_from_windows_quick_access, write_clipboard_files,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -40,15 +44,17 @@ use crate::access_denied_modal::{
     AccessDeniedContext, AccessDeniedModalState, render_access_denied_modal,
 };
 use crate::file_list::{
-    ContextMenuAction, ContextMenuState, DraggedEntries, ShellMenuRequestPayload, UndoAction,
-    filename_stem_selection_range, open_in_terminal, open_in_vscode, rgba_to_render_image,
-    run_shell_menu_helper, validate_windows_filename,
+    ContextMenuAction, ContextMenuState, DraggedEntries, ShellMenuRequestPayload,
+    ShellPropertiesRequestPayload, UndoAction, filename_stem_selection_range, open_in_powershell,
+    open_in_terminal, rgba_to_render_image, run_shell_menu_helper, spawn_shell_properties_helper,
+    validate_windows_filename,
 };
 use crate::icons::{AppIcon, palette, render_tinted_badge};
 use crate::properties_modal::{
     PropertiesModalCallbacks, PropertiesModalState, SizeProgress, compute_recursive_size,
     render_properties_modal,
 };
+use crate::remote_modal::{RemoteAuthCallbacks, render_remote_auth_modal};
 use crate::sidebar::{collect_sidebar_snapshot, normalize_pin_key};
 
 use super::{
@@ -468,6 +474,52 @@ impl ExplorerWindow {
                     open_shell_target_async(child_parsing, hwnd);
                 }
             }
+            Location::Remote {
+                scheme,
+                host,
+                port,
+                username,
+                path,
+            } => {
+                let next_remote = join_remote_path(&path, entry.name.as_str());
+                if entry.flags.is_dir() {
+                    self.navigate_pane(
+                        pane_idx,
+                        Location::Remote {
+                            scheme,
+                            host,
+                            port,
+                            username,
+                            path: CompactString::new(next_remote),
+                        },
+                        window,
+                        cx,
+                    );
+                } else {
+                    let hwnd = window_hwnd(window);
+                    let _ = std::thread::Builder::new()
+                        .name("explorer-remote-download".to_owned())
+                        .spawn(move || {
+                            match download_remote_file_to_temp(
+                                scheme,
+                                &host,
+                                port,
+                                username.as_deref().unwrap_or(""),
+                                None,
+                                &next_remote,
+                            ) {
+                                Ok(local) => open_path_default_async(local, hwnd),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        ?err,
+                                        remote = %next_remote,
+                                        "failed to download remote file"
+                                    );
+                                }
+                            }
+                        });
+                }
+            }
         }
     }
 
@@ -668,19 +720,33 @@ impl ExplorerWindow {
             return;
         }
 
+        let now_secs = i64::try_from(current_unix_epoch_s()).unwrap_or(0);
+        let now_ns = now_secs.saturating_mul(1_000_000_000);
         let mut new_entries = (**self.pane_entries(pane_idx)).clone();
         new_entries.push(FileEntry {
             name: CompactString::from(candidate.as_str()),
             name_fold: CompactString::from(candidate.to_lowercase()),
             ext_id: explorer_fs::ExtId::NONE,
             size: 0,
-            modified_ns: 0,
-            created_ns: 0,
+            modified_ns: now_ns,
+            created_ns: now_ns,
             flags: explorer_fs::EntryFlags::DIR,
         });
         let (col, dir_sort) = self.pane_sort(pane_idx);
+        let group_by = self.pane_group_by(pane_idx);
         let interner = Arc::clone(&self.interner);
-        sort_entries(&mut new_entries, col, dir_sort, true, &interner);
+        sort_and_group_entries_by_key(
+            &mut new_entries,
+            |e| e,
+            col,
+            dir_sort,
+            group_by,
+            true,
+            &interner,
+            self.sort_seed,
+            now_secs,
+            local_utc_offset_secs(),
+        );
         let created_idx = new_entries
             .iter()
             .position(|e| e.name.as_str() == candidate)
@@ -690,6 +756,10 @@ impl ExplorerWindow {
         self.begin_inline_rename(window, cx);
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Dispatches Ctrl+Z undo for Rename, Move, and Recycle Bin restoration with elevated fallback"
+    )]
     pub(super) fn undo_last_op(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(action) = self.file_list.undo_stack.pop() else {
             return;
@@ -764,6 +834,60 @@ impl ExplorerWindow {
                     let _ = this.update_in(cx, |view, window, cx| {
                         if let Err(err) = res {
                             tracing::warn!(?err, "undo move failed");
+                        } else {
+                            view.refresh_all_panes(window, cx);
+                        }
+                    });
+                })
+                .detach();
+            }
+            UndoAction::Recycle { orig_paths } => {
+                if orig_paths.is_empty() {
+                    return;
+                }
+                cx.spawn_in(window, async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            for orig in orig_paths {
+                                match restore_most_recent_recycled_path(&orig) {
+                                    Ok(Some(_)) => {}
+                                    Ok(None) => {
+                                        tracing::debug!(
+                                            path = %orig.display(),
+                                            "no matching Recycle Bin entry found for undo"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        // Elevated / protected folders (e.g. System32): fall back
+                                        // to Windows Shell `"undelete"` verb on the `$R` item so
+                                        // UAC prompts cleanly and restores the original name.
+                                        if let Some((r_path, _)) =
+                                            find_most_recent_recycled_entry(&orig)
+                                        {
+                                            let parsing = r_path.to_string_lossy().into_owned();
+                                            invoke_shell_item_verb(&parsing, "undelete", hwnd)?;
+                                        } else {
+                                            return Err(err);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok::<(), explorer_fs::FsError>(())
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        if let Err(err) = res {
+                            tracing::warn!(?err, "undo recycle failed");
+                            if err.is_access_denied() {
+                                view.access_denied_modal = Some(AccessDeniedModalState {
+                                    context: AccessDeniedContext::FileOperation {
+                                        path: PathBuf::from(r"C:\$Recycle.Bin"),
+                                        detail: err.to_string(),
+                                    },
+                                });
+                                cx.notify();
+                            }
                         } else {
                             view.refresh_all_panes(window, cx);
                         }
@@ -1034,13 +1158,14 @@ impl ExplorerWindow {
 
         let worker = self.services.shell_op_worker.clone();
         let hwnd = window_hwnd(window);
+        let copy_word = tr(self.locale, TextKey::CopySuffixWord);
 
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let outcome = if is_copy {
-                        fast_copy_paths(&filtered, &dst_dir)
+                        fast_copy_paths_with_copy_label(&filtered, &dst_dir, copy_word)
                     } else {
                         fast_move_paths(&filtered, &dst_dir)
                     };
@@ -1154,13 +1279,22 @@ impl ExplorerWindow {
                 return;
             }
             self.file_list.context_menu = None;
+            let confirm_rb = self
+                .app_state
+                .borrow()
+                .settings()
+                .confirm_recycle_bin_delete;
             self.pending_delete = Some(PendingDeleteConfirmation {
                 target: DeleteTarget::RecycleBinItems(items),
                 permanent: true,
             });
             let focus = self.pane_file_list(pane_idx).focus_handle.clone();
             window.focus(&focus, cx);
-            cx.notify();
+            if confirm_rb {
+                cx.notify();
+            } else {
+                self.execute_confirmed_delete(window, cx);
+            }
             return;
         }
 
@@ -1169,13 +1303,22 @@ impl ExplorerWindow {
             return;
         }
         self.file_list.context_menu = None;
+        let confirm_recycle = self
+            .app_state
+            .borrow()
+            .settings()
+            .confirm_move_to_recycle_bin;
         self.pending_delete = Some(PendingDeleteConfirmation {
             target: DeleteTarget::FsPaths(paths),
             permanent,
         });
         let focus = self.pane_file_list(pane_idx).focus_handle.clone();
         window.focus(&focus, cx);
-        cx.notify();
+        if !permanent && !confirm_recycle {
+            self.execute_confirmed_delete(window, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     #[expect(
@@ -1280,6 +1423,11 @@ impl ExplorerWindow {
 
                 let worker = self.services.shell_op_worker.clone();
                 let first_path = paths.first().cloned().unwrap_or_default();
+                let undo_orig_paths = if pending.permanent {
+                    Vec::new()
+                } else {
+                    paths.clone()
+                };
                 let permanent = pending.permanent;
 
                 cx.spawn_in(window, async move |this, cx| {
@@ -1328,6 +1476,10 @@ impl ExplorerWindow {
                                     },
                                 });
                             }
+                        } else if !undo_orig_paths.is_empty() {
+                            view.file_list.undo_stack.push(UndoAction::Recycle {
+                                orig_paths: undo_orig_paths,
+                            });
                         }
                         view.refresh_all_panes(window, cx);
                     });
@@ -1689,97 +1841,157 @@ impl ExplorerWindow {
     pub(super) fn open_properties_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane_idx = self.active_pane;
         let fs_paths = self.selected_paths();
-        let (modal_state, size_roots, icon_path, icon_shell, shortcut_path) =
-            if !fs_paths.is_empty() {
-                let state = PropertiesModalState::from_fs_paths(&fs_paths, self.locale);
-                let roots = if state.calculating {
-                    fs_paths.clone()
-                } else {
-                    Vec::new()
-                };
-                let single_path = (fs_paths.len() == 1).then(|| fs_paths[0].clone());
-                let lnk = single_path
-                    .as_ref()
-                    .filter(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-                    })
-                    .cloned();
-                (state, roots, single_path, None, lnk)
-            } else if let Some(loc) = self.pane_location(pane_idx) {
-                match loc {
-                    Location::Fs(dir) => {
-                        let single = vec![dir.clone()];
-                        let state = PropertiesModalState::from_fs_paths(&single, self.locale);
-                        (state, single, Some(dir), None, None)
-                    }
-                    Location::Shell {
-                        display_name,
-                        parsing_name,
-                    } => {
-                        let first_idx = self.pane_selection(pane_idx).first().copied();
-                        if let Some(idx) = first_idx
-                            && let Some(entry) = self.pane_entries(pane_idx).get(idx)
-                        {
-                            let item_parsing = self.pane_shell_parsing_at(pane_idx, idx);
-                            let state = PropertiesModalState::from_virtual_entry(
-                                entry,
-                                display_name.to_string(),
-                                item_parsing.clone(),
-                                self.locale,
-                            );
-                            (state, Vec::new(), None, item_parsing, None)
-                        } else {
-                            let pseudo = FileEntry {
-                                name: display_name,
-                                name_fold: CompactString::default(),
-                                ext_id: explorer_fs::ExtId::NONE,
-                                size: 0,
-                                modified_ns: 0,
-                                created_ns: 0,
-                                flags: explorer_fs::EntryFlags::DIR,
-                            };
-                            let state = PropertiesModalState::from_virtual_entry(
-                                &pseudo,
-                                parsing_name.clone(),
-                                Some(parsing_name.clone()),
-                                self.locale,
-                            );
-                            (state, Vec::new(), None, Some(parsing_name), None)
-                        }
-                    }
-                    Location::ZipArchive {
-                        archive_path,
-                        inner_dir,
-                    } => {
-                        let first_idx = self.pane_selection(pane_idx).first().copied();
-                        if let Some(idx) = first_idx
-                            && let Some(entry) = self.pane_entries(pane_idx).get(idx)
-                        {
-                            let loc_str = if inner_dir.is_empty() {
-                                archive_path.to_string_lossy().into_owned()
-                            } else {
-                                format!("{}\\{inner_dir}", archive_path.display())
-                            };
-                            let state = PropertiesModalState::from_virtual_entry(
-                                entry,
-                                loc_str,
-                                None,
-                                self.locale,
-                            );
-                            (state, Vec::new(), None, None, None)
-                        } else {
-                            let single = vec![archive_path.clone()];
-                            let state = PropertiesModalState::from_fs_paths(&single, self.locale);
-                            (state, Vec::new(), Some(archive_path), None, None)
-                        }
-                    }
-                    Location::ThisPc | Location::Linux | Location::NetworkLocations => return,
-                }
-            } else {
-                return;
+        let hwnd = window_hwnd(window).unwrap_or(0);
+        let dark_mode = self.theme.dwm_dark;
+
+        // Open the REAL native Windows Properties sheet styled in Dark/Light mode via our isolated
+        // `explorer-shell-helper.exe --properties` host for all local/UNC filesystem targets.
+        let native_paths = if !fs_paths.is_empty() {
+            Some(fs_paths.clone())
+        } else if let Some(Location::Fs(dir)) = self.pane_location(pane_idx) {
+            Some(vec![dir])
+        } else {
+            None
+        };
+        if let Some(paths) = native_paths {
+            self.file_list.context_menu = None;
+            cx.notify();
+            let fallback_path = paths.first().cloned();
+            let payload = ShellPropertiesRequestPayload {
+                owner_hwnd: hwnd,
+                paths,
+                dark_mode,
             };
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(err) = spawn_shell_properties_helper(&payload) {
+                        tracing::warn!(%err, "dark properties helper failed, falling back");
+                        if let Some(p) = fallback_path {
+                            open_properties_dialog_async(p, (hwnd != 0).then_some(hwnd));
+                        }
+                    }
+                })
+                .detach();
+            return;
+        }
+
+        let (modal_state, size_roots, icon_path, icon_shell, shortcut_path) = if !fs_paths
+            .is_empty()
+        {
+            let state = PropertiesModalState::from_fs_paths(&fs_paths, self.locale);
+            let roots = if state.calculating {
+                fs_paths.clone()
+            } else {
+                Vec::new()
+            };
+            let single_path = (fs_paths.len() == 1).then(|| fs_paths[0].clone());
+            let lnk = single_path
+                .as_ref()
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+                })
+                .cloned();
+            (state, roots, single_path, None, lnk)
+        } else if let Some(loc) = self.pane_location(pane_idx) {
+            match loc {
+                Location::Fs(dir) => {
+                    let single = vec![dir.clone()];
+                    let state = PropertiesModalState::from_fs_paths(&single, self.locale);
+                    (state, single, Some(dir), None, None)
+                }
+                Location::Shell {
+                    display_name,
+                    parsing_name,
+                } => {
+                    let first_idx = self.pane_selection(pane_idx).first().copied();
+                    if let Some(idx) = first_idx
+                        && let Some(entry) = self.pane_entries(pane_idx).get(idx)
+                    {
+                        let item_parsing = self.pane_shell_parsing_at(pane_idx, idx);
+                        let state = PropertiesModalState::from_virtual_entry(
+                            entry,
+                            display_name.to_string(),
+                            item_parsing.clone(),
+                            self.locale,
+                        );
+                        (state, Vec::new(), None, item_parsing, None)
+                    } else {
+                        let pseudo = FileEntry {
+                            name: display_name,
+                            name_fold: CompactString::default(),
+                            ext_id: explorer_fs::ExtId::NONE,
+                            size: 0,
+                            modified_ns: 0,
+                            created_ns: 0,
+                            flags: explorer_fs::EntryFlags::DIR,
+                        };
+                        let state = PropertiesModalState::from_virtual_entry(
+                            &pseudo,
+                            parsing_name.clone(),
+                            Some(parsing_name.clone()),
+                            self.locale,
+                        );
+                        (state, Vec::new(), None, Some(parsing_name), None)
+                    }
+                }
+                Location::ZipArchive {
+                    archive_path,
+                    inner_dir,
+                } => {
+                    let first_idx = self.pane_selection(pane_idx).first().copied();
+                    if let Some(idx) = first_idx
+                        && let Some(entry) = self.pane_entries(pane_idx).get(idx)
+                    {
+                        let loc_str = if inner_dir.is_empty() {
+                            archive_path.to_string_lossy().into_owned()
+                        } else {
+                            format!("{}\\{inner_dir}", archive_path.display())
+                        };
+                        let state = PropertiesModalState::from_virtual_entry(
+                            entry,
+                            loc_str,
+                            None,
+                            self.locale,
+                        );
+                        (state, Vec::new(), None, None, None)
+                    } else {
+                        let single = vec![archive_path.clone()];
+                        let state = PropertiesModalState::from_fs_paths(&single, self.locale);
+                        (state, Vec::new(), Some(archive_path), None, None)
+                    }
+                }
+                Location::Remote {
+                    scheme,
+                    host,
+                    port,
+                    username,
+                    path,
+                } => {
+                    let first_idx = self.pane_selection(pane_idx).first().copied();
+                    let uri = format_remote_uri(
+                        scheme,
+                        &host,
+                        port,
+                        username.as_deref().unwrap_or(""),
+                        &path,
+                    );
+                    if let Some(idx) = first_idx
+                        && let Some(entry) = self.pane_entries(pane_idx).get(idx)
+                    {
+                        let state =
+                            PropertiesModalState::from_virtual_entry(entry, uri, None, self.locale);
+                        (state, Vec::new(), None, None, None)
+                    } else {
+                        return;
+                    }
+                }
+                Location::ThisPc | Location::Linux | Location::NetworkLocations => return,
+            }
+        } else {
+            return;
+        };
 
         let cancel_flag = Arc::clone(&modal_state.cancel_flag);
         self.properties_modal = Some(modal_state);
@@ -1988,6 +2200,73 @@ impl ExplorerWindow {
             .detach();
     }
 
+    pub(super) fn submit_remote_auth(
+        &mut self,
+        anonymous: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(modal) = self.remote_modal.take() else {
+            return;
+        };
+        let (username, password) = if anonymous {
+            (String::new(), "explorerrs@localhost".to_owned())
+        } else {
+            (
+                self.remote_user_input.read(cx).value().trim().to_owned(),
+                self.remote_pass_input.read(cx).value().to_string(),
+            )
+        };
+        if !password.is_empty() {
+            let _ =
+                save_remote_password(modal.scheme, &modal.host, modal.port, &username, &password);
+        }
+        let dest = Location::Remote {
+            scheme: modal.scheme,
+            host: modal.host,
+            port: modal.port,
+            username: if username.is_empty() {
+                None
+            } else {
+                Some(CompactString::new(username))
+            },
+            path: modal.path,
+        };
+        self.navigate_pane(modal.pane_idx, dest, window, cx);
+    }
+
+    pub(super) fn render_remote_auth_overlay(&self, entity: &Entity<Self>) -> Option<AnyElement> {
+        let modal = self.remote_modal.as_ref()?;
+        let e_close = entity.clone();
+        let e_conn = entity.clone();
+        let e_anon = entity.clone();
+        Some(render_remote_auth_modal(
+            modal,
+            &self.remote_user_input,
+            &self.remote_pass_input,
+            self.theme,
+            self.locale,
+            RemoteAuthCallbacks {
+                on_close: Box::new(move |_, cx| {
+                    e_close.update(cx, |this, cx| {
+                        this.remote_modal = None;
+                        cx.notify();
+                    });
+                }),
+                on_connect: Box::new(move |window, cx| {
+                    e_conn.update(cx, |this, cx| {
+                        this.submit_remote_auth(false, window, cx);
+                    });
+                }),
+                on_connect_anonymous: Box::new(move |window, cx| {
+                    e_anon.update(cx, |this, cx| {
+                        this.submit_remote_auth(true, window, cx);
+                    });
+                }),
+            },
+        ))
+    }
+
     pub(super) fn render_access_denied_overlay(&self, entity: &Entity<Self>) -> Option<AnyElement> {
         let modal = self.access_denied_modal.as_ref()?;
         let e_close = entity.clone();
@@ -2074,14 +2353,11 @@ impl ExplorerWindow {
             }
         }
 
-        if shift_held {
-            self.invoke_windows_shell_menu(pos, window, cx);
-            return;
-        }
-
         self.file_list.context_menu = Some(ContextMenuState {
             position: pos,
             target_index,
+            shift_held,
+            new_submenu_open: false,
         });
         cx.notify();
     }
@@ -2243,6 +2519,134 @@ impl ExplorerWindow {
                     self.handle_open_index_for_pane(pane_idx, idx, window, cx);
                 }
             }
+            ContextMenuAction::RunAsAdmin => {
+                if let Some(target) = self.selected_paths().into_iter().next() {
+                    let hwnd = window_hwnd(window);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = launch_with_shell_verb(&target, "runas", hwnd);
+                        })
+                        .detach();
+                }
+            }
+            ContextMenuAction::RunAsDifferentUser => {
+                if let Some(target) = self.selected_paths().into_iter().next() {
+                    let hwnd = window_hwnd(window);
+                    cx.background_executor()
+                        .spawn(async move {
+                            let _ = launch_with_shell_verb(&target, "runasuser", hwnd);
+                        })
+                        .detach();
+                }
+            }
+            ContextMenuAction::CreateShortcut => {
+                if let Some(target) = self.selected_paths().into_iter().next()
+                    && let Some(parent) = target.parent()
+                {
+                    let stem = target.file_stem().map_or_else(
+                        || "Shortcut".to_owned(),
+                        |s| s.to_string_lossy().into_owned(),
+                    );
+                    let mut dst = parent.join(format!("{stem} - Shortcut.lnk"));
+                    let mut idx = 2_u32;
+                    while dst.exists() && idx < 1000 {
+                        dst = parent.join(format!("{stem} - Shortcut ({idx}).lnk"));
+                        idx += 1;
+                    }
+                    cx.spawn_in(window, async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move { create_windows_shortcut(&target, &dst) })
+                            .await;
+                        let _ = this.update_in(cx, |view, window, cx| {
+                            if let Err(err) = res {
+                                tracing::warn!(?err, "failed to create Windows shortcut");
+                            } else {
+                                view.refresh_all_panes(window, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
+            ContextMenuAction::Undo => self.undo_last_op(window, cx),
+            ContextMenuAction::OpenInPowerShell => {
+                if let Some(dir) = self.context_menu_target_folder(menu.as_ref()).or_else(|| {
+                    self.sidebar
+                        .quick_access
+                        .first()
+                        .map(|(_, path)| path.clone())
+                }) {
+                    open_in_powershell(&dir);
+                }
+            }
+            ContextMenuAction::ToggleNewSubmenu => {
+                if let Some(mut m) = menu {
+                    m.new_submenu_open = !m.new_submenu_open;
+                    self.file_list.context_menu = Some(m);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CreateNewTemplate(tpl_id) => {
+                if tpl_id == "new:folder" {
+                    self.create_new_folder(window, cx);
+                } else if let Some(dir) = self.current_fs_dir()
+                    && let Some(tpl) = discover_new_item_templates()
+                        .iter()
+                        .find(|t| t.id == tpl_id)
+                        .cloned()
+                {
+                    self.create_new_item_and_rename(
+                        &dir,
+                        move |d| create_new_from_template(d, &tpl),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            ContextMenuAction::CreateNewCustom { label, extension } => {
+                if let Some(dir) = self.current_fs_dir() {
+                    self.create_new_item_and_rename(
+                        &dir,
+                        move |d| create_new_custom_file(d, &label, &extension),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            ContextMenuAction::RunDiscoveredTool(tool_id) => {
+                if let Some(tool) = discover_shell_tools()
+                    .iter()
+                    .find(|t| t.id == tool_id)
+                    .cloned()
+                    && let Some(dir) = self.context_menu_target_folder(menu.as_ref())
+                {
+                    let target = self
+                        .selected_paths()
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| dir.clone());
+                    cx.background_executor()
+                        .spawn(async move {
+                            launch_context_command(&tool.command, &tool.args, &target, &dir);
+                        })
+                        .detach();
+                }
+            }
+            ContextMenuAction::RunCustomCommand { command, args } => {
+                if let Some(dir) = self.context_menu_target_folder(menu.as_ref()) {
+                    let target = self
+                        .selected_paths()
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| dir.clone());
+                    cx.background_executor()
+                        .spawn(async move {
+                            launch_context_command(&command, &args, &target, &dir);
+                        })
+                        .detach();
+                }
+            }
             ContextMenuAction::OpenInNewTab => {
                 if let Some(loc) = self.context_menu_open_location(menu.as_ref()) {
                     self.open_tab_at(loc, window, cx);
@@ -2318,9 +2722,12 @@ impl ExplorerWindow {
                     cx.spawn_in(window, async move |this, cx| {
                         let res = cx
                             .background_executor()
-                            .spawn(
-                                async move { invoke_shell_item_verb(&parsing, "undelete", hwnd) },
-                            )
+                            .spawn(async move {
+                                if restore_recycle_bin_item_fast(&parsing).is_ok() {
+                                    return Ok(());
+                                }
+                                invoke_shell_item_verb(&parsing, "undelete", hwnd)
+                            })
                             .await;
                         let _ = this.update_in(cx, |view, window, cx| {
                             if let Err(err) = res {
@@ -2398,12 +2805,6 @@ impl ExplorerWindow {
                     open_in_terminal(&dir);
                 }
             }
-            ContextMenuAction::OpenInVsCode => {
-                if let Some(dir) = self.context_menu_target_folder(menu.as_ref()) {
-                    let target = self.selected_paths().into_iter().next().unwrap_or(dir);
-                    open_in_vscode(&target);
-                }
-            }
             ContextMenuAction::PinToggle => {
                 if let Some(m) = menu.as_ref()
                     && let Some((folder_path, _)) = self.context_menu_pin_target(m)
@@ -2422,6 +2823,80 @@ impl ExplorerWindow {
                 }
             }
         }
+    }
+
+    fn create_new_item_and_rename<F>(
+        &mut self,
+        dir: &std::path::Path,
+        creator: F,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        F: FnOnce(&std::path::Path) -> Result<PathBuf, explorer_fs::FsError> + Send + 'static,
+    {
+        let pane_idx = self.active_pane;
+        let created = match creator(dir) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(?err, "failed to create new file from template");
+                return;
+            }
+        };
+        let Some(name_os) = created.file_name() else {
+            self.refresh_all_panes(window, cx);
+            return;
+        };
+        let name_str = name_os.to_string_lossy().into_owned();
+        let is_dir = created.is_dir();
+        let size = std::fs::metadata(&created).map_or(0, |m| m.len());
+        let ext_id = if is_dir {
+            explorer_fs::ExtId::NONE
+        } else {
+            created
+                .extension()
+                .and_then(|e| e.to_str())
+                .map_or(explorer_fs::ExtId::NONE, |e| {
+                    self.interner.intern(&e.to_ascii_lowercase())
+                })
+        };
+        let now_secs = i64::try_from(current_unix_epoch_s()).unwrap_or(0);
+        let now_ns = now_secs.saturating_mul(1_000_000_000);
+        let entry = FileEntry {
+            name: CompactString::new(&name_str),
+            name_fold: CompactString::new(name_str.to_lowercase()),
+            ext_id,
+            size: if is_dir { 0 } else { size },
+            modified_ns: now_ns,
+            created_ns: now_ns,
+            flags: if is_dir {
+                explorer_fs::EntryFlags::DIR
+            } else {
+                explorer_fs::EntryFlags::EMPTY
+            },
+        };
+        let (sort_col, sort_dir) = self.pane_sort(pane_idx);
+        let group_by = self.pane_group_by(pane_idx);
+        let mut new_entries = (*self.pane_entries(pane_idx)).as_ref().clone();
+        new_entries.push(entry);
+        sort_and_group_entries_by_key(
+            &mut new_entries,
+            |e| e,
+            sort_col,
+            sort_dir,
+            group_by,
+            true,
+            &self.interner,
+            self.sort_seed,
+            now_secs,
+            local_utc_offset_secs(),
+        );
+        let created_idx = new_entries
+            .iter()
+            .position(|e| e.name.as_str() == name_str)
+            .unwrap_or(0);
+        *self.pane_entries_mut(pane_idx) = Arc::new(new_entries);
+        self.set_pane_selection(pane_idx, std::iter::once(created_idx));
+        self.begin_inline_rename(window, cx);
     }
 
     pub(super) fn handle_ole_drop(

@@ -132,6 +132,7 @@ pub fn register_keybindings(cx: &mut App, shortcuts: &BTreeMap<String, String>) 
         ),
         dynamic_keybinding(ShortcutAction::NavigateUp, shortcuts, NavigateUp, None, cx),
         dynamic_keybinding(ShortcutAction::Refresh, shortcuts, Refresh, None, cx),
+        KeyBinding::new("ctrl-r", Refresh, None),
         dynamic_keybinding(
             ShortcutAction::TogglePreview,
             shortcuts,
@@ -194,7 +195,28 @@ pub fn tab_title(location: &Location, locale: Locale) -> String {
                 || path.to_string_lossy().into_owned(),
                 |name| name.to_string_lossy().into_owned(),
             ),
-        Location::Shell { display_name, .. } => display_name.to_string(),
+        Location::Shell {
+            parsing_name,
+            display_name,
+        } => {
+            let lower = parsing_name.to_ascii_lowercase();
+            if lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+                || lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+            {
+                tr(locale, TextKey::WindowsHome).to_owned()
+            } else {
+                display_name.to_string()
+            }
+        }
+        Location::Remote {
+            scheme, host, path, ..
+        } => {
+            if let Some(last) = path.split('/').rfind(|seg| !seg.is_empty()) {
+                format!("{last} ({host})")
+            } else {
+                format!("{}://{host}", scheme.as_str())
+            }
+        }
         Location::ZipArchive {
             archive_path,
             inner_dir,
@@ -397,15 +419,36 @@ pub fn render_titlebar(
             }
         });
 
-    // Right: Refined Workspaces switcher capsule + hairline divider + redesigned caption buttons
-    let right_cluster = div()
+    // Right: Optional Admin badge + Refined Workspaces switcher capsule + hairline divider + redesigned caption buttons
+    let mut right_cluster = div()
         .h_full()
         .flex_shrink_0()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .pr(px(8.0))
+        .pr(px(8.0));
+    if explorer_fs::is_process_elevated() {
+        right_cluster = right_cluster.child(
+            div()
+                .px(px(7.0))
+                .py(px(3.0))
+                .rounded(px(6.0))
+                .bg(rgba((theme.warning << 8) | 0x26))
+                .border_1()
+                .border_color(rgba((theme.warning << 8) | 0x5A))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(4.0))
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(theme.warning))
+                .child(render_icon(AppIcon::ShieldAlert, 11.0, theme.warning))
+                .child(tr(locale, TextKey::AdminBadge)),
+        );
+    }
+    right_cluster = right_cluster
         .child(render_workspace_pill(
             active_workspace,
             theme,

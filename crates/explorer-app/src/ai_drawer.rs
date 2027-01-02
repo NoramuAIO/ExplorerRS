@@ -18,7 +18,7 @@ use explorer_ai::{
 };
 use explorer_core::{AiLanguageMode, AppSettings, Locale, TextKey, tr};
 use gpui_kit::base::StyledExt;
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement, IntoElement, ParentElement,
@@ -27,6 +27,7 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::theme::FluentTheme;
+use crate::ui_shared::{themed_inline_input, themed_input};
 
 /// Lifecycle stage of the AI Organizer drawer.
 #[derive(Debug, Clone)]
@@ -1112,7 +1113,7 @@ fn render_idle_stage(
                 tr(locale, TextKey::AiInstructionPlaceholder),
                 theme,
             ))
-            .child(Input::new(instruction_input).cleanable(true)),
+            .child(themed_input(instruction_input, theme, true)),
     );
 
     // Scan button
@@ -1450,7 +1451,7 @@ fn render_review_stage(
                 .child(
                     div()
                         .flex_1()
-                        .child(Input::new(category_rename_input).cleanable(false)),
+                        .child(themed_inline_input(category_rename_input, theme)),
                 )
                 .child(
                     pill_btn(("ai-cat-ok", cat_idx), "✓", true, theme)

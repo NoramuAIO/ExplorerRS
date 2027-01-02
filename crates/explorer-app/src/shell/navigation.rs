@@ -10,19 +10,28 @@ use std::time::{Duration, Instant};
 use compact_str::CompactString;
 use crossbeam_channel::{TryRecvError as CrossbeamTryRecvError, unbounded};
 use explorer_core::{
-    ClipboardOp, CloseTabOutcome, RightDrawer, SortColumn, SortDirection, TabId, TabState, TextKey,
-    ViewMode, tr,
+    ClipboardOp, CloseTabOutcome, GroupBy, RightDrawer, SortColumn, SortDirection, TabId, TabState,
+    TextKey, ViewMode, tr,
 };
-use explorer_fs::{Location, QuickAccessKind, is_recycle_bin_disk_path};
-use gpui_kit::{Context, KeyDownEvent, Pixels, ScrollStrategy, TaskExt, Window};
+use explorer_fs::{
+    Location, QuickAccessKind, clear_network_discovery_cache, clear_wsl_cache,
+    is_recycle_bin_disk_path,
+};
+use gpui_kit::base::StyledExt;
+use gpui_kit::{
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, Pixels, ScrollStrategy, StatefulInteractiveElement, Styled, TaskExt, Window,
+    deferred, div, px, rgb,
+};
 
-use crate::ai_drawer::AiDrawerStage;
+use crate::ai_drawer::{AiDrawerStage, UiAction};
 use crate::file_list::{
     CancelInlineEdit, CopySelected, CutSelected, DeletePermanentSelected, DeleteSelected,
     NewFolder, OpenProperties, OpenSelected, PasteClipboard, RenameSelected, SelectAll, UndoFileOp,
     ZOOM_STEP_DETAILS, ZOOM_STEP_MAX, compute_grid_columns_for_tile, default_zoom_step_for_view,
     zoom_step_metrics,
 };
+use crate::icons::{AppIcon, render_icon};
 use crate::properties_modal::{SizeProgress, compute_recursive_size};
 use crate::status_bar::SelectionSizeSummary;
 use crate::theme::FluentTheme;
@@ -33,23 +42,65 @@ use crate::titlebar::{
     ToggleAiOrganizer, TogglePreview,
 };
 use crate::toolbar::location_display_string;
+use crate::ui_shared::divider_line;
 use crate::win32_chrome::apply_mica_alt_to_window;
 
-use super::{ExplorerWindow, open_explorer_window};
+use super::{ExplorerWindow, SavedTabSplit, open_explorer_window};
 
 impl ExplorerWindow {
+    fn active_tab_id(&self) -> Option<TabId> {
+        let state = self.app_state.borrow();
+        state
+            .window(self.window_id)
+            .and_then(|w| w.active_tab())
+            .map(TabState::id)
+    }
+
+    /// Saves the currently visible split panes under the outgoing active tab's [`TabId`] so
+    /// switching tabs or opening a fresh tab keeps each tab's split layout independent.
+    pub(super) fn stash_current_tab_splits(&mut self) {
+        if let Some(cur_id) = self.active_tab_id() {
+            let panes = std::mem::take(&mut self.extra_panes);
+            if panes.is_empty() {
+                self.tab_splits.remove(&cur_id);
+            } else {
+                self.tab_splits.insert(
+                    cur_id,
+                    SavedTabSplit {
+                        extra_panes: panes,
+                        active_pane: self.active_pane,
+                    },
+                );
+            }
+        }
+        self.active_pane = 0;
+    }
+
+    /// Restores any previously saved split panes belonging to `tab_id` (or resets to 1 clean pane).
+    pub(super) fn restore_tab_splits(&mut self, tab_id: TabId) {
+        if let Some(saved) = self.tab_splits.remove(&tab_id) {
+            self.extra_panes = saved.extra_panes;
+            self.active_pane = saved.active_pane.min(self.pane_count().saturating_sub(1));
+        } else {
+            self.extra_panes.clear();
+            self.active_pane = 0;
+        }
+    }
+
     pub(super) fn open_tab_at(
         &mut self,
         loc: Location,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stash_current_tab_splits();
         let dest = self.sanitize_navigation_location(loc);
         let opened = {
             let mut state = self.app_state.borrow_mut();
             state.open_tab_in_window(self.window_id, dest).is_ok()
         };
         if opened {
+            self.extra_panes.clear();
             self.active_pane = 0;
             self.address_editing = false;
             self.start_directory_load(window, cx);
@@ -214,7 +265,15 @@ impl ExplorerWindow {
     }
 
     pub(super) fn refresh_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.refresh_pane_inner(self.active_pane, false, window, cx);
+        // Explicit user refresh (`F5` / Refresh button) clears discovery caches and refreshes
+        // drives, USB/OTG portable devices, and every visible pane.
+        clear_network_discovery_cache();
+        clear_wsl_cache();
+        Self::spawn_sidebar_refresh(window, cx);
+        let count = self.pane_count();
+        for pidx in 0..count {
+            self.refresh_pane_inner(pidx, false, window, cx);
+        }
     }
 
     pub(super) fn refresh_pane_background(
@@ -256,6 +315,10 @@ impl ExplorerWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_tab_id() == Some(tab_id) {
+            return;
+        }
+        self.stash_current_tab_splits();
         let ok = {
             let mut state = self.app_state.borrow_mut();
             state
@@ -263,7 +326,7 @@ impl ExplorerWindow {
                 .is_some_and(|w| w.activate_tab(tab_id).is_ok())
         };
         if ok {
-            self.active_pane = 0;
+            self.restore_tab_splits(tab_id);
             self.address_editing = false;
             let view_mode = self.pane_view_mode(0);
             self.file_list.zoom_step = default_zoom_step_for_view(view_mode);
@@ -272,6 +335,28 @@ impl ExplorerWindow {
     }
 
     pub(super) fn close_tab(&mut self, tab_id: TabId, window: &mut Window, cx: &mut Context<Self>) {
+        let closing_active = self.active_tab_id() == Some(tab_id);
+        let mut stale_watchers = Vec::new();
+        if closing_active {
+            for mut p in self.extra_panes.drain(..) {
+                if let Some(w) = p.watcher.take() {
+                    stale_watchers.push(w);
+                }
+            }
+            self.active_pane = 0;
+        } else if let Some(saved) = self.tab_splits.remove(&tab_id) {
+            for mut p in saved.extra_panes {
+                if let Some(w) = p.watcher.take() {
+                    stale_watchers.push(w);
+                }
+            }
+        }
+        if !stale_watchers.is_empty() {
+            cx.background_executor()
+                .spawn(async move { drop(stale_watchers) })
+                .detach();
+        }
+
         let outcome = {
             let mut state = self.app_state.borrow_mut();
             let Some(win) = state.window_mut(self.window_id) else {
@@ -285,7 +370,9 @@ impl ExplorerWindow {
                 window.remove_window();
             }
             Ok(CloseTabOutcome::TabClosed) => {
-                self.active_pane = 0;
+                if let Some(next_id) = self.active_tab_id() {
+                    self.restore_tab_splits(next_id);
+                }
                 self.address_editing = false;
                 self.start_directory_load(window, cx);
             }
@@ -296,6 +383,7 @@ impl ExplorerWindow {
     }
 
     pub(super) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.stash_current_tab_splits();
         let ok = {
             let mut state = self.app_state.borrow_mut();
             state
@@ -303,6 +391,7 @@ impl ExplorerWindow {
                 .is_ok()
         };
         if ok {
+            self.extra_panes.clear();
             self.active_pane = 0;
             self.address_editing = false;
             self.start_directory_load(window, cx);
@@ -339,9 +428,21 @@ impl ExplorerWindow {
         cx.notify();
     }
 
-    pub(super) fn cycle_sort(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn toggle_sort_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.sort_dropdown_open = !self.sort_dropdown_open;
+        if self.sort_dropdown_open {
+            self.workspaces_dropdown_open = false;
+            self.file_list.context_menu = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_pane_sort_column(&mut self, col: SortColumn, cx: &mut Context<Self>) {
         let pane_idx = self.active_pane;
-        let (col, dir) = if pane_idx == 0 {
+        if col == SortColumn::Random {
+            self.sort_seed = self.sort_seed.wrapping_add(1).max(1);
+        }
+        let dir = if pane_idx == 0 {
             let mut state = self.app_state.borrow_mut();
             let Some(tab) = state
                 .window_mut(self.window_id)
@@ -349,33 +450,19 @@ impl ExplorerWindow {
             else {
                 return;
             };
-            if tab.sort_direction == SortDirection::Ascending {
+            if tab.sort_column != col && col == SortColumn::Modified {
                 tab.sort_direction = SortDirection::Descending;
-            } else {
-                tab.sort_direction = SortDirection::Ascending;
-                tab.sort_column = match tab.sort_column {
-                    SortColumn::Name => SortColumn::Modified,
-                    SortColumn::Modified => SortColumn::Kind,
-                    SortColumn::Kind => SortColumn::Size,
-                    SortColumn::Size => SortColumn::Name,
-                };
             }
+            tab.sort_column = col;
             tab.clear_selection();
-            (tab.sort_column, tab.sort_direction)
+            tab.sort_direction
         } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
-            if p.tab.sort_direction == SortDirection::Ascending {
+            if p.tab.sort_column != col && col == SortColumn::Modified {
                 p.tab.sort_direction = SortDirection::Descending;
-            } else {
-                p.tab.sort_direction = SortDirection::Ascending;
-                p.tab.sort_column = match p.tab.sort_column {
-                    SortColumn::Name => SortColumn::Modified,
-                    SortColumn::Modified => SortColumn::Kind,
-                    SortColumn::Kind => SortColumn::Size,
-                    SortColumn::Size => SortColumn::Name,
-                };
             }
+            p.tab.sort_column = col;
             p.tab.clear_selection();
-            (p.tab.sort_column, p.tab.sort_direction)
+            p.tab.sort_direction
         } else {
             return;
         };
@@ -388,6 +475,307 @@ impl ExplorerWindow {
         self.sort_pane_entries(pane_idx, col, dir);
         self.sync_preview(cx);
         cx.notify();
+    }
+
+    pub(super) fn set_pane_sort_direction(&mut self, dir: SortDirection, cx: &mut Context<Self>) {
+        let pane_idx = self.active_pane;
+        let col = if pane_idx == 0 {
+            let mut state = self.app_state.borrow_mut();
+            let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            else {
+                return;
+            };
+            tab.sort_direction = dir;
+            tab.clear_selection();
+            tab.sort_column
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            p.tab.sort_direction = dir;
+            p.tab.clear_selection();
+            p.tab.sort_column
+        } else {
+            return;
+        };
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.selection_anchor = None;
+        fl.typeahead.clear();
+        self.sort_pane_entries(pane_idx, col, dir);
+        self.sync_preview(cx);
+        cx.notify();
+    }
+
+    pub(super) fn set_pane_group_by(&mut self, group_by: GroupBy, cx: &mut Context<Self>) {
+        let pane_idx = self.active_pane;
+        let (col, dir) = if pane_idx == 0 {
+            let mut state = self.app_state.borrow_mut();
+            let Some(tab) = state
+                .window_mut(self.window_id)
+                .and_then(|w| w.active_tab_mut())
+            else {
+                return;
+            };
+            tab.group_by = group_by;
+            tab.clear_selection();
+            (tab.sort_column, tab.sort_direction)
+        } else if let Some(p) = self.extra_panes.get_mut(pane_idx - 1) {
+            p.tab.group_by = group_by;
+            p.tab.clear_selection();
+            (p.tab.sort_column, p.tab.sort_direction)
+        } else {
+            return;
+        };
+        let fl = self.pane_file_list_mut(pane_idx);
+        fl.collapsed_groups.clear();
+        fl.grouped_grid_layout.set((0, 0, 0));
+        fl.selection_anchor = None;
+        fl.typeahead.clear();
+        self.sort_pane_entries(pane_idx, col, dir);
+        self.sync_preview(cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_pane_group_collapsed(
+        &mut self,
+        pane_idx: usize,
+        group_id: CompactString,
+        cx: &mut Context<Self>,
+    ) {
+        if pane_idx >= self.pane_count() {
+            return;
+        }
+        let fl = self.pane_file_list_mut(pane_idx);
+        if !fl.collapsed_groups.remove(&group_id) {
+            fl.collapsed_groups.insert(group_id);
+        }
+        fl.grouped_grid_layout.set((0, 0, 0));
+        cx.notify();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Renders Fluent 2 Windows 11 Sort & Group dropdown popover with column, direction, random reshuffle, and Group By options"
+    )]
+    pub(super) fn render_sort_dropdown_overlay(&self, entity: &Entity<Self>) -> Option<AnyElement> {
+        if !self.sort_dropdown_open {
+            return None;
+        }
+        let theme = self.theme;
+        let locale = self.locale;
+        let (cur_col, cur_dir) = self.pane_sort(self.active_pane);
+        let cur_group = self.pane_group_by(self.active_pane);
+
+        let e_bg_l = entity.clone();
+        let e_bg_r = entity.clone();
+
+        let make_item = |id: &'static str, label: &'static str, active: bool, on_pick: UiAction| {
+            let mut row = div()
+                .id(id)
+                .w_full()
+                .px(px(10.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .hover(|s| s.bg(theme.hover_bg()))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_pick(window, cx);
+                })
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(rgb(if active {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        }))
+                        .child(label),
+                );
+            if active {
+                row = row.bg(theme.selection_bg()).child(
+                    div()
+                        .w(px(6.0))
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(rgb(theme.accent)),
+                );
+            }
+            row
+        };
+
+        let mut menu = div()
+            .id("sort-dropdown-menu")
+            .absolute()
+            .top(px(136.0))
+            .left(px(300.0))
+            .w(px(236.0))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(rgb(theme.surface))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(rgb(theme.text_muted))
+                    .child(tr(locale, TextKey::Sort)),
+            );
+
+        for (id, key, col) in [
+            (
+                "sort-col-mod",
+                TextKey::ColumnModified,
+                SortColumn::Modified,
+            ),
+            ("sort-col-name", TextKey::ColumnName, SortColumn::Name),
+            ("sort-col-kind", TextKey::ColumnKind, SortColumn::Kind),
+            ("sort-col-size", TextKey::ColumnSize, SortColumn::Size),
+            ("sort-col-rand", TextKey::SortRandom, SortColumn::Random),
+        ] {
+            let e_c = entity.clone();
+            menu = menu.child(make_item(
+                id,
+                tr(locale, key),
+                cur_col == col,
+                Box::new(move |_, cx| {
+                    e_c.update(cx, |this, cx| {
+                        this.set_pane_sort_column(col, cx);
+                    });
+                }),
+            ));
+        }
+
+        if cur_col == SortColumn::Random {
+            let e_shuf = entity.clone();
+            menu = menu.child(
+                div()
+                    .id("sort-reshuffle")
+                    .w_full()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_xs()
+                    .font_medium()
+                    .text_color(rgb(theme.accent))
+                    .hover(|s| s.bg(theme.hover_bg()))
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        e_shuf.update(cx, |this, cx| {
+                            this.set_pane_sort_column(SortColumn::Random, cx);
+                        });
+                    })
+                    .child(render_icon(AppIcon::Refresh, 12.0, theme.accent))
+                    .child(tr(locale, TextKey::ReshuffleRandom)),
+            );
+        } else {
+            menu = menu.child(divider_line(theme));
+            for (id, key, dir) in [
+                (
+                    "sort-dir-desc",
+                    TextKey::SortDescending,
+                    SortDirection::Descending,
+                ),
+                (
+                    "sort-dir-asc",
+                    TextKey::SortAscending,
+                    SortDirection::Ascending,
+                ),
+            ] {
+                let e_d = entity.clone();
+                menu = menu.child(make_item(
+                    id,
+                    tr(locale, key),
+                    cur_dir == dir,
+                    Box::new(move |_, cx| {
+                        e_d.update(cx, |this, cx| {
+                            this.set_pane_sort_direction(dir, cx);
+                        });
+                    }),
+                ));
+            }
+        }
+
+        menu = menu.child(divider_line(theme)).child(
+            div()
+                .px(px(10.0))
+                .py(px(3.0))
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(theme.text_muted))
+                .child(tr(locale, TextKey::GroupByTitle)),
+        );
+
+        for (id, key, grp) in [
+            (
+                "grp-by-date",
+                TextKey::GroupByDateShort,
+                GroupBy::DateModified,
+            ),
+            ("grp-by-none", TextKey::GroupByNone, GroupBy::None),
+            ("grp-by-name", TextKey::ColumnName, GroupBy::Name),
+            ("grp-by-kind", TextKey::ColumnKind, GroupBy::Kind),
+            ("grp-by-size", TextKey::ColumnSize, GroupBy::Size),
+        ] {
+            let e_g = entity.clone();
+            menu = menu.child(make_item(
+                id,
+                tr(locale, key),
+                cur_group == grp,
+                Box::new(move |_, cx| {
+                    e_g.update(cx, |this, cx| {
+                        this.set_pane_group_by(grp, cx);
+                    });
+                }),
+            ));
+        }
+
+        Some(
+            deferred(
+                div()
+                    .id("sort-dropdown-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        e_bg_l.update(cx, |this, cx| {
+                            this.sort_dropdown_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                        cx.stop_propagation();
+                        e_bg_r.update(cx, |this, cx| {
+                            this.sort_dropdown_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .child(menu),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
     }
 
     pub(super) fn cycle_view_mode(&mut self, cx: &mut Context<Self>) {
@@ -541,6 +929,10 @@ impl ExplorerWindow {
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Synchronizes preview drawer across search hits, local FS, virtual Shell, ZipArchive, and Remote locations"
+    )]
     pub(super) fn sync_preview(&mut self, cx: &mut Context<Self>) {
         let is_preview_open = {
             let state = self.app_state.borrow();
@@ -583,9 +975,11 @@ impl ExplorerWindow {
                 created_ns: hit.modified_ns,
                 flags: hit.flags,
             };
+            let preview_size = self.app_state.borrow().settings().preview_size;
             self.preview.request_preview(
                 hit.path,
                 entry,
+                preview_size,
                 Arc::clone(&self.services.thumbnail_cache),
                 Arc::clone(&self.services.icon_cache),
                 cx,
@@ -600,12 +994,14 @@ impl ExplorerWindow {
             return;
         };
 
+        let preview_size = self.app_state.borrow().settings().preview_size;
         match location {
             Location::Fs(dir) => {
                 let path = dir.join(entry.name.as_str());
                 self.preview.request_preview(
                     path,
                     entry,
+                    preview_size,
                     Arc::clone(&self.services.thumbnail_cache),
                     Arc::clone(&self.services.icon_cache),
                     cx,
@@ -630,6 +1026,23 @@ impl ExplorerWindow {
                         .join(entry.name.as_str())
                 };
                 self.preview.set_summary_only(virtual_path, &entry);
+            }
+            Location::Remote {
+                scheme,
+                host,
+                port,
+                username,
+                path,
+            } => {
+                let uri = explorer_fs::format_remote_uri(
+                    scheme,
+                    &host,
+                    port,
+                    username.as_deref().unwrap_or(""),
+                    &path,
+                );
+                self.preview
+                    .set_summary_only(PathBuf::from(format!("{uri}/{}", entry.name)), &entry);
             }
         }
     }
@@ -773,7 +1186,10 @@ impl ExplorerWindow {
             || self.pending_delete.is_some()
             || self.settings_modal.is_open
             || self.workspaces_modal.is_open
+            || self.workspaces_dropdown_open
+            || self.sort_dropdown_open
             || self.access_denied_modal.is_some()
+            || self.remote_modal.is_some()
             || self.ai_drawer.payload_preview_open
     }
 
@@ -1126,6 +1542,16 @@ impl ExplorerWindow {
             cx.notify();
             return;
         }
+        if self.sort_dropdown_open {
+            self.sort_dropdown_open = false;
+            cx.notify();
+            return;
+        }
+        if self.workspaces_dropdown_open {
+            self.workspaces_dropdown_open = false;
+            cx.notify();
+            return;
+        }
         if self.workspaces_modal.is_open {
             self.workspaces_modal.is_open = false;
             cx.notify();
@@ -1220,6 +1646,10 @@ impl ExplorerWindow {
             return;
         }
         self.active_pane = pane_idx;
+        if event.keystroke.key.eq_ignore_ascii_case("f5") {
+            self.refresh_active_tab(window, cx);
+            return;
+        }
         let is_search = self.search_active && pane_idx == self.active_pane;
         let count = if is_search {
             self.search_results.hits().len()

@@ -9,9 +9,9 @@ use std::rc::Rc;
 use compact_str::CompactString;
 use explorer_core::{Locale, TextKey, Workspace, format_bytes, tr};
 use explorer_fs::{
-    DriveInfo, DriveKind, Location, NetworkLocation, QuickAccessKind, WslDistro, is_wsl_unc_path,
-    known_quick_access_dirs, list_drives, list_network_locations, list_windows_pinned_folders,
-    list_wsl_distros,
+    DriveInfo, DriveKind, Location, NetworkLocation, PortableDevice, QuickAccessKind, WslDistro,
+    is_wsl_unc_path, known_quick_access_dirs, list_drives, list_network_locations,
+    list_portable_devices, list_windows_pinned_folders, list_wsl_distros,
 };
 use gpui_kit::base::StyledExt;
 use gpui_kit::{
@@ -24,6 +24,7 @@ use crate::icons::{
     AppIcon, palette, quick_access_icon_and_color, render_icon, render_tinted_badge,
 };
 use crate::theme::FluentTheme;
+use crate::ui_shared::{drive_pct_color, drive_usage_color};
 use crate::workspaces_modal::workspace_app_icon;
 
 type NavHandler = Rc<dyn Fn(Location, &mut Window, &mut App)>;
@@ -39,13 +40,15 @@ pub struct SidebarRefreshSnapshot {
     pub quick_access: Vec<(QuickAccessKind, PathBuf)>,
     pub windows_pinned_folders: Vec<PathBuf>,
     pub local_drives: Vec<DriveInfo>,
+    pub portable_devices: Vec<PortableDevice>,
     pub mapped_network_drives: Vec<DriveInfo>,
     pub discovered_network_locations: Vec<NetworkLocation>,
     pub wsl_distros: Vec<WslDistro>,
 }
 
 /// Collects Windows known folders, Windows Quick Access pinned folders, logical drives,
-/// Windows Network Locations, and installed WSL Linux distributions (safe to call off-thread).
+/// USB/OTG/MTP portable devices, Windows Network Locations, and installed WSL Linux distributions
+/// (safe to call off-thread).
 #[must_use]
 pub fn collect_sidebar_snapshot() -> SidebarRefreshSnapshot {
     let quick_access = known_quick_access_dirs();
@@ -60,19 +63,22 @@ pub fn collect_sidebar_snapshot() -> SidebarRefreshSnapshot {
             local_drives.push(drive);
         }
     }
+    let portable_devices = list_portable_devices();
     let discovered_network_locations = list_network_locations();
     let wsl_distros = list_wsl_distros();
     SidebarRefreshSnapshot {
         quick_access,
         windows_pinned_folders,
         local_drives,
+        portable_devices,
         mapped_network_drives,
         discovered_network_locations,
         wsl_distros,
     }
 }
 
-/// Cached sidebar directory, drive, pinned folder, Linux WSL, and Network Location metadata.
+/// Cached sidebar directory, drive, portable USB/OTG device, pinned folder, Linux WSL, and Network
+/// Location metadata.
 #[derive(Debug, Clone, Default)]
 pub struct SidebarState {
     /// Known Windows user folders (`Desktop`, `Downloads`, `Documents`, etc.).
@@ -88,6 +94,8 @@ pub struct SidebarState {
     pub pinned_folders: Vec<PathBuf>,
     /// Mounted local/removable/optical drives with volume labels and capacity stats.
     pub drives: Vec<DriveInfo>,
+    /// Connected USB / OTG / MTP / PTP portable devices (phones, tablets, cameras).
+    pub portable_devices: Vec<PortableDevice>,
     /// Cached mapped network drives (`DRIVE_REMOTE`).
     mapped_network_drives: Vec<DriveInfo>,
     /// Cached Windows Network Locations discovered via Shell (`ComputerFolder` + `NetHood`).
@@ -128,6 +136,7 @@ impl SidebarState {
             windows_pinned_folders: Vec::new(),
             pinned_folders: Vec::new(),
             drives: local_drives,
+            portable_devices: Vec::new(),
             mapped_network_drives,
             discovered_network_locations: Vec::new(),
             pinned_unc_shares,
@@ -143,6 +152,7 @@ impl SidebarState {
         self.quick_access = snap.quick_access;
         self.windows_pinned_folders = snap.windows_pinned_folders;
         self.drives = snap.local_drives;
+        self.portable_devices = snap.portable_devices;
         self.mapped_network_drives = snap.mapped_network_drives;
         self.discovered_network_locations = snap.discovered_network_locations;
         self.wsl_distros = snap.wsl_distros;
@@ -307,6 +317,7 @@ pub fn render_sidebar(
     state: &SidebarState,
     active_workspace: Option<&Workspace>,
     current_location: &Location,
+    max_pinned_folders: Option<usize>,
     theme: FluentTheme,
     locale: Locale,
     cb: SidebarCallbacks,
@@ -344,6 +355,7 @@ pub fn render_sidebar(
         top_sections,
         &state.quick_access,
         &state.pinned_folders,
+        max_pinned_folders,
         current_location,
         theme,
         locale,
@@ -355,6 +367,7 @@ pub fn render_sidebar(
     top_sections = render_drives_section(
         top_sections,
         &state.drives,
+        &state.portable_devices,
         current_location,
         theme,
         locale,
@@ -504,12 +517,14 @@ fn render_workspace_bookmarks_section(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Quick Access section renders standard known folders plus pinned folders with drag-drop support"
+    clippy::too_many_lines,
+    reason = "Quick Access section renders standard known folders, divider below Videos, and pinned folders with drag-drop support"
 )]
 fn render_quick_access_section(
     mut container: gpui_kit::Div,
     quick_access: &[(QuickAccessKind, PathBuf)],
     pinned_folders: &[PathBuf],
+    max_pinned_folders: Option<usize>,
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
@@ -564,7 +579,25 @@ fn render_quick_access_section(
         container = container.child(item);
     }
 
-    for (idx, path) in pinned_folders.iter().enumerate() {
+    // Divider line directly below Videos separating standard Quick Access from Pinned Folders.
+    let visible_pins: &[PathBuf] = match max_pinned_folders {
+        Some(limit) => &pinned_folders[..pinned_folders.len().min(limit)],
+        None => pinned_folders,
+    };
+    if !visible_pins.is_empty() {
+        container = container.child(sidebar_divider(theme)).child(
+            div()
+                .px(px(10.0))
+                .pt(px(2.0))
+                .pb(px(4.0))
+                .text_xs()
+                .font_semibold()
+                .text_color(rgb(theme.text_muted))
+                .child(tr(locale, TextKey::PinnedFolders)),
+        );
+    }
+
+    for (idx, path) in visible_pins.iter().enumerate() {
         let target = Location::Fs(path.clone());
         let is_active = *current_location == target;
         let nav_cb = Rc::clone(on_nav);
@@ -616,9 +649,14 @@ fn render_quick_access_section(
     container
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Drives section renders This PC header, mounted drives, and live USB/OTG/MTP portable devices"
+)]
 fn render_drives_section(
     mut container: gpui_kit::Div,
     drives: &[DriveInfo],
+    portable_devices: &[PortableDevice],
     current_location: &Location,
     theme: FluentTheme,
     locale: Locale,
@@ -652,6 +690,32 @@ fn render_drives_section(
             on_drop,
         ));
     }
+
+    for (idx, dev) in portable_devices.iter().enumerate() {
+        let target = Location::Shell {
+            parsing_name: dev.parsing_name.clone(),
+            display_name: dev.name.clone(),
+        };
+        let is_active = matches!(
+            current_location,
+            Location::Shell { parsing_name, .. }
+                if parsing_name.eq_ignore_ascii_case(&dev.parsing_name)
+        );
+        let nav_dev = Rc::clone(on_nav);
+        container = container.child(
+            sidebar_nav_item(
+                ("portable-dev-item", idx),
+                AppIcon::Smartphone,
+                palette::NETWORK,
+                dev.name.to_string(),
+                is_active,
+                theme,
+            )
+            .on_click(move |_, window, cx| {
+                nav_dev(target.clone(), window, cx);
+            }),
+        );
+    }
     container
 }
 
@@ -673,10 +737,20 @@ fn render_drive_card(
 
     let root_str = drive.root.to_string_lossy();
     let short_root = root_str.trim_end_matches('\\');
+    let fallback_label = if drive.kind == DriveKind::Removable {
+        tr(locale, TextKey::RemovableDrive)
+    } else {
+        tr(locale, TextKey::DriveLocal)
+    };
     let display_name = if drive.label.is_empty() {
-        format!("{} ({short_root})", tr(locale, TextKey::DriveLocal))
+        format!("{fallback_label} ({short_root})")
     } else {
         format!("{} ({short_root})", drive.label)
+    };
+    let drive_icon = if drive.kind == DriveKind::Removable {
+        AppIcon::Usb
+    } else {
+        AppIcon::HardDrive
     };
 
     #[allow(clippy::cast_precision_loss)]
@@ -688,12 +762,8 @@ fn render_drive_card(
     };
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let used_pct = (used_ratio * 100.0).round() as u32;
-    let is_low_space = used_ratio > 0.88;
-    let bar_color = if is_low_space {
-        palette::DRIVE_WARNING
-    } else {
-        palette::DRIVE
-    };
+    let bar_color = drive_usage_color(used_ratio);
+    let pct_color = drive_pct_color(used_ratio, theme);
 
     let free_text = format_bytes(drive.free_bytes, locale);
     let total_text = format_bytes(drive.total_bytes, locale);
@@ -744,7 +814,7 @@ fn render_drive_card(
     }
 
     card.child(render_tinted_badge(
-        AppIcon::HardDrive,
+        drive_icon,
         28.0,
         15.0,
         bar_color,
@@ -777,11 +847,7 @@ fn render_drive_card(
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(if is_low_space {
-                                palette::DRIVE_WARNING
-                            } else {
-                                theme.text_muted
-                            }))
+                            .text_color(rgb(pct_color))
                             .child(format!("{used_pct}%")),
                     ),
             )

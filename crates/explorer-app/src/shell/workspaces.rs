@@ -5,17 +5,25 @@
 use std::path::Path;
 
 use explorer_core::{
-    SerializedLocation, SortColumn, SortDirection, ViewMode, Workspace, WorkspacePaneState,
-    current_unix_epoch_s, default_workspaces_path, save_workspaces_atomic,
+    GroupBy, SerializedLocation, SortColumn, SortDirection, TextKey, ViewMode, Workspace,
+    WorkspacePaneState, current_unix_epoch_s, default_workspaces_path, save_workspaces_atomic, tr,
 };
 use explorer_fs::Location;
-use gpui_kit::{AnyElement, Context, Entity, Window};
+use gpui_kit::base::StyledExt;
+use gpui_kit::{
+    AnyElement, Context, Entity, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, deferred, div, px, rgb,
+};
 use uuid::Uuid;
 
 use crate::file_list::default_zoom_step_for_view;
+use crate::icons::{AppIcon, render_icon};
 use crate::sidebar::normalize_pin_key;
 use crate::titlebar::ActiveWorkspaceBadge;
-use crate::workspaces_modal::{WorkspacesModalCallbacks, render_workspaces_modal};
+use crate::ui_shared::divider_line;
+use crate::workspaces_modal::{
+    WorkspacesModalCallbacks, render_workspaces_modal, workspace_app_icon,
+};
 
 use super::ExplorerWindow;
 
@@ -37,7 +45,182 @@ impl ExplorerWindow {
         })
     }
 
+    pub(super) fn toggle_workspaces_dropdown(&mut self, cx: &mut Context<Self>) {
+        self.workspaces_dropdown_open = !self.workspaces_dropdown_open;
+        if self.workspaces_dropdown_open {
+            self.sort_dropdown_open = false;
+            self.file_list.context_menu = None;
+        }
+        cx.notify();
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Renders Fluent 2 Workspaces quick-switch dropdown popover with active indicators, divider, and Settings row"
+    )]
+    pub(super) fn render_workspaces_dropdown_overlay(
+        &self,
+        entity: &Entity<Self>,
+    ) -> Option<AnyElement> {
+        if !self.workspaces_dropdown_open {
+            return None;
+        }
+        let theme = self.theme;
+        let locale = self.locale;
+        let e_bg_l = entity.clone();
+        let e_bg_r = entity.clone();
+        let e_settings = entity.clone();
+
+        let mut menu = div()
+            .id("workspaces-dropdown-menu")
+            .absolute()
+            .top(px(46.0))
+            .right(px(116.0))
+            .w(px(236.0))
+            .p(px(6.0))
+            .rounded(px(10.0))
+            .bg(rgb(theme.surface))
+            .border_1()
+            .border_color(rgb(theme.border))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation());
+
+        if self.workspaces_store.workspaces.is_empty() {
+            menu = menu.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_xs()
+                    .text_color(rgb(theme.text_muted))
+                    .child(tr(locale, TextKey::WorkspaceEmpty)),
+            );
+        } else {
+            for (idx, ws) in self.workspaces_store.workspaces.iter().enumerate() {
+                let is_active =
+                    self.workspaces_store.active_workspace_id.as_deref() == Some(ws.id.as_str());
+                let ws_id = ws.id.clone();
+                let ws_name = ws.name.clone();
+                let ws_color = ws.color;
+                let ws_icon = workspace_app_icon(ws.icon);
+                let e_sw = entity.clone();
+                let mut row = div()
+                    .id(("ws-drop-item", idx))
+                    .w_full()
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(6.0))
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .hover(|s| s.bg(theme.hover_bg()))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        e_sw.update(cx, |this, cx| {
+                            this.workspaces_dropdown_open = false;
+                            this.switch_workspace(&ws_id, window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(render_icon(ws_icon, 13.0, ws_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(rgb(if is_active {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    }))
+                                    .child(ws_name),
+                            ),
+                    );
+                if is_active {
+                    row = row.bg(theme.selection_bg()).child(
+                        div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(rgb(ws_color)),
+                    );
+                }
+                menu = menu.child(row);
+            }
+        }
+
+        menu = menu.child(divider_line(theme)).child(
+            div()
+                .id("ws-drop-settings")
+                .w_full()
+                .px(px(9.0))
+                .py(px(7.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .text_xs()
+                .font_medium()
+                .text_color(rgb(theme.text_primary))
+                .hover(|s| s.bg(theme.hover_bg()))
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    cx.stop_propagation();
+                    e_settings.update(cx, |this, cx| {
+                        this.workspaces_dropdown_open = false;
+                        this.open_workspaces_modal(window, cx);
+                    });
+                })
+                .child(render_icon(AppIcon::Settings, 13.0, theme.text_secondary))
+                .child(tr(locale, TextKey::Settings)),
+        );
+
+        Some(
+            deferred(
+                div()
+                    .id("workspaces-dropdown-backdrop")
+                    .occlude()
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        e_bg_l.update(cx, |this, cx| {
+                            this.workspaces_dropdown_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+                        cx.stop_propagation();
+                        e_bg_r.update(cx, |this, cx| {
+                            this.workspaces_dropdown_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .child(menu),
+            )
+            .with_priority(3)
+            .into_any_element(),
+        )
+    }
+
     pub(super) fn open_workspaces_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspaces_dropdown_open = false;
         let next_idx = self.workspaces_store.workspaces.len();
         self.workspaces_modal.open_create(next_idx);
         self.workspace_name_input.update(cx, |input, cx| {
@@ -72,6 +255,7 @@ impl ExplorerWindow {
                     view_mode: tab.view_mode,
                     sort_column: tab.sort_column,
                     sort_direction: tab.sort_direction,
+                    group_by: tab.group_by,
                     zoom_step: if i == active_idx {
                         self.file_list.zoom_step
                     } else {
@@ -95,6 +279,7 @@ impl ExplorerWindow {
                 view_mode: p.tab.view_mode,
                 sort_column: p.tab.sort_column,
                 sort_direction: p.tab.sort_direction,
+                group_by: p.tab.group_by,
                 zoom_step: p.file_list.zoom_step,
             })
             .collect();
@@ -203,7 +388,7 @@ impl ExplorerWindow {
         };
         self.workspaces_store.active_workspace_id = Some(target.id.clone());
 
-        let tab_specs: Vec<(Location, ViewMode, SortColumn, SortDirection)> = target
+        let tab_specs: Vec<(Location, ViewMode, SortColumn, SortDirection, GroupBy)> = target
             .tabs
             .iter()
             .map(|t| {
@@ -212,6 +397,7 @@ impl ExplorerWindow {
                     t.view_mode,
                     t.sort_column,
                     t.sort_direction,
+                    t.group_by,
                 )
             })
             .collect();
@@ -229,11 +415,18 @@ impl ExplorerWindow {
             }
         }
 
-        let stale_watchers: Vec<_> = self
+        let mut stale_watchers: Vec<_> = self
             .extra_panes
             .drain(..)
             .filter_map(|mut p| p.watcher.take())
             .collect();
+        for (_, saved) in self.tab_splits.drain() {
+            for mut p in saved.extra_panes {
+                if let Some(w) = p.watcher.take() {
+                    stale_watchers.push(w);
+                }
+            }
+        }
         if !stale_watchers.is_empty() {
             cx.background_executor()
                 .spawn(async move { drop(stale_watchers) })
@@ -243,6 +436,7 @@ impl ExplorerWindow {
         self.file_list.zoom_step = active_zoom;
         self.loaded_location = None;
         self.address_editing = false;
+        self.workspaces_dropdown_open = false;
         self.workspaces_modal.is_open = false;
 
         self.start_pane_directory_load(0, false, window, cx);
@@ -253,6 +447,7 @@ impl ExplorerWindow {
                 pane_spec.view_mode,
                 pane_spec.sort_column,
                 pane_spec.sort_direction,
+                pane_spec.group_by,
                 pane_spec.zoom_step,
                 false,
                 window,

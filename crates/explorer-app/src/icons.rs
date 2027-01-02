@@ -55,6 +55,8 @@ pub enum AppIcon {
     Video,
     Pc,
     HardDrive,
+    Usb,
+    Smartphone,
     Folder,
     Archive,
     Network,
@@ -113,6 +115,8 @@ impl AppIcon {
             Self::Video => "icons/video.svg",
             Self::Pc => "icons/pc.svg",
             Self::HardDrive => "icons/hard-drive.svg",
+            Self::Usb => "icons/usb.svg",
+            Self::Smartphone => "icons/smartphone.svg",
             Self::Folder => "icons/folder.svg",
             Self::Archive => "icons/archive.svg",
             Self::Network => "icons/network.svg",
@@ -146,8 +150,6 @@ pub mod palette {
     pub const THIS_PC: u32 = 0x0060_CDFF;
     /// Azure Blue for Drives.
     pub const DRIVE: u32 = 0x0060_A5FA;
-    /// Coral Red for nearly full drives (> 88%).
-    pub const DRIVE_WARNING: u32 = 0x00F8_7171;
     /// Golden Amber for regular folders.
     pub const FOLDER: u32 = 0x00F5_9E0B;
     /// Soft Purple for ZIP archives.
@@ -183,9 +185,15 @@ pub fn location_icon_and_color(loc: &Location) -> (AppIcon, u32) {
         Location::Linux => (AppIcon::Linux, palette::LINUX),
         Location::NetworkLocations => (AppIcon::Network, palette::NETWORK),
         Location::ZipArchive { .. } => (AppIcon::Archive, palette::ARCHIVE),
+        Location::Remote { .. } => (AppIcon::Cloud, palette::NETWORK),
         Location::Shell { parsing_name, .. } => {
-            if parsing_name.eq_ignore_ascii_case("shell:RecycleBinFolder") {
+            let lower = parsing_name.to_ascii_lowercase();
+            if lower == "shell:recyclebinfolder" {
                 (AppIcon::Recycle, palette::RECYCLE)
+            } else if lower.contains("f874310e-b6b7-47dc-bc84-b9e6b38f5903")
+                || lower.contains("679f85cb-0220-4080-b29b-5540cc05aab6")
+            {
+                (AppIcon::Monitor, palette::DESKTOP)
             } else {
                 (AppIcon::Network, palette::NETWORK)
             }
@@ -460,6 +468,14 @@ const SVG_ASSETS: &[(&str, &[u8])] = &[
         "icons/keyboard.svg",
         br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></svg>"#,
     ),
+    (
+        "icons/usb.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="7" r="1"/><circle cx="4" cy="20" r="1"/><path d="M4.7 19.3 19 5"/><path d="m21 3-3 1 2 2Z"/><path d="M9.26 7.68 5 12l2 5"/><path d="m10 14 5 2 3.5-3.5"/><path d="m18 12 1-1 1 1-1 1Z"/></svg>"#,
+    ),
+    (
+        "icons/smartphone.svg",
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="20" x="5" y="2" rx="2" ry="2"/><path d="M12 18h.01"/></svg>"#,
+    ),
 ];
 
 impl AssetSource for ExplorerAssets {
@@ -532,6 +548,8 @@ mod tests {
             AppIcon::Video,
             AppIcon::Pc,
             AppIcon::HardDrive,
+            AppIcon::Usb,
+            AppIcon::Smartphone,
             AppIcon::Folder,
             AppIcon::Archive,
             AppIcon::Network,
